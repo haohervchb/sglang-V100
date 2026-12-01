@@ -221,7 +221,7 @@ def sm70_cuda_qsa_decode(
         partial_lse,
     )
     if (
-        1 <= batch <= 4
+        1 <= batch <= 256
         and heads == 6
         and dim == 256
         and max_splits <= 160

@@ -86,7 +86,7 @@ def _configure_sm70_qwen38_nvfp4_stage(
         and b_scales.dtype == torch.float8_e4m3fn
         and moe_block_size == 64
         and top_k == 10
-        and (size_m, size_n, size_k) == (2048, 320, 2560)
+        and size_m >= 2048 and (size_n, size_k) == (320, 2560)
     ):
         stage = 5
         values = ("64x64x32x4x32x32x32", "1", "vector_words")
@@ -95,7 +95,7 @@ def _configure_sm70_qwen38_nvfp4_stage(
         and b_scales.dtype == torch.float8_e4m3fn
         and moe_block_size == 64
         and top_k == 1
-        and (size_m, size_n, size_k) == (20480, 2560, 160)
+        and size_m >= 20480 and (size_n, size_k) == (2560, 160)
     ):
         stage = 6
         values = ("64x256x32x4x64x64x32", "1", "vector_words")

@@ -883,15 +883,28 @@ class EagleDraftWorker(BaseDraftWorker):
             f"draft_extend_for_decode (cuda_graph={can_cuda_graph})",
         )
 
-        # Reorganize the spec info for the next batch
-        draft_logits_output.next_token_logits = draft_logits_output.next_token_logits[
-            select_index
-        ]
-        if draft_logits_output.hidden_states is not None:
-            draft_logits_output.hidden_states = draft_logits_output.hidden_states[
-                select_index
-            ]
-        if self.topk == 1 and not _is_hip:
+        # Reorganize the spec info for the next batch (skip if MTP anchor prune already selected [bs] rows)
+        already_pruned = (
+            draft_logits_output.next_token_logits.shape[0] == len(batch.seq_lens)
+            and len(batch.seq_lens) < forward_batch.input_ids.shape[0]
+        )
+        if not already_pruned:
+            draft_logits_output.next_token_logits = (
+                draft_logits_output.next_token_logits[select_index]
+            )
+            if draft_logits_output.hidden_states is not None:
+                draft_logits_output.hidden_states = draft_logits_output.hidden_states[
+                    select_index
+                ]
+        if (
+            can_cuda_graph
+            and already_pruned
+            and getattr(draft_logits_output, "topk_index", None) is not None
+            and getattr(draft_logits_output, "topk_p", None) is not None
+        ):
+            ret_topk_index = draft_logits_output.topk_index
+            ret_topk_p = draft_logits_output.topk_p
+        elif self.topk == 1 and not _is_hip:
             # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
             # MTP draft selection on FP8 logits.
             from sglang.srt.speculative.sm70_draft_top1 import draft_top1

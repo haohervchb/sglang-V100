@@ -87,5 +87,5 @@ def hc_down_with_gate(x, weight, inject):
 
 def hc_apply_gate(y, residual, partials):
     output = torch.empty_like(residual)
-    _gate_module(y.shape[0]).apply(y, residual, partials, output)
+    _gate_module(y.shape[0] if y.shape[0] in (2, 4) else 4).apply(y, residual, partials, output)
     return output

@@ -180,7 +180,7 @@ def fused_marlin_moe(
 
     if (
         is_nvfp4_marlin
-        and (M, K, N, E, topk) == (2048, 2560, 160, 512, 10)
+        and M >= 2048 and (K, N, E, topk) == (2560, 160, 512, 10)
         and hidden_states.dtype == torch.float16
         and sm70_qwen38_prefill_2k_enabled()
         and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)

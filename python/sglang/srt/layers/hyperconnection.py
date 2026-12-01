@@ -5,6 +5,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.jit_kernel.sm70_hmma_gemm import (
+    hc_mix as sm70_hmma_hc_mix,
+    hc_mix_supported as sm70_hmma_hc_mix_supported,
+)
 from sglang.srt.layers.hc_mix_triton import (
     fused_hc_mix,
     fused_hc_mix_supported,
@@ -301,6 +305,18 @@ class GatedResidual(HyperConnectionBase):
                 self._mix_up_weight_padded,
                 self.hc_count,
                 self.hidden_size,
+            ).to(self.params_dtype)
+        elif 5 <= hyper_input_normed.shape[0] <= 64 and sm70_hmma_hc_mix_supported(
+            hyper_input_normed,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            self.hc_count,
+            self.hidden_size,
+        ):
+            mixed_input = sm70_hmma_hc_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
             ).to(self.params_dtype)
         elif fused_hc_mix_supported(
             hyper_input_normed,

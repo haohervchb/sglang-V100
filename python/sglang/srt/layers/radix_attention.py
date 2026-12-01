@@ -121,7 +121,11 @@ class RadixAttention(nn.Module):
             else:
                 k = k.view(-1, self.tp_k_head_num, self.v_head_dim)
 
-        if forward_batch.forward_mode.is_extend() and get_forward_context() is not None:
+        if (
+            forward_batch.forward_mode.is_extend()
+            and get_forward_context() is not None
+            and "select_row_indices" not in kwargs
+        ):
             if self.qk_head_dim != self.v_head_dim:
                 output = q.new_empty((q.shape[0], self.tp_q_head_num * self.v_head_dim))
             else:

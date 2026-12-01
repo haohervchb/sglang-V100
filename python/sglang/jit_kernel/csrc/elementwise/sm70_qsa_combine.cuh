@@ -74,7 +74,7 @@ inline void combine(tvm::ffi::TensorView partial, tvm::ffi::TensorView lse,
       .with_dtype<half>()
       .with_device(device)
       .verify(out);
-  RuntimeCheck(batch.unwrap() >= 1 && batch.unwrap() <= 4 &&
+  RuntimeCheck(batch.unwrap() >= 1 && batch.unwrap() <= 256 &&
                    splits.unwrap() >= 1 && splits.unwrap() <= 160,
                "Unsupported QSA combine shape");
   RuntimeCheck(selected_tokens > 0 && tokens_per_split > 0,

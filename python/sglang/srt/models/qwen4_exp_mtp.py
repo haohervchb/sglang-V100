@@ -13,11 +13,11 @@ from sglang.srt.distributed import (
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import GemmaRMSNorm
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.utils import get_dynamic_override
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.server_args import get_global_server_args
@@ -249,8 +249,20 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             else:
                 hidden_states = model_output
 
+        logits_input = forward_batch
+        if (
+            not forward_batch.forward_mode.is_idle()
+            and hidden_states.shape[0] < input_ids.shape[0]
+        ):
+            logits_meta = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_meta.forward_mode = ForwardMode.DECODE
+            if logits_meta.next_token_logits_buffer is not None:
+                logits_meta.next_token_logits_buffer = (
+                    logits_meta.next_token_logits_buffer[: hidden_states.shape[0]]
+                )
+            logits_input = logits_meta
         logits_output = self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids, hidden_states, self.lm_head, logits_input
         )
         self._set_hc_logits_hidden_states(
             logits_output, hc_hidden_states, forward_batch

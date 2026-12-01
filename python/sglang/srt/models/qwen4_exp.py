@@ -1,6 +1,7 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
 import math
+import os
 from contextlib import nullcontext
 from typing import Any, Iterable, Optional, Set, Tuple
 
@@ -1480,11 +1481,73 @@ class Qwen4ExpAttentionDecoderLayer(
             )
         self._init_qwen4_exp_layer_extensions(config, layer_id, quant_config, prefix)
 
+    def _mtp_prune_row_indices(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """Return the per-request anchor row indices to keep after KV/indexer write.
+
+        The MTP model has a single full-attention layer with no recurrent state.
+        All tokens must still populate K/V and compressed indexer keys, but only
+        one anchor token per request is consumed downstream (attention output,
+        o_proj, HC2, 512-expert MoE, final norm, and lm_head).
+        """
+        if (
+            not self._is_nextn
+            or not self.is_qsa
+            or self.ple is not None
+            or not hidden_states.is_cuda
+            or os.environ.get("SGLANG_SM70_MTP_TAIL_PRUNE", "1") != "1"
+            or forward_batch.forward_mode.is_idle()
+            or getattr(forward_batch, "return_logprob", False)
+            or is_dp_attention_enabled()
+            or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
+        ):
+            return None
+        mode = forward_batch.forward_mode
+        if mode.is_extend_without_speculative():
+            ext_lens = forward_batch.extend_seq_lens
+            if (
+                ext_lens is None
+                or ext_lens.numel() == 0
+                or hidden_states.shape[0] <= ext_lens.numel()
+            ):
+                return None
+            return (torch.cumsum(ext_lens.to(torch.int64), dim=0) - 1).clamp(
+                min=0, max=hidden_states.shape[0] - 1
+            )
+        if mode.is_draft_extend_v2():
+            bs = int(forward_batch.batch_size)
+            spec_info = getattr(forward_batch, "spec_info", None)
+            num_accept = getattr(spec_info, "num_accept_tokens", None)
+            front_tokens = int(getattr(spec_info, "num_front_tokens", 0))
+            req_ext_lens = getattr(spec_info, "extend_seq_lens_tensor", None)
+            if req_ext_lens is None:
+                req_ext_lens = forward_batch.extend_seq_lens
+            if (
+                bs <= 0
+                or hidden_states.shape[0] <= bs
+                or num_accept is None
+                or num_accept.numel() < bs
+                or req_ext_lens is None
+                or req_ext_lens.numel() < bs
+                or front_tokens != 0
+            ):
+                return None
+            req_ext_lens_i64 = req_ext_lens[:bs].long()
+            block_ends = req_ext_lens_i64.cumsum(0) - 1
+            return (
+                block_ends - (req_ext_lens_i64 - num_accept[:bs].long())
+            ).clamp(min=0, max=hidden_states.shape[0] - 1)
+        return None
+
     def _compute_qsa_topk_indices(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        select_row_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import (
             get_qsa_indexer_metadata,
@@ -1512,7 +1575,9 @@ class Qwen4ExpAttentionDecoderLayer(
         )
         capture_indices = should_capture is not None and should_capture(forward_batch)
         indexer_kwargs = {}
-        if (
+        if select_row_indices is not None and isinstance(self.indexer, QSAIndexer):
+            indexer_kwargs["select_row_indices"] = select_row_indices
+        elif (
             isinstance(self.indexer, QSAIndexer)
             and not capture_indices
             and use_sm70_qsa_dense_prefill(forward_batch, hidden_states.device)
@@ -1529,7 +1594,11 @@ class Qwen4ExpAttentionDecoderLayer(
         )
         if capture_indices:
             sparse_backend.capture_mtp_sparse_indices(
-                topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
+                topk_indices,
+                forward_batch,
+                self.layer_id,
+                metadata=indexer_metadata,
+                preselected_anchors=select_row_indices,
             )
         return topk_indices
 
@@ -1557,6 +1626,7 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        select_row_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         overlap_indexer = (
             self.is_qsa
@@ -1565,15 +1635,22 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
         attention_kwargs = {}
+        if select_row_indices is not None:
+            attention_kwargs["select_row_indices"] = select_row_indices
         if overlap_indexer:
             # The indexer chain reads only hidden_states/positions and writes
             # QSA-private pool buffers, so it runs concurrently with the main
             # qkv projection + norm/rope chain.
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
+            if select_row_indices is not None:
+                select_row_indices.record_stream(self.alt_stream)
             with torch.cuda.stream(self.alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
-                    hidden_states, positions, forward_batch
+                    hidden_states,
+                    positions,
+                    forward_batch,
+                    select_row_indices=select_row_indices,
                 )
 
         # While the indexer occupies alt_stream, keep q/k norm and RoPE on the
@@ -1600,11 +1677,16 @@ class Qwen4ExpAttentionDecoderLayer(
             attention_kwargs["topk_indices"] = topk_indices
         elif self.is_qsa:
             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
-                hidden_states, positions, forward_batch
+                hidden_states,
+                positions,
+                forward_batch,
+                select_row_indices=select_row_indices,
             )
 
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
+            if select_row_indices is not None:
+                gate = gate.index_select(0, select_row_indices)
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
@@ -1630,12 +1712,24 @@ class Qwen4ExpAttentionDecoderLayer(
             ple_batch=kwargs.get("ple_batch"),
         )
 
+        prune_rows = self._mtp_prune_row_indices(hidden_states, forward_batch)
         if not forward_batch.forward_mode.is_idle():
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
+                select_row_indices=prune_rows,
             )
+            if prune_rows is not None and residual is not None:
+                if isinstance(residual, tuple):
+                    residual = tuple(
+                        r.index_select(0, prune_rows)
+                        if isinstance(r, torch.Tensor)
+                        else r
+                        for r in residual
+                    )
+                else:
+                    residual = residual.index_select(0, prune_rows)
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
             hidden_states, residual, forward_batch

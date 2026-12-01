@@ -1,3 +1,4 @@
+import os
 # Copyright 2025 Qwen Team
 # Copyright 2025 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -490,12 +491,51 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.num_v_heads // self.attn_tp_size,
             self.head_k_dim,
             self.head_v_dim,
-        ) == (512, 1536, 12, 128, 128) and qkvzba_supported(
+        ) == (512, 1536, 12, 128, 128) and hidden_states.shape[0] <= 4 and qkvzba_supported(
             hidden_states, qkv_weight, ba_weight
         ):
             # Write the QKV, Z, B and A layouts directly. This avoids the four
             # copies needed by the ratio-three GDN verification path.
             return qkvzba(hidden_states, qkv_weight, ba_weight)
+
+        if (
+            (
+                self.key_dim // self.attn_tp_size,
+                self.value_dim // self.attn_tp_size,
+                self.num_v_heads // self.attn_tp_size,
+                self.head_k_dim,
+                self.head_v_dim,
+            ) == (512, 1536, 12, 128, 128)
+            and qkv_weight is not None
+            and ba_weight is not None
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] >= 5
+            and hidden_states.dtype == torch.float16
+            and qkv_weight.dtype == torch.float16
+            and ba_weight.dtype == torch.float16
+            and qkv_weight.shape == (4096, 2560)
+            and ba_weight.shape == (24, 2560)
+            and os.environ.get("SGLANG_SM70_MERGE_GDN_QKVZBA", "1") == "1"
+            and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
+        ):
+            merged_w = getattr(self, "_sm70_merged_qkvzba_w", None)
+            if merged_w is None or merged_w.device != qkv_weight.device:
+                # Share a single contiguous [4120, 2560] storage across both
+                # parameters (zero extra VRAM) so qkvz and ba run in one GEMM.
+                merged_w = torch.cat((qkv_weight.data, ba_weight.data), dim=0).contiguous()
+                self.in_proj_qkvz.weight.data = merged_w[:4096]
+                self.in_proj_ba.weight.data = merged_w[4096:]
+                self._sm70_merged_qkvzba_w = merged_w
+            from sglang.jit_kernel.sm70_hmma_gemm import (
+                gdn_qkvzba,
+                gdn_qkvzba_supported,
+                split_gdn_qkvzba,
+            )
+            if gdn_qkvzba_supported(hidden_states, merged_w):
+                return gdn_qkvzba(hidden_states, merged_w)
+            merged_out = torch.nn.functional.linear(hidden_states, merged_w)
+            return split_gdn_qkvzba(merged_out)
 
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states

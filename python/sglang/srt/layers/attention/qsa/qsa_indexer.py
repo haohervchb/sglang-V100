@@ -653,6 +653,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         skip_prefill_selection: bool = False,
+        select_row_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         forward_mode = forward_batch.forward_mode
         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
@@ -758,6 +759,17 @@ class QSAIndexer(MultiPlatformOp):
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
+            seqlens_i32 = indexer_metadata.get_seqlens_int32()
+            if select_row_indices is not None:
+                q = q.index_select(0, select_row_indices)
+                page_table = page_table.index_select(0, select_row_indices)
+                compressed_lengths = compressed_lengths.index_select(
+                    0, select_row_indices
+                )
+                logical_positions = logical_positions.index_select(
+                    0, select_row_indices
+                )
+                seqlens_i32 = seqlens_i32.index_select(0, select_row_indices)
             return self.select_decode_tokens(
                 q,
                 compressed_cache,
@@ -765,7 +777,7 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_lengths,
                 max_model_len,
                 logical_positions,
-                indexer_metadata.get_seqlens_int32(),
+                seqlens_i32,
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (
@@ -775,6 +787,14 @@ class QSAIndexer(MultiPlatformOp):
         row_sequence_lengths = sequence_lengths.index_select(
             0, query_sequence_ids.long()
         )
+        if select_row_indices is not None:
+            q = q.index_select(0, select_row_indices)
+            row_starts = row_starts.index_select(0, select_row_indices)
+            row_ends = row_ends.index_select(0, select_row_indices)
+            logical_positions = logical_positions.index_select(0, select_row_indices)
+            row_sequence_lengths = row_sequence_lengths.index_select(
+                0, select_row_indices
+            )
         return self.select_prefill_tokens(
             q,
             compressed_keys,

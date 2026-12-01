@@ -571,8 +571,21 @@ class EAGLEDraftExtendCudaGraphRunner:
         out = self.output_buffers[bs]
 
         if self.forward_mode == ForwardMode.DRAFT_EXTEND_V2:
-            # DRAFT_EXTEND_V2: all tokens calculations whether accepted or not.
-            unpadding_bs = num_tokens
+            if out.next_token_logits.shape[0] == bs:
+                # MTP single-layer anchor prune already emitted [bs] anchor rows.
+                if bs != raw_bs:
+                    forward_batch.spec_info.num_correct_drafts = (
+                        buffers.num_correct_drafts[:raw_bs]
+                    )
+                    forward_batch.spec_info.num_accept_tokens = (
+                        buffers.num_accept_tokens[:raw_bs]
+                    )
+                    unpadding_bs = raw_bs
+                else:
+                    unpadding_bs = None
+            else:
+                # DRAFT_EXTEND_V2: all tokens calculations whether accepted or not.
+                unpadding_bs = num_tokens
         elif bs != raw_bs:
             forward_batch.spec_info.num_correct_drafts = buffers.num_correct_drafts[
                 :raw_bs

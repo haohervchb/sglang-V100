@@ -1351,7 +1351,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         return mode.is_draft_extend_v2() or mode.is_extend_without_speculative()
 
     def capture_mtp_sparse_indices(
-        self, topk_indices: torch.Tensor, forward_batch, layer_id: int, metadata=None
+        self,
+        topk_indices: torch.Tensor,
+        forward_batch,
+        layer_id: int,
+        metadata=None,
+        preselected_anchors: Optional[torch.Tensor] = None,
     ) -> None:
         """Store each request's final accepted row as the iteration seed."""
         if topk_indices.shape[0] == 0:
@@ -1360,13 +1365,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             metadata = self.get_indexer_metadata(layer_id, forward_batch)
         if metadata.is_cuda_graph or forward_batch.forward_mode.is_draft_extend_v2():
             self._capture_mtp_sparse_indices_from_extend_lens(
-                topk_indices, forward_batch, metadata, layer_id
+                topk_indices,
+                forward_batch,
+                metadata,
+                layer_id,
+                preselected_anchors=preselected_anchors,
             )
             return
         if metadata.req_pool_indices is None or metadata.req_pool_indices.numel() == 0:
             return
         state = self._mtp_shared_sparse_indices
         row_to_req = metadata.get_token_to_batch_idx().long()
+        if preselected_anchors is not None:
+            anchor_rows = preselected_anchors.long()
+            req_rows = metadata.req_pool_indices[row_to_req.index_select(0, anchor_rows)]
+            captured_lens = metadata.get_seqlens_expanded().index_select(0, anchor_rows)
+            state.capture(topk_indices, req_rows, captured_lens, layer_id)
+            return
         row_req_pool_indices = metadata.req_pool_indices[
             row_to_req[: topk_indices.shape[0]]
         ]
@@ -1396,7 +1411,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         return extend_seq_lens
 
     def _capture_mtp_sparse_indices_from_extend_lens(
-        self, topk_indices, forward_batch, metadata, layer_id: int
+        self,
+        topk_indices,
+        forward_batch,
+        metadata,
+        layer_id: int,
+        preselected_anchors: Optional[torch.Tensor] = None,
     ) -> None:
         """Anchor capture from per-request extend lengths (graph and eager).
 
@@ -1430,16 +1450,21 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         else:
             anchor_rows = block_ends
-        anchor_rows = anchor_rows.clamp(min=0, max=topk_indices.shape[0] - 1)
+        if preselected_anchors is not None:
+            anchor_rows = preselected_anchors[:bs].long()
+            selected_topk = topk_indices[:bs]
+        else:
+            anchor_rows = anchor_rows.clamp(min=0, max=topk_indices.shape[0] - 1)
+            selected_topk = topk_indices.index_select(0, anchor_rows)
         req_pool_rows = forward_batch.req_pool_indices[:bs].long()
         req_rows = torch.where(
             (request_extend_lens > 0) & (req_pool_rows > 0),
             req_pool_rows,
             state.trash_row,
         )
-        captured_lens = metadata.get_seqlens_expanded()[anchor_rows]
+        captured_lens = metadata.get_seqlens_expanded().index_select(0, anchor_rows)
         state.capture(
-            topk_indices.index_select(0, anchor_rows),
+            selected_topk,
             req_rows,
             captured_lens,
             layer_id,
@@ -1491,6 +1516,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
+        select_row_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -1500,6 +1526,63 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer, forward_batch.out_cache_loc, k, v
             )
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        if select_row_indices is not None:
+            q_sel = q.index_select(0, select_row_indices)
+            if self._is_speculative_paged_mode(forward_batch.forward_mode):
+                return self._forward_paged_attention(
+                    q_sel,
+                    layer,
+                    forward_batch,
+                    topk_indices,
+                    select_row_indices=select_row_indices,
+                )
+            # Post-prefill MTP tail-only attention: full K/V has already been
+            # committed above; attend only for the bs anchor (tail) rows.
+            extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+            sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
+            prefix_lens = [
+                sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
+            ]
+            if not any(prefix_lens) and use_sm70_qsa_dense_prefill(
+                forward_batch, q.device
+            ):
+                k_3d = k.reshape(-1, layer.tp_k_head_num, layer.head_dim)
+                v_3d = v.reshape(-1, layer.tp_v_head_num, layer.v_head_dim)
+                outs = []
+                off = 0
+                for i, elen in enumerate(extend_lens):
+                    qi = q_sel[i : i + 1].transpose(0, 1).unsqueeze(0)
+                    ki = k_3d[off : off + elen].transpose(0, 1).unsqueeze(0)
+                    vi = v_3d[off : off + elen].transpose(0, 1).unsqueeze(0)
+                    if layer.tp_q_head_num != layer.tp_k_head_num:
+                        rep = layer.tp_q_head_num // layer.tp_k_head_num
+                        ki = ki.repeat_interleave(rep, dim=1)
+                        vi = vi.repeat_interleave(rep, dim=1)
+                    oi = F.scaled_dot_product_attention(
+                        qi, ki, vi, scale=layer.scaling
+                    )
+                    outs.append(oi.squeeze(0).transpose(0, 1).reshape(1, -1))
+                    off += elen
+                return torch.cat(outs, dim=0)
+            pool = self.token_to_kv_pool
+            k_buffer = pool.get_key_buffer(layer.layer_id)
+            v_buffer = pool.get_value_buffer(layer.layer_id)
+            from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
+                sm70_cuda_qsa_decode,
+            )
+
+            bs = q_sel.shape[0]
+            output = sm70_cuda_qsa_decode(
+                q_sel.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices[:bs],
+                topk_indices.to(torch.int32).contiguous(),
+                forward_batch.seq_lens[:bs],
+                layer.scaling,
+            )
+            return output.reshape(bs, -1)
         num_output_rows = q.shape[0]
         num_valid_rows = topk_indices.shape[0]
         if num_valid_rows > num_output_rows:
@@ -1868,6 +1951,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         topk_indices: torch.Tensor,
+        select_row_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         pool = self.token_to_kv_pool
         k_buffer = pool.get_key_buffer(layer.layer_id)
@@ -1880,7 +1964,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = topk_indices.to(torch.int32).contiguous()
-        if self._can_use_sm70_dense_decode(
+        if select_row_indices is None and self._can_use_sm70_dense_decode(
             q, k_buffer, v_buffer, forward_batch, metadata
         ):
             return self._forward_sm70_dense_decode(
@@ -1897,6 +1981,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_indices = metadata.row_req_pool_indices
             if req_indices is None:
                 req_indices = forward_batch.req_pool_indices
+            seq_lengths = metadata.sequence_lengths
+            if select_row_indices is not None:
+                req_indices = req_indices.index_select(0, select_row_indices)
+                seq_lengths = seq_lengths.index_select(0, select_row_indices)
             from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
                 sm70_cuda_qsa_decode,
             )
@@ -1915,7 +2003,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 self.req_to_token_pool.req_to_token,
                 req_indices,
                 topk_indices,
-                metadata.sequence_lengths,
+                seq_lengths,
                 layer.scaling,
             )
             return output.reshape(q.shape[0], -1)

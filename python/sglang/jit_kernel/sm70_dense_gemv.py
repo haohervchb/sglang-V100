@@ -24,11 +24,15 @@ _CONFIGS = {
 
 
 def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
+    from sglang.jit_kernel.sm70_hmma_gemm import supported as hmma_supported
     from sglang.jit_kernel.sm70_small_gemm import shape_supported
 
+    if os.environ.get("SGLANG_SM70_DENSE_GEMV", "0") != "1":
+        return False
+    if x.ndim == 2 and 5 <= x.shape[0] <= 64 and hmma_supported(x, weight, bias):
+        return True
     return (
-        os.environ.get("SGLANG_SM70_DENSE_GEMV", "0") == "1"
-        and x.is_cuda
+        x.is_cuda
         and x.dtype == torch.float16
         and weight.dtype == torch.float16
         and weight.device == x.device
@@ -70,6 +74,10 @@ def _module(threads: int, lanes: int, vector: int):
 
 
 def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if 5 <= x.shape[0] <= 64:
+        from sglang.jit_kernel.sm70_hmma_gemm import linear as hmma_linear
+
+        return hmma_linear(x, weight)
     if x.shape[0] != 1:
         from sglang.jit_kernel.sm70_small_gemm import linear as small_linear
 

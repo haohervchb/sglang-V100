@@ -547,8 +547,8 @@ qsa_indexer_decode_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int context = context_lens[seq_id];
-  const int block_begin = blockIdx.x * kIndexerKeysPerBlock;
-  if (block_begin >= context) {
+  const int first_begin = blockIdx.x * kIndexerKeysPerBlock;
+  if (first_begin >= context) {
     return;
   }
 
@@ -558,47 +558,51 @@ qsa_indexer_decode_kernel(
   }
   __syncthreads();
 
+  const int grid_stride = gridDim.x * kIndexerKeysPerBlock;
+  for (int block_begin = first_begin; block_begin < context;
+       block_begin += grid_stride) {
 #pragma unroll
-  for (int it = 0; it < kIndexerKeysPerWarp; ++it) {
-    const int position = block_begin + it * kIndexerWarps + warp;
-    if (position >= context || position >= max_model_len) {
-      continue;
-    }
-    const int logical_page = position / kIndexerPageSize;
-    const int page_offset = position % kIndexerPageSize;
-    const int physical_page =
-        page_table[(int64_t)seq_id * max_pages + logical_page];
-    const __half2* key = reinterpret_cast<const __half2*>(
-        k_cache +
-        ((int64_t)physical_page * kIndexerPageSize + page_offset) *
-            kIndexerDim);
-    const __half2 k0 = key[lane * 2];
-    const __half2 k1 = key[lane * 2 + 1];
-    float scores[kIndexerHeads];
-#pragma unroll
-    for (int h = 0; h < kIndexerHeads; ++h) {
-      const __half2* qh =
-          reinterpret_cast<const __half2*>(qs + h * kIndexerDim);
-      const __half2 q0 = qh[lane * 2];
-      const __half2 q1 = qh[lane * 2 + 1];
-      float acc = 0.f;
-      acc = fmaf(__half2float(q0.x), __half2float(k0.x), acc);
-      acc = fmaf(__half2float(q0.y), __half2float(k0.y), acc);
-      acc = fmaf(__half2float(q1.x), __half2float(k1.x), acc);
-      acc = fmaf(__half2float(q1.y), __half2float(k1.y), acc);
-#pragma unroll
-      for (int off = 16; off; off >>= 1) {
-        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    for (int it = 0; it < kIndexerKeysPerWarp; ++it) {
+      const int position = block_begin + it * kIndexerWarps + warp;
+      if (position >= context || position >= max_model_len) {
+        continue;
       }
-      scores[h] = acc;
-    }
-    if (lane == 0) {
-      float score = 0.f;
+      const int logical_page = position / kIndexerPageSize;
+      const int page_offset = position % kIndexerPageSize;
+      const int physical_page =
+          page_table[(int64_t)seq_id * max_pages + logical_page];
+      const __half2* key = reinterpret_cast<const __half2*>(
+          k_cache +
+          ((int64_t)physical_page * kIndexerPageSize + page_offset) *
+              kIndexerDim);
+      const __half2 k0 = key[lane * 2];
+      const __half2 k1 = key[lane * 2 + 1];
+      float scores[kIndexerHeads];
 #pragma unroll
       for (int h = 0; h < kIndexerHeads; ++h) {
-        score += fmaxf(scores[h], 0.f);
+        const __half2* qh =
+            reinterpret_cast<const __half2*>(qs + h * kIndexerDim);
+        const __half2 q0 = qh[lane * 2];
+        const __half2 q1 = qh[lane * 2 + 1];
+        float acc = 0.f;
+        acc = fmaf(__half2float(q0.x), __half2float(k0.x), acc);
+        acc = fmaf(__half2float(q0.y), __half2float(k0.y), acc);
+        acc = fmaf(__half2float(q1.x), __half2float(k1.x), acc);
+        acc = fmaf(__half2float(q1.y), __half2float(k1.y), acc);
+#pragma unroll
+        for (int off = 16; off; off >>= 1) {
+          acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        scores[h] = acc;
       }
-      logits[(int64_t)seq_id * max_model_len + position] = score / score_scale;
+      if (lane == 0) {
+        float score = 0.f;
+#pragma unroll
+        for (int h = 0; h < kIndexerHeads; ++h) {
+          score += fmaxf(scores[h], 0.f);
+        }
+        logits[(int64_t)seq_id * max_model_len + position] = score / score_scale;
+      }
     }
   }
 }
@@ -912,10 +916,14 @@ void sm70_qsa_indexer_decode(torch::Tensor q, torch::Tensor k_cache,
                   logits.size(1) == max_model_len,
               "sm70_qsa_indexer_decode logits have the wrong shape");
   auto stream = at::cuda::getCurrentCUDAStream();
-  const dim3 grid(
-      (unsigned int)((max_model_len + kIndexerKeysPerBlock - 1) /
-                     kIndexerKeysPerBlock),
-      (unsigned int)q.size(0));
+  const int total_key_blocks =
+      (int)((max_model_len + kIndexerKeysPerBlock - 1) / kIndexerKeysPerBlock);
+  const int batch_rows = (int)q.size(0);
+  const int target_per_row =
+      batch_rows >= 32 ? 16 : (batch_rows >= 8 ? 32 : 64);
+  const int launch_x =
+      total_key_blocks < target_per_row ? total_key_blocks : target_per_row;
+  const dim3 grid((unsigned int)launch_x, (unsigned int)batch_rows);
   qsa_indexer_decode_kernel<<<grid, kIndexerThreads, 0, stream>>>(
       reinterpret_cast<const __half*>(q.data_ptr()),
       reinterpret_cast<const __half*>(k_cache.data_ptr()),
