@@ -29,10 +29,36 @@ at::Tensor flash_attention_grouped_sparse_page4(
     const at::Tensor&, const at::Tensor&, const at::Tensor&,
     std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, at::Tensor&, float);
+bool sm70_grouped_sparse_page4_hmma_supported(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&);
+at::Tensor sm70_grouped_sparse_page4_hmma_fwd(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, at::Tensor&, float);
+
+at::Tensor grouped_sparse_page4_dispatch(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    std::optional<at::Tensor>& out, const at::Tensor& block_table,
+    const at::Tensor& token_masks, const at::Tensor& seq_lens,
+    at::Tensor& lse, float softmax_scale) {
+  if (sm70_grouped_sparse_page4_hmma_supported(
+          q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse)) {
+    return sm70_grouped_sparse_page4_hmma_fwd(
+        q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
+        softmax_scale);
+  }
+  return flash_attention_grouped_sparse_page4(
+      q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
+      softmax_scale);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("sglang_masked_sparse_kv") = true;
+  m.attr("sglang_sm70_hmma_page4") = true;
   m.def("grouped_sparse_page4_plan_fwd", &flash_attention_grouped_sparse_page4_plan);
-  m.def("grouped_sparse_page4_fwd", &flash_attention_grouped_sparse_page4);
+  m.def("grouped_sparse_page4_fwd", &grouped_sparse_page4_dispatch);
 }
 """
 
@@ -88,7 +114,11 @@ def main():
     os.environ["TORCH_CUDA_ARCH_LIST"] = "7.0"
     module = load(
         name="flash_attn_v100_cuda",
-        sources=[str(bindings), str(snapshot / "kernel/flash_decode_paged.cu")],
+        sources=[
+            str(bindings),
+            str(snapshot / "kernel/flash_decode_paged.cu"),
+            str(ROOT / "python/sglang/jit_kernel/csrc/sm70_grouped_qsa_hmma.cu"),
+        ],
         extra_include_paths=[str(snapshot / "include"), str(snapshot / "kernel")],
         build_directory=str(build),
         verbose=True,
@@ -124,6 +154,8 @@ def main():
         source_revision=revision.stdout.strip() if revision.returncode == 0 else None,
         source_patch=str(mask_patch.relative_to(ROOT)),
         source_patch_sha256=hashlib.sha256(mask_patch.read_bytes()).hexdigest(),
+        hmma_kernel="python/sglang/jit_kernel/csrc/sm70_grouped_qsa_hmma.cu",
+        hmma_kernel_sha256=hashlib.sha256((ROOT / "python/sglang/jit_kernel/csrc/sm70_grouped_qsa_hmma.cu").read_bytes()).hexdigest(),
         torch=torch.__version__,
         cuda=torch.version.cuda,
         output=str(args.output),

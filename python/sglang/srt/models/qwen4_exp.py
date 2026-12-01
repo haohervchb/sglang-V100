@@ -1298,6 +1298,8 @@ class Qwen4ExpLayerExtensionMixin:
         forward_batch: ForwardBatch,
         *,
         ple_batch: Optional[_PLEBatch],
+        sp_hc_enter: bool = False,
+        sp_hc_active: bool = False,
     ):
         hc_dim = self.hc_count * self.hidden_size
         if hidden_states.shape[-1] != hc_dim:
@@ -1321,7 +1323,24 @@ class Qwen4ExpLayerExtensionMixin:
                     ple_query, forward_batch, ple_batch
                 )
 
+        if sp_hc_enter:
+            tp_group = get_tp_group()
+            t_local = hidden_states.shape[0] // tp_group.world_size
+            rank = tp_group.rank_in_group
+            hidden_states = hidden_states[
+                rank * t_local : (rank + 1) * t_local
+            ].contiguous()
+
         hidden_states, residual = self.attn_hyper_connection.mix(hidden_states)
+        if sp_hc_active:
+            tp_group = get_tp_group()
+            gathered = torch.empty(
+                (hidden_states.shape[0] * tp_group.world_size, hidden_states.shape[-1]),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            tp_group.all_gather_into_tensor(gathered, hidden_states.contiguous())
+            hidden_states = gathered
         return hidden_states, residual
 
     def _prepare_qwen4_exp_mlp(
@@ -1329,9 +1348,24 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
+        *,
+        sp_hc_active: bool = False,
     ):
         if not forward_batch.forward_mode.is_idle():
-            hidden_states = attn_tp_all_reduce(hidden_states)
+            if sp_hc_active:
+                tp_group = get_tp_group()
+                t_local = hidden_states.shape[0] // tp_group.world_size
+                reduced_local = torch.empty(
+                    (t_local, hidden_states.shape[-1]),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                tp_group.reduce_scatter_tensor(
+                    reduced_local, hidden_states.contiguous()
+                )
+                hidden_states = reduced_local
+            else:
+                hidden_states = attn_tp_all_reduce(hidden_states)
         combined = self.attn_hyper_connection.combine_and_norm(
             hidden_states, residual, self.mlp_hyper_connection.hc_norm
         )
@@ -1343,6 +1377,15 @@ class Qwen4ExpLayerExtensionMixin:
             hidden_states, residual = self.mlp_hyper_connection.mix(
                 hidden_states, normed_input=normalized
             )
+        if sp_hc_active:
+            tp_group = get_tp_group()
+            gathered = torch.empty(
+                (hidden_states.shape[0] * tp_group.world_size, hidden_states.shape[-1]),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            tp_group.all_gather_into_tensor(gathered, hidden_states.contiguous())
+            hidden_states = gathered
         return hidden_states, residual
 
     def _qwen4_exp_use_dp_moe_gather(self) -> bool:
@@ -1355,8 +1398,23 @@ class Qwen4ExpLayerExtensionMixin:
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        sp_hc_active: bool = False,
     ) -> torch.Tensor:
         if not self.config.num_experts:
+            if sp_hc_active:
+                hidden_states = self.mlp(hidden_states, use_reduce_scatter=True)
+                tp_group = get_tp_group()
+                t_local = hidden_states.shape[0] // tp_group.world_size
+                reduced_local = torch.empty(
+                    (t_local, hidden_states.shape[-1]),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                tp_group.reduce_scatter_tensor(
+                    reduced_local, hidden_states.contiguous()
+                )
+                return reduced_local
             return self.mlp(hidden_states)
 
         use_dp_moe_gather = self._qwen4_exp_use_dp_moe_gather()
@@ -1379,7 +1437,19 @@ class Qwen4ExpLayerExtensionMixin:
             attn_tp_chunks = list(hidden_states.tensor_split(attn_tp_size))
             hidden_states = attn_tp_chunks[get_attention_tp_rank()].contiguous()
 
-        hidden_states = self.mlp(hidden_states, forward_batch)
+        hidden_states = self.mlp(
+            hidden_states, forward_batch, use_reduce_scatter=sp_hc_active
+        )
+        if sp_hc_active:
+            tp_group = get_tp_group()
+            t_local = hidden_states.shape[0] // tp_group.world_size
+            reduced_local = torch.empty(
+                (t_local, hidden_states.shape[-1]),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            tp_group.reduce_scatter_tensor(reduced_local, hidden_states.contiguous())
+            hidden_states = reduced_local
 
         if use_dp_moe_gather:
             hidden_states, global_hidden_states = (
@@ -1435,20 +1505,26 @@ class Qwen4ExpLinearDecoderLayer(
     ):
         forward_batch = kwargs.get("forward_batch", None)
 
+        sp_hc_enter = kwargs.get("sp_hc_enter", False)
+        sp_hc_active = kwargs.get("sp_hc_active", False)
         hidden_states, residual = self._prepare_qwen4_exp_attn(
             hidden_states,
             residual,
             forward_batch,
             ple_batch=kwargs.get("ple_batch"),
+            sp_hc_enter=sp_hc_enter,
+            sp_hc_active=sp_hc_active,
         )
 
         if not forward_batch.forward_mode.is_idle():
             hidden_states = self.linear_attn(hidden_states, forward_batch)
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
-            hidden_states, residual, forward_batch
+            hidden_states, residual, forward_batch, sp_hc_active=sp_hc_active
         )
-        hidden_states = self._run_qwen4_exp_mlp(hidden_states, forward_batch)
+        hidden_states = self._run_qwen4_exp_mlp(
+            hidden_states, forward_batch, sp_hc_active=sp_hc_active
+        )
         return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
 
 
@@ -1705,11 +1781,15 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
         **kwargs: Any,
     ):
+        sp_hc_enter = kwargs.get("sp_hc_enter", False)
+        sp_hc_active = kwargs.get("sp_hc_active", False)
         hidden_states, residual = self._prepare_qwen4_exp_attn(
             hidden_states,
             residual,
             forward_batch,
             ple_batch=kwargs.get("ple_batch"),
+            sp_hc_enter=sp_hc_enter,
+            sp_hc_active=sp_hc_active,
         )
 
         prune_rows = self._mtp_prune_row_indices(hidden_states, forward_batch)
@@ -1732,9 +1812,11 @@ class Qwen4ExpAttentionDecoderLayer(
                     residual = residual.index_select(0, prune_rows)
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
-            hidden_states, residual, forward_batch
+            hidden_states, residual, forward_batch, sp_hc_active=sp_hc_active
         )
-        hidden_states = self._run_qwen4_exp_mlp(hidden_states, forward_batch)
+        hidden_states = self._run_qwen4_exp_mlp(
+            hidden_states, forward_batch, sp_hc_active=sp_hc_active
+        )
         return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
 
 
@@ -1782,6 +1864,19 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             hc_per_branch_norm=True,
         )
         self.hyper_connection_mixer = GatedResidual(hc_config, use_combine=False)
+        self._is_nextn = is_nextn
+        ple_layers = [
+            idx
+            for idx in range(self.start_layer, self.end_layer)
+            if getattr(self.layers[idx], "ple", None) is not None
+        ]
+        self._sp_hc_enter_layer = (
+            max(ple_layers) if ple_layers else self.start_layer
+        )
+        self._has_captured_layers = any(
+            getattr(self.layers[idx], "_is_layer_to_capture", False)
+            for idx in range(self.start_layer, self.end_layer)
+        )
 
     def forward(
         self,
@@ -1805,6 +1900,25 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if self.has_ple
             else None
         )
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        use_sp_hc = (
+            not self._is_nextn
+            and tp_size > 1
+            and get_attention_tp_size() == tp_size
+            and os.environ.get("SGLANG_SM70_SP_HC", "1") == "1"
+            and not is_dp_attention_enabled()
+            and get_moe_a2a_backend().is_none()
+            and not self._has_captured_layers
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not forward_batch.forward_mode.is_idle()
+            and hidden_states.is_cuda
+            and hidden_states.shape[0] >= 256
+            and hidden_states.shape[0] % tp_size == 0
+            and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
+        )
+        sp_enter = self._sp_hc_enter_layer
+
         residual = None
         aux_hidden_states = []
         for i in range(self.start_layer, self.end_layer):
@@ -1820,6 +1934,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     residual=residual,
                     forward_batch=forward_batch,
                     ple_batch=ple_batch,
+                    sp_hc_enter=(use_sp_hc and i == sp_enter),
+                    sp_hc_active=(use_sp_hc and i >= sp_enter),
                     captured_last_layer_outputs=(
                         aux_hidden_states
                         if getattr(layer, "_is_layer_to_capture", False)
@@ -1828,6 +1944,24 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
 
         _commit_ple_batch(ple_batch, forward_batch)
+
+        if use_sp_hc:
+            hc_local = hidden_states
+            final_local, _ = self.hyper_connection_mixer.mix(hc_local)
+            full_tokens = final_local.shape[0] * tp_size
+            hidden_states = torch.empty(
+                (full_tokens, final_local.shape[-1]),
+                dtype=final_local.dtype,
+                device=final_local.device,
+            )
+            tp_group.all_gather_into_tensor(hidden_states, final_local.contiguous())
+            hc_hidden_states = torch.empty(
+                (full_tokens, hc_local.shape[-1]),
+                dtype=hc_local.dtype,
+                device=hc_local.device,
+            )
+            tp_group.all_gather_into_tensor(hc_hidden_states, hc_local.contiguous())
+            return hidden_states, hc_hidden_states
 
         hc_hidden_states = hidden_states
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)

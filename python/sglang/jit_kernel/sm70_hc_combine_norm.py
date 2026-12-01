@@ -15,7 +15,7 @@ def supported(layer, y, residuals, norm):
         or layer.hidden_size != 2560
         or getattr(norm, "group_size", None) != 2560
         or y.ndim != 2
-        or y.shape[0] not in (1, 2, 3, 4, 8, 12, 16, 20, 24, 28, 32)
+        or not (1 <= y.shape[0] <= 128)
         or y.shape[1] != 2560
         or len(residuals) not in (2, 3)
         or not y.is_cuda

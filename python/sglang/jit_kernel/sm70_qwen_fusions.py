@@ -24,7 +24,7 @@ def gate_supported(x, weight, value, bias=None) -> bool:
                     x.shape[0] in (2, 4)
                     or (
                         os.environ.get("SGLANG_SM70_BATCHED_FUSIONS", "0") == "1"
-                        and x.shape[0] in (8, 12, 16, 20, 24, 28, 32)
+                        and 1 <= x.shape[0] <= 128
                     )
                 )
             )

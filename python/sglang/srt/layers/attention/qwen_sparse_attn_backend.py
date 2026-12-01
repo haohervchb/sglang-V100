@@ -1678,17 +1678,46 @@ class QwenSparseAttnBackend(AttentionBackend):
                     k_buffer.dtype,
                 )
                 self._sm70_sparse_prefill_logged = True
-            output = sm70_cuda_qsa_prefill(
-                q.contiguous(),
-                k_buffer,
-                v_buffer,
-                self.req_to_token_pool.req_to_token,
-                forward_batch.req_pool_indices,
-                topk_indices,
-                forward_batch.seq_lens,
-                layer.scaling,
-                page_size=self.page_size if self.compress_ratio == 4 else None,
-            )
+            qsa_page_size = self.page_size if self.compress_ratio == 4 else None
+            if forward_batch.req_pool_indices.numel() == 1:
+                output = sm70_cuda_qsa_prefill(
+                    q.contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token_pool.req_to_token,
+                    forward_batch.req_pool_indices,
+                    topk_indices,
+                    forward_batch.seq_lens,
+                    layer.scaling,
+                    page_size=qsa_page_size,
+                )
+            else:
+                outputs = []
+                row_start = 0
+                for req_i, extend_len in enumerate(extend_lens):
+                    row_end = row_start + extend_len
+                    if extend_len > 0:
+                        outputs.append(
+                            sm70_cuda_qsa_prefill(
+                                q[row_start:row_end].contiguous(),
+                                k_buffer,
+                                v_buffer,
+                                self.req_to_token_pool.req_to_token,
+                                forward_batch.req_pool_indices[req_i : req_i + 1],
+                                topk_indices[row_start:row_end].contiguous(),
+                                forward_batch.seq_lens[req_i : req_i + 1],
+                                layer.scaling,
+                                page_size=qsa_page_size,
+                            )
+                        )
+                    row_start = row_end
+                output = (
+                    outputs[0]
+                    if len(outputs) == 1
+                    else torch.cat(outputs, dim=0)
+                    if outputs
+                    else q.new_empty(q.shape)
+                )
             return self._pad_extend_output(output, num_output_rows)
         req_to_token = self.req_to_token_pool.req_to_token
         req_indices = forward_batch.req_pool_indices.tolist()
@@ -1787,8 +1816,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             and k_buffer.ndim == 3
             and v_buffer.shape == k_buffer.shape
             and k_buffer.shape[1:] == (1, 256)
-            and forward_batch.req_pool_indices.numel() == 1
-            and forward_batch.seq_lens.numel() == 1
+            and forward_batch.req_pool_indices.numel() >= 1
+            and forward_batch.seq_lens.numel() == forward_batch.req_pool_indices.numel()
+            and forward_batch.extend_seq_lens_cpu is not None
+            and len(forward_batch.extend_seq_lens_cpu)
+            == forward_batch.req_pool_indices.numel()
+            and sum(int(x) for x in forward_batch.extend_seq_lens_cpu) == q.shape[0]
         )
 
     @staticmethod
@@ -1977,6 +2010,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch,
             metadata,
             topk_indices,
+            select_row_indices=select_row_indices,
         ):
             req_indices = metadata.row_req_pool_indices
             if req_indices is None:
@@ -2098,9 +2132,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         metadata,
         topk_indices,
+        select_row_indices=None,
     ) -> bool:
         """Exact direct-cache QSA decode/verify specialization for Qwen3.8 TP4."""
         forward_mode = forward_batch.forward_mode
+        expected_rows = (
+            select_row_indices.numel()
+            if select_row_indices is not None
+            else metadata.sequence_lengths.numel()
+        )
         return (
             (
                 forward_mode.is_decode()
@@ -2111,7 +2151,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and q.dtype == torch.float16
             and q.ndim == 3
             and q.shape[1:] == (6, 256)
-            and q.shape[0] == metadata.sequence_lengths.numel()
+            and q.shape[0] == expected_rows
             and topk_indices.ndim == 2
             and topk_indices.shape[0] == q.shape[0]
             and topk_indices.shape[1] > 0

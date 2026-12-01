@@ -874,6 +874,212 @@ down_fused_kernel(const float* __restrict__ pre_act,
   }
 }
 
+
+// 1-CTA counting sort emitting expert-grouped routes and balanced pair tasks
+// (1 or 2 routes of the same expert per task -> 2x fewer weight loads/dequants
+// for duplicate experts and zero tail imbalance regardless of routing skew).
+__global__ void build_sorted_and_pairs_kernel(
+    const int* __restrict__ topk_ids,
+    int num_routes,
+    int* __restrict__ sorted_routes,
+    int4* __restrict__ pair_tasks,
+    int* __restrict__ d_num_pairs) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  __shared__ int s_cnt[kExperts];
+  __shared__ int s_pos[kExperts];
+  __shared__ int s_wsum[16];
+  __shared__ int s_wpsum[16];
+
+  s_cnt[tid] = 0;
+  __syncthreads();
+  for (int r = tid; r < num_routes; r += kExperts) {
+    const int e = topk_ids[r];
+    if ((unsigned)e < kExperts) atomicAdd(&s_cnt[e], 1);
+  }
+  __syncthreads();
+
+  const int cnt = s_cnt[tid];
+  const int pcnt = (cnt + 1) >> 1;
+  int v = cnt;
+  int pv = pcnt;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, v, off);
+    const int py = __shfl_up_sync(0xffffffffu, pv, off);
+    if (lane >= off) {
+      v += y;
+      pv += py;
+    }
+  }
+  if (lane == 31) {
+    s_wsum[warp] = v;
+    s_wpsum[warp] = pv;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    int ws = (lane < 16) ? s_wsum[lane] : 0;
+    int wp = (lane < 16) ? s_wpsum[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+      const int ys = __shfl_up_sync(0xffffffffu, ws, off);
+      const int yp = __shfl_up_sync(0xffffffffu, wp, off);
+      if (lane >= off) {
+        ws += ys;
+        wp += yp;
+      }
+    }
+    if (lane < 16) {
+      s_wsum[lane] = ws;
+      s_wpsum[lane] = wp;
+    }
+  }
+  __syncthreads();
+  const int base_off = (warp > 0 ? s_wsum[warp - 1] : 0) + (v - cnt);
+  const int base_poff = (warp > 0 ? s_wpsum[warp - 1] : 0) + (pv - pcnt);
+  s_pos[tid] = base_off;
+  if (tid == kExperts - 1) d_num_pairs[0] = s_wpsum[15];
+  __syncthreads();
+
+  for (int r = tid; r < num_routes; r += kExperts) {
+    const int e = topk_ids[r];
+    if ((unsigned)e < kExperts) {
+      const int dst = atomicAdd(&s_pos[e], 1);
+      sorted_routes[dst] = r;
+    }
+  }
+  __syncthreads();
+
+  if (cnt > 0) {
+    for (int i = 0; i < cnt; i += 2) {
+      const int r0 = sorted_routes[base_off + i];
+      const int r1 = (i + 1 < cnt) ? sorted_routes[base_off + i + 1] : -1;
+      pair_tasks[base_poff + (i >> 1)] =
+          make_int4(tid, r0, r1, (r1 >= 0) ? 2 : 1);
+    }
+  }
+}
+
+// Balanced pair-chunked gate/up kernel: bit-identical arithmetic and reduction
+// order to gate_up_fused_kernel, supporting arbitrary M <= 256 with zero
+// per-CTA sort overhead and 2x weight reuse for duplicate experts.
+template <int MINB>
+__global__ void __launch_bounds__(kGateThreads, MINB)
+gate_up_paired_kernel(const __half* __restrict__ input,
+                      const uint32_t* __restrict__ weight,
+                      const uint8_t* __restrict__ scales,
+                      const float* __restrict__ global_scales,
+                      const int4* __restrict__ pair_tasks,
+                      const int* __restrict__ d_num_pairs,
+                      float* __restrict__ pre_act) {
+  const int bid = static_cast<int>(blockIdx.x);
+  const int task_idx = bid / kNTiles;
+  if (task_idx >= d_num_pairs[0]) return;
+  const int n_tile = bid - task_idx * kNTiles;
+  const int4 task = pair_tasks[task_idx];
+  const int expert = task.x;
+  const int r0 = task.y;
+  const int r1 = task.z;
+  const bool has2 = (task.w == 2);
+
+  constexpr int kStride = 64 + kSmemPad;
+  __shared__ __align__(16) float part_s[kSplitK * kStride];
+
+  const int qword = threadIdx.x & 7;
+  const int split = threadIdx.x >> 3;
+  const int group0 = split * kGroupsPerSplit1;
+  const uint32_t* wp = weight + expert * kW13ExpertWords +
+                       group0 * (kGateUp * 2) + n_tile * 128 + qword;
+  const uint8_t* sp = scales + static_cast<int64_t>(expert) *
+                                   (kHidden / kGroupSize) * kGateUp +
+                      group0 * kGateUp + (n_tile * 8 + qword) * 8;
+  const __half* xp0 = input + (r0 / kTopK) * kHidden + group0 * kGroupSize;
+  const __half* xp1 =
+      has2 ? (input + (r1 / kTopK) * kHidden + group0 * kGroupSize) : xp0;
+
+  half2 acc0[4], acc1[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    acc0[p] = __float2half2_rn(0.0f);
+    acc1[p] = __float2half2_rn(0.0f);
+  }
+#pragma unroll
+  for (int g = 0; g < kGroupsPerSplit1; ++g) {
+    half2 sc[4];
+    {
+      const uint2 raw = *reinterpret_cast<const uint2*>(sp + g * kGateUp);
+      expand_scales8(raw.x, raw.y, sc);
+    }
+    uint32_t xr0[8], xr1[8];
+    {
+      const uint4 a = __ldg(reinterpret_cast<const uint4*>(xp0 + g * 16));
+      const uint4 b = __ldg(reinterpret_cast<const uint4*>(xp0 + g * 16 + 8));
+      xr0[0] = a.x; xr0[1] = a.y; xr0[2] = a.z; xr0[3] = a.w;
+      xr0[4] = b.x; xr0[5] = b.y; xr0[6] = b.z; xr0[7] = b.w;
+    }
+    if (has2) {
+      const uint4 a = __ldg(reinterpret_cast<const uint4*>(xp1 + g * 16));
+      const uint4 b = __ldg(reinterpret_cast<const uint4*>(xp1 + g * 16 + 8));
+      xr1[0] = a.x; xr1[1] = a.y; xr1[2] = a.z; xr1[3] = a.w;
+      xr1[4] = b.x; xr1[5] = b.y; xr1[6] = b.z; xr1[7] = b.w;
+    }
+#pragma unroll
+    for (int r = 0; r < kGroupSize; ++r) {
+      const uint32_t w = __ldg(wp + g * (kGateUp * 2) + r * 8);
+      half2 v[4], sv[4];
+      dequant_fp4x8(w, v);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) sv[p] = __hmul2(sc[p], v[p]);
+      const half2 x0 = broadcast_half(xr0, r);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) acc0[p] = __hfma2(x0, sv[p], acc0[p]);
+      if (has2) {
+        const half2 x1 = broadcast_half(xr1, r);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) acc1[p] = __hfma2(x1, sv[p], acc1[p]);
+      }
+    }
+  }
+  const float global = global_scales[expert] * kMarlinScaleCompensation;
+  float* row = part_s + split * kStride + qword * 8;
+#pragma unroll
+  for (int p = 0; p < 4; p += 2) {
+    float4 v;
+    v.x = __low2float(acc0[p]);
+    v.y = __high2float(acc0[p]);
+    v.z = __low2float(acc0[p + 1]);
+    v.w = __high2float(acc0[p + 1]);
+    *reinterpret_cast<float4*>(row + 2 * p) = v;
+  }
+  __syncthreads();
+  if (threadIdx.x < 64) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplitK; ++s) sum += part_s[s * kStride + threadIdx.x];
+    pre_act[r0 * kGateUp + n_tile * 64 + threadIdx.x] = sum * global;
+  }
+  if (has2) {
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < 4; p += 2) {
+      float4 v;
+      v.x = __low2float(acc1[p]);
+      v.y = __high2float(acc1[p]);
+      v.z = __low2float(acc1[p + 1]);
+      v.w = __high2float(acc1[p + 1]);
+      *reinterpret_cast<float4*>(row + 2 * p) = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < 64) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kSplitK; ++s) sum += part_s[s * kStride + threadIdx.x];
+      pre_act[r1 * kGateUp + n_tile * 64 + threadIdx.x] = sum * global;
+    }
+  }
+}
+
 }  // namespace vec
 
 static bool aligned_to(const void* p, uintptr_t a) {
@@ -1058,12 +1264,96 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void decode_paired(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
+                   torch::Tensor w13_scales, torch::Tensor w2_scales,
+                   torch::Tensor w13_global, torch::Tensor w2_global,
+                   torch::Tensor topk_ids, torch::Tensor topk_weights,
+                   torch::Tensor gate_up_partials, torch::Tensor scratch,
+                   torch::Tensor output) {
+  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kHalf &&
+                  input.dim() == 2 && input.size(0) >= 1 &&
+                  input.size(0) <= 256 && input.size(1) == kHidden,
+              "input must be CUDA FP16 [M, 2560], 1 <= M <= 256");
+  const int batch_size = static_cast<int>(input.size(0));
+  const int num_routes = batch_size * kTopK;
+  const int max_pairs =
+      (num_routes + (num_routes < kExperts ? num_routes : kExperts)) / 2;
+  TORCH_CHECK(aligned_to(input.data_ptr(), 16) &&
+                  aligned_to(w13.data_ptr(), 16) &&
+                  aligned_to(w2.data_ptr(), 16) &&
+                  aligned_to(w13_scales.data_ptr(), 16) &&
+                  aligned_to(w2_scales.data_ptr(), 8) &&
+                  aligned_to(gate_up_partials.data_ptr(), 16) &&
+                  aligned_to(scratch.data_ptr(), 16),
+              "decode_paired requires 16-byte aligned operands");
+  TORCH_CHECK(w13.is_cuda() && w13.scalar_type() == at::kInt &&
+                  w2.is_cuda() && w2.scalar_type() == at::kInt,
+              "w13/w2 must be CUDA int32 Marlin weights");
+  TORCH_CHECK(w13_scales.is_cuda() && w13_scales.element_size() == 1 &&
+                  w2_scales.is_cuda() && w2_scales.element_size() == 1,
+              "scales must be byte-sized CUDA metadata");
+  TORCH_CHECK(w13_global.scalar_type() == at::kFloat &&
+                  w2_global.scalar_type() == at::kFloat,
+              "global scales must be FP32");
+  TORCH_CHECK(topk_ids.scalar_type() == at::kInt &&
+                  topk_ids.numel() == num_routes &&
+                  topk_weights.scalar_type() == at::kFloat &&
+                  topk_weights.numel() == num_routes,
+              "topk_ids/weights must match [M, 10]");
+  TORCH_CHECK(gate_up_partials.is_cuda() &&
+                  gate_up_partials.scalar_type() == at::kFloat &&
+                  gate_up_partials.numel() >= num_routes * kGateUp,
+              "gate_up_partials needs at least M*10*320 FP32 elements");
+  // scratch layout (16-byte aligned int32):
+  //   [0 .. max_pairs*4 - 1]                         : pair_tasks (int4[max_pairs])
+  //   [max_pairs*4 .. max_pairs*4 + num_routes - 1]  : sorted_routes (int[num_routes])
+  //   [max_pairs*4 + num_routes]                     : d_num_pairs (int[1])
+  const int64_t need_scratch =
+      static_cast<int64_t>(max_pairs) * 4 + num_routes + 4;
+  TORCH_CHECK(scratch.is_cuda() && scratch.scalar_type() == at::kInt &&
+                  scratch.numel() >= need_scratch,
+              "scratch int32 buffer too small");
+  TORCH_CHECK(output.scalar_type() == at::kHalf &&
+                  output.numel() == batch_size * kHidden,
+              "output has the wrong shape");
+
+  const at::cuda::OptionalCUDAGuard guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+  const auto* x = reinterpret_cast<const __half*>(input.data_ptr<at::Half>());
+  const auto* w13p = reinterpret_cast<const uint32_t*>(w13.data_ptr<int>());
+  const auto* s13p = reinterpret_cast<const uint8_t*>(w13_scales.data_ptr());
+  const auto* w2p = reinterpret_cast<const uint32_t*>(w2.data_ptr<int>());
+  const auto* s2p = reinterpret_cast<const uint8_t*>(w2_scales.data_ptr());
+  const int* ids = topk_ids.data_ptr<int>();
+  float* pre = gate_up_partials.data_ptr<float>();
+  auto* out = reinterpret_cast<__half*>(output.data_ptr<at::Half>());
+
+  int* scr = scratch.data_ptr<int>();
+  int4* pair_tasks = reinterpret_cast<int4*>(scr);
+  int* sorted_routes = scr + max_pairs * 4;
+  int* d_num_pairs = sorted_routes + num_routes;
+
+  vec::build_sorted_and_pairs_kernel<<<1, kExperts, 0, stream>>>(
+      ids, num_routes, sorted_routes, pair_tasks, d_num_pairs);
+  vec::gate_up_paired_kernel<3>
+      <<<max_pairs * vec::kNTiles, vec::kGateThreads, 0, stream>>>(
+          x, w13p, s13p, w13_global.data_ptr<float>(), pair_tasks, d_num_pairs,
+          pre);
+
+  const float* g2 = w2_global.data_ptr<float>();
+  const float* tw = topk_weights.data_ptr<float>();
+  vec::down_fused_kernel<256, 2, 2, 1, true>
+      <<<batch_size * (kHidden / 256), vec::kRouteSplits * (256 / 8) / 2, 0,
+         stream>>>(pre, w2p, s2p, g2, ids, tw, batch_size, out);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void topk10_softmax(torch::Tensor logits, torch::Tensor topk_weights,
                     torch::Tensor topk_ids) {
   TORCH_CHECK(logits.is_cuda() && logits.is_contiguous() && logits.dim() == 2 &&
-                  logits.size(0) >= 1 && logits.size(0) <= 32 &&
+                  logits.size(0) >= 1 && logits.size(0) <= 256 &&
                   logits.size(1) == kExperts,
-              "logits must be contiguous CUDA [M, 512], 1 <= M <= 32");
+              "logits must be contiguous CUDA [M, 512], 1 <= M <= 256");
   const int batch_size = static_cast<int>(logits.size(0));
   TORCH_CHECK(logits.scalar_type() == at::kHalf ||
                   logits.scalar_type() == at::kFloat,
@@ -1095,6 +1385,8 @@ void topk10_softmax(torch::Tensor logits, torch::Tensor topk_weights,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decode", &sm70_nvfp4_moe::decode,
         "Qwen3.8 small-batch SM70 NVFP4 MoE decode");
+  m.def("decode_paired", &sm70_nvfp4_moe::decode_paired,
+        "Qwen3.8 batched SM70 NVFP4 MoE decode (M <= 256, pair-chunked)");
   m.def("decode_legacy", &sm70_nvfp4_moe::decode_legacy,
         "Legacy four-launch decode");
   m.def("topk10_softmax", &sm70_nvfp4_moe::topk10_softmax,

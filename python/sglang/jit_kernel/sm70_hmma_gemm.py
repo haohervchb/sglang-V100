@@ -203,7 +203,7 @@ def hc_mix(
         x_norm, w_down, down_act, partials, counters
     )
     out = torch.empty((m, 2560), dtype=torch.float16, device=x_norm.device)
-    up_mb = 2 if m <= 16 else 4
+    up_mb = 2 if m <= 32 else 4
     _hc_up_module(up_mb).run(down_act, x_norm, w_up, out)
     return out
 

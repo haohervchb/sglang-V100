@@ -7,7 +7,7 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
 Usage: bash serve_qwen38.sh [SGLang arguments]
 
 Serve Flash-Next on port 8082 in this terminal; Ctrl-C stops it.
-Defaults: 4x V100, MTP-3/4, eight requests, FP16 KV, 262K context.
+Defaults: 4x V100, MTP-3/4, up to 16 requests, FP16 KV, 262K context (v5.3-opt).
 Set PORT to change the port, or SGLANG_PYTHON to select the serving Python.
 No service, boot startup or automatic restart is installed.
 EOF
@@ -49,5 +49,7 @@ fi
 
 export PORT=${PORT:-8082}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3}
-export SGLANG_SM70_MTP_LOCAL_TOP1=0 SGLANG_SM70_HC_COMBINE_NORM=0 SGLANG_SM70_AR_PUSH16=0
+export SGLANG_SM70_MTP_LOCAL_TOP1=${SGLANG_SM70_MTP_LOCAL_TOP1:-1}
+export SGLANG_SM70_HC_COMBINE_NORM=${SGLANG_SM70_HC_COMBINE_NORM:-1}
+export SGLANG_SM70_AR_PUSH16=${SGLANG_SM70_AR_PUSH16:-0}
 exec bash "$q38_profile" RadixArk/Qwen3.8-Flash-Next-NVFP4 "$@"

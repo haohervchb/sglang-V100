@@ -953,6 +953,9 @@ class PrefillAdder:
                     ),
                 )
             else:
+                if has_chunked_req or self.new_chunked_req is not None:
+                    return AddReqResult.OTHER
+
                 # Make sure at least one page is available
                 trunc_len = self.rem_chunk_tokens // self.page_size * self.page_size
                 if input_tokens <= self.rem_chunk_tokens:
