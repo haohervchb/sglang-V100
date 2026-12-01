@@ -1896,6 +1896,16 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         else:
             w13_input_scale = layer.w13_input_scale.max(dim=-1).values.to(torch.float32)
             w2_input_scale = layer.w2_input_scale
+            if (
+                layer.moe_ep_size > 1
+                and layer.num_local_experts < layer.num_experts
+            ):
+                ep_start = layer.moe_ep_rank * layer.num_local_experts
+                ep_end = ep_start + layer.num_local_experts
+                if w13_input_scale.shape[0] == layer.num_experts:
+                    w13_input_scale = w13_input_scale[ep_start:ep_end]
+                if w2_input_scale.shape[0] == layer.num_experts:
+                    w2_input_scale = w2_input_scale[ep_start:ep_end]
 
         if (
             self.enable_flashinfer_trtllm_moe

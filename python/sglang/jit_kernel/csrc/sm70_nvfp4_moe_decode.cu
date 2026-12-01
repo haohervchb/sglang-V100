@@ -1082,6 +1082,399 @@ gate_up_paired_kernel(const __half* __restrict__ input,
 
 }  // namespace vec
 
+// =========================================================================
+// EP4 (E=128 local experts, I=640, 2*I=1280, SUBTILES=4) Decode Kernels
+// Supports M = 1..256 (0 extra VRAM, zero-memset scratch, CUDA-graph safe).
+// Only ~25% of routes are local (expert in 0..127); remote routes (-1) are
+// skipped in counting sort and down_fused_kernel.
+// =========================================================================
+namespace ep4 {
+
+constexpr int kExperts = 128;
+constexpr int kIntermediate = 640;
+constexpr int kGateUp = 2 * kIntermediate;  // 1280 (N % 256 == 0 -> SUBTILES=4)
+constexpr int kNTiles = kGateUp / 64;       // 20 (5 x 256-col Marlin tiles x 4 subtiles)
+constexpr int kGroupsPerSplit1 = (kHidden / kGroupSize) / kSplitK;  // 4
+constexpr int kGateThreads = kSplitK * 8;   // 320
+constexpr int kGroupsPerSplit2 = (kIntermediate / kGroupSize) / kDownSplitK;  // 8 (4 chunks x 2 groups)
+constexpr int kRouteSplits = kTopK * kDownSplitK;  // 50
+constexpr int64_t kW13ExpertWords =
+    static_cast<int64_t>(kHidden / 16) * (kGateUp * 2);
+constexpr int64_t kW2ExpertWords =
+    static_cast<int64_t>(kIntermediate / 16) * (kHidden * 2);
+constexpr int kSmemPad = 4;
+
+__global__ void __launch_bounds__(128, 1)
+build_sorted_and_pairs_kernel(const int* __restrict__ topk_ids,
+                              int num_routes,
+                              int* __restrict__ sorted_routes,
+                              int4* __restrict__ pair_tasks,
+                              int* __restrict__ d_num_pairs) {
+  const int tid = threadIdx.x;  // 0..127
+  const int warp = tid >> 5;    // 0..3
+  const int lane = tid & 31;
+  __shared__ int s_cnt[kExperts];
+  __shared__ int s_pos[kExperts];
+  __shared__ int s_wsum[4];
+  __shared__ int s_wpsum[4];
+
+  s_cnt[tid] = 0;
+  __syncthreads();
+  for (int r = tid; r < num_routes; r += kExperts) {
+    const int e = topk_ids[r];
+    if (static_cast<unsigned>(e) < kExperts) atomicAdd(&s_cnt[e], 1);
+  }
+  __syncthreads();
+
+  const int cnt = s_cnt[tid];
+  const int pcnt = (cnt + 1) >> 1;
+  int v = cnt;
+  int pv = pcnt;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, v, off);
+    const int py = __shfl_up_sync(0xffffffffu, pv, off);
+    if (lane >= off) {
+      v += y;
+      pv += py;
+    }
+  }
+  if (lane == 31) {
+    s_wsum[warp] = v;
+    s_wpsum[warp] = pv;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    int ws = (lane < 4) ? s_wsum[lane] : 0;
+    int wp = (lane < 4) ? s_wpsum[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 4; off <<= 1) {
+      const int ys = __shfl_up_sync(0xffffffffu, ws, off);
+      const int yp = __shfl_up_sync(0xffffffffu, wp, off);
+      if (lane >= off) {
+        ws += ys;
+        wp += yp;
+      }
+    }
+    if (lane < 4) {
+      s_wsum[lane] = ws;
+      s_wpsum[lane] = wp;
+    }
+  }
+  __syncthreads();
+  const int base_off = (warp > 0 ? s_wsum[warp - 1] : 0) + (v - cnt);
+  const int base_poff = (warp > 0 ? s_wpsum[warp - 1] : 0) + (pv - pcnt);
+  s_pos[tid] = base_off;
+  if (tid == kExperts - 1) d_num_pairs[0] = s_wpsum[3];
+  __syncthreads();
+
+  for (int r = tid; r < num_routes; r += kExperts) {
+    const int e = topk_ids[r];
+    if (static_cast<unsigned>(e) < kExperts) {
+      const int dst = atomicAdd(&s_pos[e], 1);
+      sorted_routes[dst] = r;
+    }
+  }
+  __syncthreads();
+
+  if (cnt > 0) {
+    for (int i = 0; i < cnt; i += 2) {
+      const int r0 = sorted_routes[base_off + i];
+      const int r1 = (i + 1 < cnt) ? sorted_routes[base_off + i + 1] : -1;
+      pair_tasks[base_poff + (i >> 1)] =
+          make_int4(tid, r0, r1, (r1 >= 0) ? 2 : 1);
+    }
+  }
+}
+
+template <int MINB>
+__global__ void __launch_bounds__(kGateThreads, MINB)
+gate_up_paired_kernel(const __half* __restrict__ input,
+                      const uint32_t* __restrict__ weight,
+                      const uint8_t* __restrict__ scales,
+                      const float* __restrict__ global_scales,
+                      const int4* __restrict__ pair_tasks,
+                      const int* __restrict__ d_num_pairs,
+                      float* __restrict__ pre_act) {
+  const int bid = static_cast<int>(blockIdx.x);
+  const int task_idx = bid / kNTiles;
+  if (task_idx >= d_num_pairs[0]) return;
+  const int n_tile = bid - task_idx * kNTiles;
+  const int4 task = pair_tasks[task_idx];
+  const int expert = task.x;
+  const int r0 = task.y;
+  const int r1 = task.z;
+  const bool has2 = (task.w == 2);
+
+  constexpr int kStride = 64 + kSmemPad;
+  __shared__ __align__(16) float part_s[kSplitK * kStride];
+
+  const int qword = threadIdx.x & 7;
+  const int split = threadIdx.x >> 3;
+  const int group0 = split * kGroupsPerSplit1;
+  const int gnt = n_tile >> 2;
+  const int st = n_tile & 3;
+  const uint32_t* wp = weight + static_cast<int64_t>(expert) * kW13ExpertWords +
+                       static_cast<int64_t>(group0) * (kGateUp * 2) +
+                       gnt * 512 + qword * 4 + st;
+  const uint8_t* sp = scales + static_cast<int64_t>(expert) *
+                                   (kHidden / kGroupSize) * kGateUp +
+                      static_cast<int64_t>(group0) * kGateUp +
+                      n_tile * 64 + qword * 8;
+  const __half* xp0 = input + static_cast<int64_t>(r0 / kTopK) * kHidden +
+                      group0 * kGroupSize;
+  const __half* xp1 =
+      has2 ? (input + static_cast<int64_t>(r1 / kTopK) * kHidden +
+              group0 * kGroupSize)
+           : xp0;
+
+  half2 acc0[4], acc1[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    acc0[p] = __float2half2_rn(0.0f);
+    acc1[p] = __float2half2_rn(0.0f);
+  }
+#pragma unroll
+  for (int g = 0; g < kGroupsPerSplit1; ++g) {
+    half2 sc[4];
+    {
+      const uint2 raw = *reinterpret_cast<const uint2*>(sp + g * kGateUp);
+      vec::expand_scales8(raw.x, raw.y, sc);
+    }
+    uint32_t xr0[8], xr1[8];
+    {
+      const uint4 a = __ldg(reinterpret_cast<const uint4*>(xp0 + g * 16));
+      const uint4 b = __ldg(reinterpret_cast<const uint4*>(xp0 + g * 16 + 8));
+      xr0[0] = a.x; xr0[1] = a.y; xr0[2] = a.z; xr0[3] = a.w;
+      xr0[4] = b.x; xr0[5] = b.y; xr0[6] = b.z; xr0[7] = b.w;
+    }
+    if (has2) {
+      const uint4 a = __ldg(reinterpret_cast<const uint4*>(xp1 + g * 16));
+      const uint4 b = __ldg(reinterpret_cast<const uint4*>(xp1 + g * 16 + 8));
+      xr1[0] = a.x; xr1[1] = a.y; xr1[2] = a.z; xr1[3] = a.w;
+      xr1[4] = b.x; xr1[5] = b.y; xr1[6] = b.z; xr1[7] = b.w;
+    }
+#pragma unroll
+    for (int r = 0; r < kGroupSize; ++r) {
+      const uint32_t w = __ldg(wp + g * (kGateUp * 2) + r * 32);
+      half2 v[4], sv[4];
+      dequant_fp4x8(w, v);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) sv[p] = __hmul2(sc[p], v[p]);
+      const half2 x0 = vec::broadcast_half(xr0, r);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) acc0[p] = __hfma2(x0, sv[p], acc0[p]);
+      if (has2) {
+        const half2 x1 = vec::broadcast_half(xr1, r);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) acc1[p] = __hfma2(x1, sv[p], acc1[p]);
+      }
+    }
+  }
+  const float global = global_scales[expert] * kMarlinScaleCompensation;
+  float* row = part_s + split * kStride + qword * 8;
+#pragma unroll
+  for (int p = 0; p < 4; p += 2) {
+    float4 v;
+    v.x = __low2float(acc0[p]);
+    v.y = __high2float(acc0[p]);
+    v.z = __low2float(acc0[p + 1]);
+    v.w = __high2float(acc0[p + 1]);
+    *reinterpret_cast<float4*>(row + 2 * p) = v;
+  }
+  __syncthreads();
+  if (threadIdx.x < 64) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplitK; ++s) sum += part_s[s * kStride + threadIdx.x];
+    pre_act[static_cast<int64_t>(r0) * kGateUp + n_tile * 64 + threadIdx.x] =
+        sum * global;
+  }
+  if (has2) {
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < 4; p += 2) {
+      float4 v;
+      v.x = __low2float(acc1[p]);
+      v.y = __high2float(acc1[p]);
+      v.z = __low2float(acc1[p + 1]);
+      v.w = __high2float(acc1[p + 1]);
+      *reinterpret_cast<float4*>(row + 2 * p) = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < 64) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kSplitK; ++s) sum += part_s[s * kStride + threadIdx.x];
+      pre_act[static_cast<int64_t>(r1) * kGateUp + n_tile * 64 + threadIdx.x] =
+          sum * global;
+    }
+  }
+}
+
+// 100%-active compact-route 20-split down kernel for EP4 (I=640 -> 40 groups
+// = 20 splits x 2 groups = 32 K-elements/split). Every thread is active on
+// every local route (~2.5 routes/token avg), with a single 20-split SMEM fold.
+constexpr int kEp4DownSplits = 20;
+constexpr int kEp4GroupsPerSplit = (kIntermediate / kGroupSize) / kEp4DownSplits;  // 2
+
+template <int C, int QWD, int MINB>
+__global__ void __launch_bounds__(kEp4DownSplits * (C / 8) / QWD, MINB)
+down_fused_kernel(const float* __restrict__ pre_act,
+                  const uint32_t* __restrict__ weight,
+                  const uint8_t* __restrict__ scales,
+                  const float* __restrict__ global_scales,
+                  const int* __restrict__ topk_ids,
+                  const float* __restrict__ topk_weights, int batch_size,
+                  __half* __restrict__ output) {
+  constexpr int kTilesPerGnt = 256 / C;
+  constexpr int kRowWords = C / 8;
+  constexpr int kParts = kRowWords / QWD;
+  constexpr int kStride = C + kSmemPad;
+  __shared__ __align__(16) float part_s[kEp4DownSplits * kStride];
+  __shared__ __align__(16) __half act_s[kEp4DownSplits * 32];
+  __shared__ int s_routes[kTopK];
+  __shared__ int s_experts[kTopK];
+  __shared__ int s_nvalid;
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int token = bid % batch_size;
+  const int tile = bid / batch_size;
+  const int gnt = tile / kTilesPerGnt;
+  const int sub = tile - gnt * kTilesPerGnt;
+  const int t = threadIdx.x;
+
+  if (t == 0) {
+    int nv = 0;
+    const int base = token * kTopK;
+#pragma unroll
+    for (int r = 0; r < kTopK; ++r) {
+      const int e = topk_ids[base + r];
+      if (e >= 0 && e < kExperts) {
+        s_routes[nv] = base + r;
+        s_experts[nv] = e;
+        ++nv;
+      }
+    }
+    s_nvalid = nv;
+  }
+  __syncthreads();
+
+  const int nvalid = s_nvalid;
+  if (nvalid == 0) {
+    if (t < C) {
+      const int word = sub * kRowWords + (t >> 3);
+      const int col = gnt * 256 + (word & 3) * 64 + (word >> 2) * 8 + (t & 7);
+      output[static_cast<int64_t>(token) * kHidden + col] = __float2half_rn(0.0f);
+    }
+    return;
+  }
+
+  const int part = t % kParts;
+  const int split = t / kParts;  // 0..19
+  const int word0 = sub * kRowWords + part * QWD;
+  const int qit = word0 >> 2;
+  const int st0 = word0 & 3;
+  const int group0 = split * kEp4GroupsPerSplit;
+
+  float vals[QWD * 8];
+#pragma unroll
+  for (int i = 0; i < QWD * 8; ++i) vals[i] = 0.0f;
+
+  for (int ri = 0; ri < nvalid; ++ri) {
+    const int route = s_routes[ri];
+    const int expert = s_experts[ri];
+    // Cooperatively compute this route's 640 SwiGLU activations ONCE per CTA
+    // across all kEp4DownSplits * kParts threads (8x-16x fewer pre_act reads & expf!).
+    const float* route_pre = pre_act + static_cast<int64_t>(route) * kGateUp;
+    constexpr int kActPairsPerThread = 16 / kParts;  // 2 for kParts=8, 1 for kParts=16
+#pragma unroll
+    for (int i = 0; i < kActPairsPerThread; ++i) {
+      const int k_pair = part * kActPairsPerThread + i;
+      const int k_off = split * 32 + k_pair * 2;
+      const float2 gt = *reinterpret_cast<const float2*>(route_pre + k_off);
+      const float2 up = *reinterpret_cast<const float2*>(route_pre + kIntermediate + k_off);
+      const __half a0 = __float2half_rn((gt.x / (1.0f + __expf(-gt.x))) * up.x);
+      const __half a1 = __float2half_rn((gt.y / (1.0f + __expf(-gt.y))) * up.y);
+      *reinterpret_cast<__half2*>(act_s + k_off) = __halves2half2(a0, a1);
+    }
+    __syncthreads();
+    uint32_t act[16];
+    const uint4* ap = reinterpret_cast<const uint4*>(act_s + split * 32);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint4 v = ap[i];
+      act[4 * i] = v.x; act[4 * i + 1] = v.y;
+      act[4 * i + 2] = v.z; act[4 * i + 3] = v.w;
+    }
+    const uint32_t* wp = weight + static_cast<int64_t>(expert) * kW2ExpertWords +
+                         static_cast<int64_t>(group0) * (kHidden * 2) +
+                         gnt * 512 + word0;
+    const uint8_t* sp = scales + static_cast<int64_t>(expert) *
+                                     (kIntermediate / kGroupSize) * kHidden +
+                        static_cast<int64_t>(group0) * kHidden +
+                        (gnt * 32 + st0 * 8 + qit) * 8;
+    half2 acc[QWD][4];
+#pragma unroll
+    for (int j = 0; j < QWD; ++j)
+#pragma unroll
+      for (int p = 0; p < 4; ++p) acc[j][p] = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int g = 0; g < kEp4GroupsPerSplit; ++g) {
+      half2 sc[QWD][4];
+#pragma unroll
+      for (int j = 0; j < QWD; ++j) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(
+            sp + static_cast<int64_t>(g) * kHidden + j * 64);
+        vec::expand_scales8(raw.x, raw.y, sc[j]);
+      }
+#pragma unroll
+      for (int r = 0; r < kGroupSize; ++r) {
+        uint32_t w[QWD];
+        vec::load_words<QWD>(
+            wp + static_cast<int64_t>(g) * (kHidden * 2) + r * 32, w);
+        const half2 x = vec::broadcast_half(act, g * kGroupSize + r);
+#pragma unroll
+        for (int j = 0; j < QWD; ++j) {
+          half2 v[4];
+          dequant_fp4x8(w[j], v);
+#pragma unroll
+          for (int p = 0; p < 4; ++p)
+            acc[j][p] = __hfma2(x, __hmul2(sc[j][p], v[p]), acc[j][p]);
+        }
+      }
+    }
+    const float multiplier = global_scales[expert] * kMarlinScaleCompensation *
+                             topk_weights[route];
+#pragma unroll
+    for (int j = 0; j < QWD; ++j)
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        vals[j * 8 + 2 * p] += __fmul_rn(__low2float(acc[j][p]), multiplier);
+        vals[j * 8 + 2 * p + 1] +=
+            __fmul_rn(__high2float(acc[j][p]), multiplier);
+      }
+  }
+
+  float* row = part_s + split * kStride + part * QWD * 8;
+#pragma unroll
+  for (int i = 0; i < QWD * 8; i += 4)
+    *reinterpret_cast<float4*>(row + i) =
+        *reinterpret_cast<const float4*>(vals + i);
+  __syncthreads();
+  if (t < C) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int s_i = 0; s_i < kEp4DownSplits; ++s_i)
+      sum += part_s[s_i * kStride + t];
+    const int word = sub * kRowWords + (t >> 3);
+    const int col = gnt * 256 + (word & 3) * 64 + (word >> 2) * 8 + (t & 7);
+    output[static_cast<int64_t>(token) * kHidden + col] = __float2half_rn(sum);
+  }
+}
+
+}  // namespace ep4
+
 static bool aligned_to(const void* p, uintptr_t a) {
   return (reinterpret_cast<uintptr_t>(p) % a) == 0;
 }
@@ -1380,6 +1773,72 @@ void topk10_softmax(torch::Tensor logits, torch::Tensor topk_weights,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+void decode_ep4(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
+                torch::Tensor w13_scales, torch::Tensor w2_scales,
+                torch::Tensor w13_global, torch::Tensor w2_global,
+                torch::Tensor topk_ids, torch::Tensor topk_weights,
+                torch::Tensor gate_up_partials, torch::Tensor scratch,
+                torch::Tensor output) {
+  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kHalf &&
+                  input.dim() == 2 && input.size(0) >= 1 &&
+                  input.size(0) <= 256 && input.size(1) == kHidden,
+              "input must be CUDA FP16 [M, 2560], 1 <= M <= 256");
+  const int batch_size = static_cast<int>(input.size(0));
+  const int num_routes = batch_size * kTopK;
+  const int max_pairs =
+      (num_routes + (num_routes < ep4::kExperts ? num_routes : ep4::kExperts)) /
+      2;
+  TORCH_CHECK(aligned_to(input.data_ptr(), 16) &&
+                  aligned_to(w13.data_ptr(), 16) &&
+                  aligned_to(w2.data_ptr(), 16) &&
+                  aligned_to(w13_scales.data_ptr(), 16) &&
+                  aligned_to(w2_scales.data_ptr(), 8) &&
+                  aligned_to(gate_up_partials.data_ptr(), 16) &&
+                  aligned_to(scratch.data_ptr(), 16),
+              "decode_ep4 requires 16-byte aligned operands");
+  TORCH_CHECK(gate_up_partials.numel() >=
+                  static_cast<int64_t>(num_routes) * ep4::kGateUp,
+              "gate_up_partials needs at least M*10*1280 FP32 elements");
+
+  const at::cuda::OptionalCUDAGuard guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+  const auto* x = reinterpret_cast<const __half*>(input.data_ptr<at::Half>());
+  const auto* w13p = reinterpret_cast<const uint32_t*>(w13.data_ptr<int>());
+  const auto* s13p = reinterpret_cast<const uint8_t*>(w13_scales.data_ptr());
+  const auto* w2p = reinterpret_cast<const uint32_t*>(w2.data_ptr<int>());
+  const auto* s2p = reinterpret_cast<const uint8_t*>(w2_scales.data_ptr());
+  const int* ids = topk_ids.data_ptr<int>();
+  float* pre = gate_up_partials.data_ptr<float>();
+  auto* out = reinterpret_cast<__half*>(output.data_ptr<at::Half>());
+
+  int* sc = scratch.data_ptr<int>();
+  int4* pair_tasks = reinterpret_cast<int4*>(sc);
+  int* sorted_routes = sc + max_pairs * 4;
+  int* d_num_pairs = sorted_routes + num_routes;
+
+  ep4::build_sorted_and_pairs_kernel<<<1, ep4::kExperts, 0, stream>>>(
+      ids, num_routes, sorted_routes, pair_tasks, d_num_pairs);
+  ep4::gate_up_paired_kernel<3>
+      <<<max_pairs * ep4::kNTiles, ep4::kGateThreads, 0, stream>>>(
+          x, w13p, s13p, w13_global.data_ptr<float>(), pair_tasks, d_num_pairs,
+          pre);
+
+  const float* g2 = w2_global.data_ptr<float>();
+  const float* tw = topk_weights.data_ptr<float>();
+#define EP4_LAUNCH_DOWN(C, QWD, MB)                                          \
+  ep4::down_fused_kernel<C, QWD, MB>                                         \
+      <<<batch_size * (kHidden / C), ep4::kEp4DownSplits * (C / 8) / QWD, 0, \
+         stream>>>(pre, w2p, s2p, g2, ids, tw, batch_size, out)
+  if (batch_size <= 4) {
+    EP4_LAUNCH_DOWN(64, 1, 4);
+  } else {
+    EP4_LAUNCH_DOWN(256, 2, 2);
+  }
+#undef EP4_LAUNCH_DOWN
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace sm70_nvfp4_moe
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1387,6 +1846,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Qwen3.8 small-batch SM70 NVFP4 MoE decode");
   m.def("decode_paired", &sm70_nvfp4_moe::decode_paired,
         "Qwen3.8 batched SM70 NVFP4 MoE decode (M <= 256, pair-chunked)");
+  m.def("decode_ep4", &sm70_nvfp4_moe::decode_ep4,
+        "Qwen3.8 EP4 SM70 NVFP4 MoE decode (E=128, I=640, M <= 256)");
   m.def("decode_legacy", &sm70_nvfp4_moe::decode_legacy,
         "Legacy four-launch decode");
   m.def("topk10_softmax", &sm70_nvfp4_moe::topk10_softmax,

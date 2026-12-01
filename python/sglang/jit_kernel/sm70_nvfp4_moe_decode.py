@@ -102,6 +102,29 @@ def sm70_nvfp4_moe_decode(
     ) and (w2_scales.data_ptr() % 8 == 0)
     device = hidden_states.device
     output = torch.empty_like(hidden_states)
+    if w13.shape[0] == 128 and w13.shape[2] == 2560 and hasattr(ext, "decode_ep4"):
+        gate_up_partials = torch.empty(
+            (num_routes, 1280), dtype=torch.float32, device=device
+        )
+        max_pairs = (num_routes + min(num_routes, 128)) // 2
+        scratch = torch.empty(
+            (max_pairs * 4 + num_routes + 4,), dtype=torch.int32, device=device
+        )
+        ext.decode_ep4(
+            hidden_states,
+            w13,
+            w2,
+            w13_scales,
+            w2_scales,
+            w13_global,
+            w2_global,
+            topk_ids,
+            topk_weights,
+            gate_up_partials,
+            scratch,
+            output,
+        )
+        return output
     paired_min = int(os.environ.get("SGLANG_SM70_MOE_PAIRED_MIN_ROWS", "16"))
     if aligned and batch_size >= paired_min and hasattr(ext, "decode_paired"):
         gate_up_partials = torch.empty(

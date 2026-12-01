@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
-# Validated TP4 V100 v5.3-opt high-concurrency profile: Target-Only, FP16 KV, up to 64 requests (1,302 tok/s agg / 1,452 tok/s dec).
+# Validated TP4 V100 v5.4-opt high-concurrency profile (Target-Only):
+#   - Default (FP16 KV, C64): 1,302 tok/s agg / 1,452 tok/s dec, 0 retractions
+#   - C128 mode (FP8 E5M2 KV + W8A16 Dense):
+#       KV_CACHE_DTYPE=fp8_e5m2 SGLANG_SM70_W8A16_DENSE=1 \
+#       bash scripts/serve_qwen38_flash_next_nvfp4_v100_high_concurrency.sh \
+#         RadixArk/Qwen3.8-Flash-Next-NVFP4 \
+#         --mem-fraction-static 0.85 --max-running-requests 128 \
+#         --max-mamba-cache-size 384 --max-total-tokens 294912 \
+#         --cuda-graph-bs 1 2 4 8 16 24 32 48 64 96 128
+#     -> 1,441 tok/s agg / 1,579 median dec / 1,796 peak server dec tok/s @ C128!
 set -euo pipefail
 
 q38_profile_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -17,6 +26,9 @@ export MAX_JOBS=${MAX_JOBS:-2}
 export SGLANG_SM70_TURBOMIND_OPS_PATH=${SGLANG_SM70_TURBOMIND_OPS_PATH:-$q38_repo_dir/python/sglang/jit_kernel/_sm70_turbomind_v100.so}
 export SGLANG_V100_DECODE_CUDA_BUILD_DIR=${SGLANG_V100_DECODE_CUDA_BUILD_DIR:-$q38_cache_dir/attention}
 export SGLANG_V100_NVFP4_MOE_BUILD_DIR=${SGLANG_V100_NVFP4_MOE_BUILD_DIR:-$q38_cache_dir/moe}
+export SGLANG_SM70_W8A16_BUILD_DIR=${SGLANG_SM70_W8A16_BUILD_DIR:-$q38_cache_dir/w8a16}
+export SGLANG_SM70_W8A16_DENSE=${SGLANG_SM70_W8A16_DENSE:-0}
+export SGLANG_SM70_NVFP4_HMMA_PREFILL=${SGLANG_SM70_NVFP4_HMMA_PREFILL:-1}
 export SGLANG_SM70_BATCHED_MOE=${SGLANG_SM70_BATCHED_MOE:-1}
 export SGLANG_SM70_BATCHED_MOE32=${SGLANG_SM70_BATCHED_MOE32:-1}
 export SGLANG_SM70_BATCHED_FUSIONS=${SGLANG_SM70_BATCHED_FUSIONS:-1}
@@ -29,7 +41,7 @@ export SGLANG_SM70_HC_COMBINE_NORM=${SGLANG_SM70_HC_COMBINE_NORM:-1}
 export SGLANG_SM70_AR_PUSH16=${SGLANG_SM70_AR_PUSH16:-0}
 export SGLANG_CHUNKED_PREFILL_CACHE_ALIGN=${SGLANG_CHUNKED_PREFILL_CACHE_ALIGN:-2048}
 
-mkdir -p "$SGLANG_V100_DECODE_CUDA_BUILD_DIR" "$SGLANG_V100_NVFP4_MOE_BUILD_DIR"
+mkdir -p "$SGLANG_V100_DECODE_CUDA_BUILD_DIR" "$SGLANG_V100_NVFP4_MOE_BUILD_DIR" "$SGLANG_SM70_W8A16_BUILD_DIR"
 
 exec bash "$q38_profile_dir/serve_qwen38_flash_next_nvfp4_v100.sh" "$q38_model" \
     --revision "$q38_revision" \

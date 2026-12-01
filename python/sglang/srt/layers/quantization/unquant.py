@@ -149,6 +149,20 @@ class UnquantizedLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
+            return
+        from sglang.jit_kernel.sm70_w8a16_dense import (
+            preinit_w8a16_runtime,
+            quantize_w8a16_weight,
+            should_quantize_linear,
+        )
+
+        if should_quantize_linear(layer):
+            old_weight = layer.weight
+            preinit_w8a16_runtime(old_weight.device)
+            w_u8, scales = quantize_w8a16_weight(old_weight.data)
+            layer.weight = Parameter(w_u8, requires_grad=False)
+            layer.register_buffer("w8a16_scale", scales)
+            old_weight.data = torch.empty(0, device="cpu")
 
     def apply(
         self,
@@ -156,6 +170,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if layer.weight.dtype == torch.uint8 and hasattr(layer, "w8a16_scale"):
+            from sglang.jit_kernel.sm70_w8a16_dense import w8a16_linear
+
+            return w8a16_linear(x, layer.weight, layer.w8a16_scale, bias)
+
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:

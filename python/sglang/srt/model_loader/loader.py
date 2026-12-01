@@ -781,6 +781,15 @@ class DefaultModelLoader(BaseModelLoader):
                 # parameters onto device for processing and back off after.
                 with device_loading_context(module, target_device):
                     quant_method.process_weights_after_loading(module)
+            else:
+                post_load = getattr(module, "_sm70_w8a16_post_load", None)
+                if post_load is not None:
+                    with device_loading_context(module, target_device):
+                        post_load()
+        if os.environ.get("SGLANG_SM70_W8A16_DENSE", "0") == "1" and torch.cuda.is_available():
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
 
 
 class LayeredModelLoader(DefaultModelLoader):

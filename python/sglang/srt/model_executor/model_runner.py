@@ -2401,7 +2401,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # model: EAGLE/MTP requires spec_info (target hidden states and draft
         # tokens), while DFlash has its own draft inputs.  Besides being an
         # invalid forward, warming that path does not compile a serving shape.
-        if self.is_generation and not self.is_draft_worker:
+        if self.is_generation and not self.is_draft_worker and not self.server_args.enable_dp_attention:
             major, _ = torch.cuda.get_device_capability()
             if major == 7:
                 # TileLang's paged-prefill cache key contains the request batch

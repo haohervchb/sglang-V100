@@ -107,8 +107,19 @@ def fused_experts_none_to_marlin(
         <= sm70_nvfp4_moe_decode_max_rows()
         and hidden_states.shape[1] == 2560
         and tuple(topk_output.topk_ids.shape) == (hidden_states.shape[0], 10)
-        and tuple(quant_info.w13_qweight.shape) == (512, 160, 640)
-        and tuple(quant_info.w2_qweight.shape) == (512, 10, 5120)
+        and (
+            (
+                tuple(quant_info.w13_qweight.shape) == (512, 160, 640)
+                and tuple(quant_info.w2_qweight.shape) == (512, 10, 5120)
+                and runner_config.num_experts == runner_config.num_local_experts == 512
+            )
+            or (
+                tuple(quant_info.w13_qweight.shape) == (128, 160, 2560)
+                and tuple(quant_info.w2_qweight.shape) == (128, 40, 5120)
+                and runner_config.num_experts == 512
+                and runner_config.num_local_experts == 128
+            )
+        )
         and quant_info.weight_bits == 4
         and quant_info.w13_qzeros is None
         and quant_info.w2_qzeros is None
@@ -116,8 +127,6 @@ def fused_experts_none_to_marlin(
         and quant_info.w2_scales.dtype == torch.float8_e4m3fn
         and quant_info.w13_global_scale is not None
         and quant_info.w2_global_scale is not None
-        and quant_info.expert_map is None
-        and runner_config.num_experts == runner_config.num_local_experts == 512
         and runner_config.swiglu_limit is None
         and runner_config.gate_up_input_scale == 1.0
         and runner_config.wide_output_scale == 1.0
@@ -130,6 +139,11 @@ def fused_experts_none_to_marlin(
         )
 
         if sm70_nvfp4_moe_decode_available():
+            dec_topk_ids = (
+                quant_info.expert_map[topk_output.topk_ids]
+                if quant_info.expert_map is not None
+                else topk_output.topk_ids
+            )
             output = sm70_nvfp4_moe_decode(
                 hidden_states,
                 quant_info.w13_qweight,
@@ -138,8 +152,68 @@ def fused_experts_none_to_marlin(
                 quant_info.w2_scales,
                 quant_info.w13_global_scale,
                 quant_info.w2_global_scale,
-                topk_output.topk_ids.view(-1),
+                dec_topk_ids.view(-1),
                 topk_output.topk_weights.view(-1),
+            )
+            return StandardCombineInput(hidden_states=output)
+
+    # Native Volta hmma.884 grouped NVFP4 prefill (2.04x faster than Marlin on
+    # TP4, 2.32x on EP4) reusing the existing Marlin-repacked weights directly.
+    use_sm70_nvfp4_prefill = (
+        hidden_states.dtype == torch.float16
+        and hidden_states.ndim == 2
+        and hidden_states.shape[0] > sm70_nvfp4_moe_decode_max_rows()
+        and quant_info.weight_bits == 4
+        and quant_info.w13_qzeros is None
+        and quant_info.w2_qzeros is None
+        and quant_info.w13_scales.dtype == torch.float8_e4m3fn
+        and quant_info.w2_scales.dtype == torch.float8_e4m3fn
+        and quant_info.w13_global_scale is not None
+        and quant_info.w2_global_scale is not None
+        and quant_info.w13_g_idx is None
+        and quant_info.w2_g_idx is None
+        and runner_config.swiglu_limit is None
+        and runner_config.gate_up_input_scale == 1.0
+        and runner_config.wide_output_scale == 1.0
+        and (routed_scale is None or routed_scale == 1.0)
+    )
+    if use_sm70_nvfp4_prefill:
+        from sglang.jit_kernel.sm70_nvfp4_moe_prefill import (
+            sm70_nvfp4_moe_prefill,
+            sm70_nvfp4_moe_prefill_supported,
+        )
+
+        if sm70_nvfp4_moe_prefill_supported(
+            hidden_states,
+            quant_info.w13_qweight,
+            quant_info.w2_qweight,
+            quant_info.w13_scales,
+            quant_info.w2_scales,
+            quant_info.w13_global_scale,
+            quant_info.w2_global_scale,
+            topk_output.topk_ids,
+            topk_output.topk_weights,
+        ):
+            is_ep = (
+                runner_config.num_experts != runner_config.num_local_experts
+                or quant_info.expert_map is not None
+            )
+            pf_topk_ids = (
+                quant_info.expert_map[topk_output.topk_ids]
+                if quant_info.expert_map is not None
+                else topk_output.topk_ids
+            )
+            output = sm70_nvfp4_moe_prefill(
+                hidden_states,
+                quant_info.w13_qweight,
+                quant_info.w2_qweight,
+                quant_info.w13_scales,
+                quant_info.w2_scales,
+                quant_info.w13_global_scale,
+                quant_info.w2_global_scale,
+                pf_topk_ids,
+                topk_output.topk_weights,
+                is_ep=is_ep,
             )
             return StandardCombineInput(hidden_states=output)
 

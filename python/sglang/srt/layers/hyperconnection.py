@@ -238,6 +238,38 @@ class GatedResidual(HyperConnectionBase):
         self._mix_compute = torch.compile(_mix_compute)
         self._combine_compute = torch.compile(_combine_compute)
 
+    def _sm70_w8a16_post_load(self) -> None:
+        from sglang.jit_kernel.sm70_w8a16_dense import (
+            preinit_w8a16_runtime,
+            quantize_w8a16_weight,
+            w8a16_dense_enabled,
+        )
+
+        if not w8a16_dense_enabled():
+            return
+        w_down = getattr(self, "input_mix_weight_down", None)
+        w_up = getattr(self, "input_mix_weight_up", None)
+        if (
+            w_down is None
+            or w_up is None
+            or w_down.weight.dtype != torch.float16
+            or w_up.weight.dtype != torch.float16
+            or not w_down.weight.is_cuda
+            or (w_down.weight.shape[1] % 64 != 0)
+            or (w_up.weight.shape[1] % 64 != 0)
+        ):
+            return
+        old_wd, old_wu = w_down.weight, w_up.weight
+        preinit_w8a16_runtime(old_wd.device)
+        wd_u8, sd = quantize_w8a16_weight(old_wd.data)
+        wu_u8, su = quantize_w8a16_weight(old_wu.data)
+        w_down.weight = nn.Parameter(wd_u8, requires_grad=False)
+        w_up.weight = nn.Parameter(wu_u8, requires_grad=False)
+        self.register_buffer("input_mix_weight_down_scale", sd)
+        self.register_buffer("input_mix_weight_up_scale", su)
+        old_wd.data = torch.empty(0, device="cpu")
+        old_wu.data = torch.empty(0, device="cpu")
+
     def mix(self, hyper_input: torch.Tensor, normed_input: torch.Tensor | None = None):
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
@@ -256,7 +288,23 @@ class GatedResidual(HyperConnectionBase):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         gate_partials = None
-        if sm70_hc_down_gemv_silu_supported(
+        if (
+            self.input_mix_weight_down.weight.dtype == torch.uint8
+            and hasattr(self, "input_mix_weight_down_scale")
+            and hasattr(self, "input_mix_weight_up_scale")
+        ):
+            from sglang.jit_kernel.sm70_w8a16_dense import w8a16_hc_mix
+
+            mixed_input = w8a16_hc_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_down_scale,
+                self.input_mix_weight_up.weight,
+                self.input_mix_weight_up_scale,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
+        elif sm70_hc_down_gemv_silu_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,

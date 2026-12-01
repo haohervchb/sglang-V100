@@ -233,7 +233,15 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
         if slots == 0:
             return StandardCombineInput(hidden_states=output)
 
-        ids32.copy_(topk.topk_ids)
+        topk_weights = topk.topk_weights
+        if getattr(layer, "moe_ep_size", 1) > 1 or (
+            self.moe_runner_config.num_experts != layer.sm70_num_experts
+        ):
+            local_mask = topk.topk_ids >= 0
+            ids32.copy_(torch.where(local_mask, topk.topk_ids, 0))
+            topk_weights = torch.where(local_mask, topk_weights, 0.0)
+        else:
+            ids32.copy_(topk.topk_ids)
         ops = torch.ops.sglang_sm70_turbomind
         ops.moe_permute_with_scratch(
             x,
@@ -276,7 +284,7 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
         )
         ops.moe_unpermute(
             sorted_output,
-            topk.topk_weights,
+            topk_weights,
             inverse,
             offsets64,
             k,
