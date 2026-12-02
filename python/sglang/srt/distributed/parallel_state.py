@@ -455,6 +455,20 @@ class GroupCoordinator:
                 self.cpu_group, 1 << 22, 6
             )
 
+        self._sm70_nv2_p2p = False
+        if (
+            self.world_size == 4
+            and self.unique_name.startswith("tp")
+            and self.ca_comm is not None
+            and not self.ca_comm.disabled
+            and not getattr(self.ca_comm, "pcie_only", False)
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(self.device) == (7, 0)
+        ):
+            from sglang.jit_kernel.sm70_nv2_p2p import init_nv2_p2p
+
+            self._sm70_nv2_p2p = init_nv2_p2p(self)
+
     def __repr__(self):
         return (
             f"ranks={self.ranks} rank={self.rank} local_rank={self.local_rank} use_pynccl={self.use_pynccl} "
@@ -599,6 +613,19 @@ class GroupCoordinator:
             with self.pynccl_comm.change_state(enable=True):
                 self.pynccl_comm.all_reduce(input_)
                 return input_
+
+        if (
+            getattr(self, "_sm70_nv2_p2p", False)
+            and not is_in_piecewise_cuda_graph()
+            and input_.numel() * input_.element_size() > 16 * 1024 * 1024
+        ):
+            from sglang.jit_kernel.sm70_nv2_p2p import (
+                all_reduce_2shot_f16,
+                can_all_reduce_2shot,
+            )
+
+            if can_all_reduce_2shot(input_):
+                return all_reduce_2shot_f16(input_)
 
         outplace_all_reduce_method = None
         if (
@@ -756,6 +783,15 @@ class GroupCoordinator:
         return output
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        if getattr(self, "_sm70_nv2_p2p", False):
+            from sglang.jit_kernel.sm70_nv2_p2p import (
+                can_reduce_scatter,
+                reduce_scatter_f16,
+            )
+
+            if can_reduce_scatter(output, input):
+                reduce_scatter_f16(output, input)
+                return
         if _is_npu:
             self._reduce_scatter_tensor(output, input)
         else:
@@ -819,6 +855,15 @@ class GroupCoordinator:
             )
 
     def all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        if getattr(self, "_sm70_nv2_p2p", False):
+            from sglang.jit_kernel.sm70_nv2_p2p import (
+                all_gather_f16,
+                can_all_gather,
+            )
+
+            if can_all_gather(output, input):
+                all_gather_f16(output, input)
+                return
         if _is_npu or _is_xpu:
             self._all_gather_into_tensor(output, input)
         else:

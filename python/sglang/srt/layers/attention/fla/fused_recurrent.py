@@ -307,6 +307,24 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     ):
         raise ValueError("All inputs must be on the same device.")
 
+    from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+    if _sm70_gdn.can_packed_decode(
+        mixed_qkv, a, b, A_log, dt_bias, initial_state, out, ssm_state_indices
+    ):
+        return _sm70_gdn.packed_decode(
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            initial_state=initial_state,
+            out=out,
+            ssm_state_indices=ssm_state_indices,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+
     B = mixed_qkv.shape[0]
     if a.shape[0] != B or b.shape[0] != B:
         raise ValueError(

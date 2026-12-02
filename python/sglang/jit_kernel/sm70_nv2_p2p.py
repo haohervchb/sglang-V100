@@ -1,0 +1,425 @@
+"""Native Volta (SM70) 4-GPU Full-Mesh NV2 (300 GB/s) Direct P2P Collectives
+and Fused Branch-Sharded HyperConnection Primitives.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+from pathlib import Path
+from typing import Optional
+
+import torch
+import torch.distributed as dist
+from torch.utils.cpp_extension import load
+
+logger = logging.getLogger(__name__)
+
+_EXT = None
+_EXT_FAILED = False
+_INITIALIZED = False
+_INIT_ATTEMPTED = False
+_NV2_RANK = -1
+
+MAX_PULL_BYTES = 24 * 1024 * 1024
+MAX_PUSH_BYTES = 2 * 1024 * 1024
+
+
+def enabled() -> bool:
+    if os.environ.get("SGLANG_SM70_NV2_P2P", "1") != "1":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+
+
+def is_initialized() -> bool:
+    return _INITIALIZED
+
+
+def _load_ext():
+    global _EXT, _EXT_FAILED
+    if _EXT is not None:
+        return _EXT
+    if _EXT_FAILED:
+        return None
+    src = Path(__file__).resolve().parent / "csrc" / "sm70_nv2_p2p.cu"
+    build_dir = Path(
+        os.environ.get(
+            "SGLANG_SM70_NV2_BUILD_DIR",
+            os.path.expanduser("~/.cache/sglang-v100/sm70_nv2_p2p"),
+        )
+    )
+    build_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = build_dir / ".build.lock"
+    try:
+        with open(lock_path, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            _EXT = load(
+                name="sm70_nv2_p2p_ops",
+                sources=[str(src)],
+                build_directory=str(build_dir),
+                extra_cuda_cflags=[
+                    "-O3",
+                    "--use_fast_math",
+                    "-gencode=arch=compute_70,code=sm_70",
+                    "-std=c++17",
+                ],
+                verbose=False,
+            )
+    except Exception as exc:
+        logger.warning("Failed to build SM70 NV2 P2P extension: %s", exc)
+        _EXT_FAILED = True
+        return None
+    return _EXT
+
+
+def init_nv2_p2p(tp_group) -> bool:
+    """Initialize 4-GPU direct NV2 CUDA IPC buffers over an existing TP4 group."""
+    global _INITIALIZED, _INIT_ATTEMPTED, _NV2_RANK
+    if _INITIALIZED:
+        return True
+    if _INIT_ATTEMPTED:
+        return False
+    _INIT_ATTEMPTED = True
+    if not enabled():
+        return False
+    try:
+        world_size = tp_group.world_size
+        rank = tp_group.rank_in_group
+        cpu_group = getattr(tp_group, "cpu_group", None)
+    except AttributeError:
+        # Plain torch.distributed ProcessGroup
+        world_size = dist.get_world_size(tp_group)
+        rank = dist.get_rank(tp_group)
+        cpu_group = tp_group
+
+    if world_size != 4:
+        return False
+
+    ext = _load_ext()
+    if ext is None:
+        return False
+
+    dev_id = torch.cuda.current_device()
+    # Verify all 3 peers have direct P2P access
+    for other in range(4):
+        if other != dev_id:
+            if not torch.cuda.can_device_access_peer(dev_id, other):
+                logger.info("SM70 NV2 P2P disabled: peer access %d->%d unavailable", dev_id, other)
+                return False
+
+    local_handles = ext.init_local_and_get_handles(rank, dev_id)
+    payload = (dev_id, local_handles)
+    gathered = [None for _ in range(4)]
+    dist.all_gather_object(gathered, payload, group=cpu_group)
+    peer_devices = [item[0] for item in gathered]
+    all_handles = [item[1] for item in gathered]
+
+    ext.open_peer_handles(dev_id, all_handles, peer_devices)
+    dist.barrier(group=cpu_group)
+    _NV2_RANK = rank
+    _INITIALIZED = True
+    if rank == 0:
+        logger.info("SM70 NV2 full-mesh 300 GB/s direct P2P collectives initialized (4x V100).")
+    return True
+
+
+def can_reduce_scatter(out: torch.Tensor, inp: torch.Tensor) -> bool:
+    return (
+        _INITIALIZED
+        and inp.is_cuda
+        and out.is_cuda
+        and inp.dtype == torch.float16
+        and out.dtype == torch.float16
+        and inp.is_contiguous()
+        and out.is_contiguous()
+        and inp.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+        and inp.numel() == out.numel() * 4
+        and inp.numel() % 32 == 0
+        and inp.numel() * 2 <= MAX_PULL_BYTES
+    )
+
+
+def reduce_scatter_f16(out: torch.Tensor, inp: torch.Tensor) -> None:
+    _EXT.nv2_reduce_scatter_f16(out, inp)
+
+
+def can_all_gather(out: torch.Tensor, inp: torch.Tensor) -> bool:
+    return (
+        _INITIALIZED
+        and inp.is_cuda
+        and out.is_cuda
+        and inp.dtype == torch.float16
+        and out.dtype == torch.float16
+        and inp.is_contiguous()
+        and out.is_contiguous()
+        and inp.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+        and out.numel() == inp.numel() * 4
+        and inp.numel() % 8 == 0
+        and out.numel() * 2 <= MAX_PULL_BYTES
+    )
+
+
+def all_gather_f16(out: torch.Tensor, inp: torch.Tensor) -> None:
+    _EXT.nv2_all_gather_f16(out, inp)
+
+
+def can_all_reduce_2shot(inp: torch.Tensor) -> bool:
+    return (
+        _INITIALIZED
+        and inp.is_cuda
+        and inp.dtype == torch.float16
+        and inp.is_contiguous()
+        and inp.data_ptr() % 16 == 0
+        and inp.numel() % 8 == 0
+        and 64 * 1024 <= inp.numel() * 2 <= MAX_PULL_BYTES
+    )
+
+
+def all_reduce_2shot_f16(inp: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    if out is None:
+        out = inp
+    _EXT.nv2_all_reduce_2shot_f16(out, inp)
+    return out
+
+
+def can_push_ar(inp: torch.Tensor) -> bool:
+    return (
+        _INITIALIZED
+        and inp.is_cuda
+        and inp.dtype == torch.float16
+        and inp.is_contiguous()
+        and inp.data_ptr() % 16 == 0
+        and inp.numel() % 8 == 0
+        and inp.numel() * 2 <= MAX_PUSH_BYTES
+    )
+
+
+def push_ar_f16(inp: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    if out is None:
+        out = inp
+    _EXT.nv2_push_ar_f16(out, inp)
+    return out
+
+
+def push_ar_hc_down_gate_f16(
+    partial_down_gate: torch.Tensor,
+    need_gate: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    m = partial_down_gate.shape[0]
+    down_silu = torch.empty((m, 320), dtype=torch.float16, device=partial_down_gate.device)
+    gate_r = torch.empty((m,), dtype=torch.float32, device=partial_down_gate.device) if need_gate else None
+    _EXT.nv2_push_ar_hc_down_gate_f16(partial_down_gate, down_silu, gate_r)
+    return down_silu, gate_r
+
+
+def push_ar_branch_combine_norm_f16(
+    block_out_partial: torch.Tensor,
+    res_r: torch.Tensor,
+    gate_r: torch.Tensor,
+    gamma_r: Optional[torch.Tensor],
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    out_res_r = torch.empty_like(res_r)
+    out_normed_r = torch.empty_like(res_r) if gamma_r is not None else None
+    _EXT.nv2_push_ar_branch_combine_norm_f16(
+        block_out_partial, res_r, gate_r, gamma_r, out_res_r, out_normed_r, float(eps)
+    )
+    return out_res_r, out_normed_r
+
+
+def branch_hc_enter_f16(
+    full_hidden: torch.Tensor,
+    gamma_r: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m = full_hidden.shape[0]
+    out_res_r = torch.empty((m, 2560), dtype=torch.float16, device=full_hidden.device)
+    out_normed_r = torch.empty((m, 2560), dtype=torch.float16, device=full_hidden.device)
+    if m > 0:
+        _EXT.nv2_branch_hc_enter_f16(full_hidden, gamma_r, out_res_r, out_normed_r, float(eps))
+    return out_res_r, out_normed_r
+
+
+def branch_hc_down_gate_gemv_push_ar_f16(
+    x_norm_r: torch.Tensor,
+    w_down_gate_r: torch.Tensor,
+    need_gate: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    m = x_norm_r.shape[0]
+    down_silu = torch.empty((m, 320), dtype=torch.float16, device=x_norm_r.device)
+    gate_r = torch.empty((m,), dtype=torch.float32, device=x_norm_r.device) if need_gate else None
+    _EXT.nv2_branch_hc_down_gate_gemv_push_ar_f16(x_norm_r, w_down_gate_r, down_silu, gate_r)
+    return down_silu, gate_r
+
+
+def branch_hc_up_mul_push_ar_gemv_f16(
+    down_silu: torch.Tensor,
+    w_up_r: torch.Tensor,
+    x_norm_r: torch.Tensor,
+) -> torch.Tensor:
+    out_mixed = torch.empty_like(x_norm_r)
+    _EXT.nv2_branch_hc_up_mul_push_ar_gemv_f16(down_silu, w_up_r, x_norm_r, out_mixed)
+    return out_mixed
+
+
+def branch_hc_sig_mul_push_ar_f16(
+    up_r: torch.Tensor,
+    x_norm_r: torch.Tensor,
+) -> torch.Tensor:
+    out_mixed = torch.empty_like(x_norm_r)
+    _EXT.nv2_branch_hc_sig_mul_push_ar_f16(up_r, x_norm_r, out_mixed)
+    return out_mixed
+
+
+def branch_gather_f16(res_r: torch.Tensor) -> torch.Tensor:
+    m = res_r.shape[0]
+    out_full = torch.empty((m, 10240), dtype=torch.float16, device=res_r.device)
+    if m > 0:
+        _EXT.nv2_branch_gather_f16(res_r, out_full)
+    return out_full
+
+
+_HC_WEIGHT_AG_BUFS: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+_WEIGHT_ARENA_TENSOR: Optional[torch.Tensor] = None
+_WEIGHT_ARENA_READY: bool = False
+_PREFETCH_STREAM: Optional[torch.cuda.Stream] = None
+_SLOT_READY: list[torch.cuda.Event] = []
+_SLOT_FREE: list[torch.cuda.Event] = []
+_SLOT_FREE_RECORDED: list[bool] = [False, False]
+_PENDING_PREFETCH: list[int] = [-1, -1]
+_PREFETCH_CTAS: int = int(os.environ.get("SGLANG_SM70_NV2_PREFETCH_CTAS", "16"))
+_ASYNC_PREFETCH_ENABLED: bool = os.environ.get("SGLANG_SM70_NV2_ASYNC_PREFETCH", "0") == "1"
+
+
+def _ensure_hc_ag_slots(dev: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    slots = _HC_WEIGHT_AG_BUFS.get(idx)
+    if slots is None:
+        slots = [
+            (
+                torch.empty((320, 10240), dtype=torch.float16, device=dev),
+                torch.empty((10240, 320), dtype=torch.float16, device=dev),
+            )
+            for _ in range(2)
+        ]
+        _HC_WEIGHT_AG_BUFS[idx] = slots
+    return slots
+
+
+def register_branch_weight_arena(blocks: list, tp_group) -> bool:
+    """Pack all branch-sharded HC weights into one static read-only CUDA IPC arena
+    for zero-barrier direct NV2 pulls and async prefill weight prefetch."""
+    global _WEIGHT_ARENA_TENSOR, _WEIGHT_ARENA_READY, _PREFETCH_STREAM, _SLOT_READY, _SLOT_FREE
+    if not _INITIALIZED or _WEIGHT_ARENA_READY or not blocks:
+        return _WEIGHT_ARENA_READY
+    if os.environ.get("SGLANG_SM70_NV2_WEIGHT_ARENA", "1") != "1":
+        return False
+    try:
+        cpu_group = getattr(tp_group, "cpu_group", tp_group)
+        dev_id = torch.cuda.current_device()
+        num_blocks = len(blocks)
+        arena_view, local_handle = _EXT.alloc_and_export_weight_arena(dev_id, num_blocks)
+        for idx, blk in enumerate(blocks):
+            arena_view[idx, 0].copy_(blk._branch_w_down_r.reshape(-1))
+            arena_view[idx, 1].copy_(blk._branch_w_up_r.reshape(-1))
+            # Point _branch_w_up_r directly into the static arena to free ~152 MB/GPU
+            blk._branch_w_up_r.data = arena_view[idx, 1].view(2560, 320)
+            blk._sm70_branch_arena_idx = idx
+        torch.cuda.synchronize(dev_id)
+
+        gathered = [None for _ in range(4)]
+        dist.all_gather_object(gathered, local_handle, group=cpu_group)
+        _EXT.open_weight_arena_handles(dev_id, gathered)
+        dist.barrier(group=cpu_group)
+
+        _WEIGHT_ARENA_TENSOR = arena_view
+        _PREFETCH_STREAM = torch.cuda.Stream(device=dev_id)
+        _SLOT_READY = [torch.cuda.Event(), torch.cuda.Event()]
+        _SLOT_FREE = [torch.cuda.Event(), torch.cuda.Event()]
+        _SLOT_FREE_RECORDED[0] = False
+        _SLOT_FREE_RECORDED[1] = False
+        _PENDING_PREFETCH[0] = -1
+        _PENDING_PREFETCH[1] = -1
+        _ensure_hc_ag_slots(torch.device("cuda", dev_id))
+        _WEIGHT_ARENA_READY = True
+        if _NV2_RANK == 0:
+            logger.info(
+                "SM70 NV2 static Branch-HC weight arena registered (%d blocks, zero-barrier async prefetch active).",
+                num_blocks,
+            )
+        return True
+    except Exception as exc:
+        logger.warning("Failed to register SM70 NV2 Branch-HC weight arena: %s", exc)
+        return False
+
+
+def prefetch_hc_weights(block_idx: int, slot: int) -> None:
+    """Asynchronously pull block_idx's full FP16 HC weights over NV2 on _PREFETCH_STREAM."""
+    if (
+        not _ASYNC_PREFETCH_ENABLED
+        or not _WEIGHT_ARENA_READY
+        or block_idx < 0
+        or _PREFETCH_STREAM is None
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    slot = slot & 1
+    slots = _ensure_hc_ag_slots(_WEIGHT_ARENA_TENSOR.device)
+    out_w_down, out_w_up = slots[slot]
+    with torch.cuda.stream(_PREFETCH_STREAM):
+        if _SLOT_FREE_RECORDED[slot]:
+            _PREFETCH_STREAM.wait_event(_SLOT_FREE[slot])
+            _SLOT_FREE_RECORDED[slot] = False
+        _EXT.nv2_direct_gather_hc_weights_f16(block_idx, out_w_down, out_w_up, _PREFETCH_CTAS)
+        _SLOT_READY[slot].record(_PREFETCH_STREAM)
+    _PENDING_PREFETCH[slot] = block_idx
+
+
+def acquire_hc_weights(
+    block_idx: int,
+    w_down_r: torch.Tensor,
+    w_up_r: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Return full [320, 10240] and [10240, 320] FP16 HC weights and slot index."""
+    dev = w_down_r.device
+    slots = _ensure_hc_ag_slots(dev)
+    if _WEIGHT_ARENA_READY and block_idx >= 0:
+        cur = torch.cuda.current_stream(dev)
+        if _PENDING_PREFETCH[0] == block_idx:
+            cur.wait_event(_SLOT_READY[0])
+            _PENDING_PREFETCH[0] = -1
+            return slots[0][0], slots[0][1], 0
+        if _PENDING_PREFETCH[1] == block_idx:
+            cur.wait_event(_SLOT_READY[1])
+            _PENDING_PREFETCH[1] = -1
+            return slots[1][0], slots[1][1], 1
+        # Inline zero-barrier direct gather into slot 0 (wait if slot 0 had a stale prefetch)
+        if _PENDING_PREFETCH[0] != -1:
+            cur.wait_event(_SLOT_READY[0])
+            _PENDING_PREFETCH[0] = -1
+        out_w_down, out_w_up = slots[0]
+        _EXT.nv2_direct_gather_hc_weights_f16(block_idx, out_w_down, out_w_up, 80)
+        return out_w_down, out_w_up, 0
+
+    out_w_down, out_w_up = slots[0]
+    _EXT.nv2_all_gather_hc_weights_f16(w_down_r, w_up_r, out_w_down, out_w_up)
+    return out_w_down, out_w_up, -1
+
+
+def release_hc_weights(slot: int) -> None:
+    if slot in (0, 1) and _WEIGHT_ARENA_READY:
+        _SLOT_FREE[slot].record(torch.cuda.current_stream())
+        _SLOT_FREE_RECORDED[slot] = True
+
+
+def all_gather_hc_weights_f16(
+    w_down_r: torch.Tensor,
+    w_up_r: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_w_down, out_w_up, _ = acquire_hc_weights(-1, w_down_r, w_up_r)
+    return out_w_down, out_w_up

@@ -1300,7 +1300,13 @@ class Qwen4ExpLayerExtensionMixin:
         ple_batch: Optional[_PLEBatch],
         sp_hc_enter: bool = False,
         sp_hc_active: bool = False,
+        branch_hc_enter: bool = False,
+        branch_hc_active: bool = False,
     ):
+        if branch_hc_active and not branch_hc_enter:
+            # Already branch-sharded: hidden_states=res_r, residual=normed_r ([M, 2560])
+            return self.attn_hyper_connection.mix_branch(hidden_states, residual)
+
         hc_dim = self.hc_count * self.hidden_size
         if hidden_states.shape[-1] != hc_dim:
             assert hidden_states.shape[-1] == self.hidden_size
@@ -1322,6 +1328,16 @@ class Qwen4ExpLayerExtensionMixin:
                 hidden_states = hidden_states + self.ple(
                     ple_query, forward_batch, ple_batch
                 )
+
+        if branch_hc_enter:
+            from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+            res_r, normed_r = nv2.branch_hc_enter_f16(
+                hidden_states,
+                self.attn_hyper_connection._branch_gamma_r,
+                self.attn_hyper_connection.hc_norm.variance_epsilon,
+            )
+            return self.attn_hyper_connection.mix_branch(res_r, normed_r)
 
         if sp_hc_enter:
             tp_group = get_tp_group()
@@ -1350,7 +1366,21 @@ class Qwen4ExpLayerExtensionMixin:
         forward_batch: ForwardBatch,
         *,
         sp_hc_active: bool = False,
+        branch_hc_active: bool = False,
     ):
+        if branch_hc_active:
+            from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+            res_r, gate_r = residual
+            res_r, normed_r = nv2.push_ar_branch_combine_norm_f16(
+                hidden_states,
+                res_r,
+                gate_r,
+                self.mlp_hyper_connection._branch_gamma_r,
+                self.mlp_hyper_connection.hc_norm.variance_epsilon,
+            )
+            return self.mlp_hyper_connection.mix_branch(res_r, normed_r)
+
         if not forward_batch.forward_mode.is_idle():
             if sp_hc_active:
                 tp_group = get_tp_group()
@@ -1400,8 +1430,11 @@ class Qwen4ExpLayerExtensionMixin:
         forward_batch: ForwardBatch,
         *,
         sp_hc_active: bool = False,
+        branch_hc_active: bool = False,
     ) -> torch.Tensor:
         if not self.config.num_experts:
+            if branch_hc_active:
+                return self.mlp(hidden_states, use_reduce_scatter=True)
             if sp_hc_active:
                 hidden_states = self.mlp(hidden_states, use_reduce_scatter=True)
                 tp_group = get_tp_group()
@@ -1438,7 +1471,9 @@ class Qwen4ExpLayerExtensionMixin:
             hidden_states = attn_tp_chunks[get_attention_tp_rank()].contiguous()
 
         hidden_states = self.mlp(
-            hidden_states, forward_batch, use_reduce_scatter=sp_hc_active
+            hidden_states,
+            forward_batch,
+            use_reduce_scatter=(sp_hc_active or branch_hc_active),
         )
         if sp_hc_active:
             tp_group = get_tp_group()
@@ -1477,7 +1512,21 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
+        *,
+        branch_hc_active: bool = False,
+        branch_hc_next_gamma_r: Optional[torch.Tensor] = None,
     ):
+        if branch_hc_active:
+            from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+            res_r, gate_r = residual
+            return nv2.push_ar_branch_combine_norm_f16(
+                hidden_states,
+                res_r,
+                gate_r,
+                branch_hc_next_gamma_r,
+                self.mlp_hyper_connection.hc_norm.variance_epsilon,
+            )
         hidden_states = self.mlp_hyper_connection.combine(hidden_states, residual)
         return hidden_states, None
 
@@ -1507,6 +1556,8 @@ class Qwen4ExpLinearDecoderLayer(
 
         sp_hc_enter = kwargs.get("sp_hc_enter", False)
         sp_hc_active = kwargs.get("sp_hc_active", False)
+        branch_hc_enter = kwargs.get("branch_hc_enter", False)
+        branch_hc_active = kwargs.get("branch_hc_active", False)
         hidden_states, residual = self._prepare_qwen4_exp_attn(
             hidden_states,
             residual,
@@ -1514,18 +1565,44 @@ class Qwen4ExpLinearDecoderLayer(
             ple_batch=kwargs.get("ple_batch"),
             sp_hc_enter=sp_hc_enter,
             sp_hc_active=sp_hc_active,
+            branch_hc_enter=branch_hc_enter,
+            branch_hc_active=branch_hc_active,
         )
+
+        if sp_hc_active:
+            _mlp_idx = getattr(self.mlp_hyper_connection, "_sm70_branch_arena_idx", -1)
+            if _mlp_idx >= 0:
+                from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+                _nv2.prefetch_hc_weights(_mlp_idx, 1)
 
         if not forward_batch.forward_mode.is_idle():
             hidden_states = self.linear_attn(hidden_states, forward_batch)
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
-            hidden_states, residual, forward_batch, sp_hc_active=sp_hc_active
+            hidden_states,
+            residual,
+            forward_batch,
+            sp_hc_active=sp_hc_active,
+            branch_hc_active=branch_hc_active,
         )
+        _sp_next_idx = kwargs.get("sp_hc_next_arena_idx", -1)
+        if _sp_next_idx >= 0:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+            _nv2.prefetch_hc_weights(_sp_next_idx, 0)
+
         hidden_states = self._run_qwen4_exp_mlp(
-            hidden_states, forward_batch, sp_hc_active=sp_hc_active
+            hidden_states,
+            forward_batch,
+            sp_hc_active=sp_hc_active,
+            branch_hc_active=branch_hc_active,
         )
-        return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
+        return self._postprocess_qwen4_exp_layer(
+            hidden_states,
+            residual,
+            forward_batch,
+            branch_hc_active=branch_hc_active,
+            branch_hc_next_gamma_r=kwargs.get("branch_hc_next_gamma_r"),
+        )
 
 
 class Qwen4ExpAttentionDecoderLayer(
@@ -1783,6 +1860,8 @@ class Qwen4ExpAttentionDecoderLayer(
     ):
         sp_hc_enter = kwargs.get("sp_hc_enter", False)
         sp_hc_active = kwargs.get("sp_hc_active", False)
+        branch_hc_enter = kwargs.get("branch_hc_enter", False)
+        branch_hc_active = kwargs.get("branch_hc_active", False)
         hidden_states, residual = self._prepare_qwen4_exp_attn(
             hidden_states,
             residual,
@@ -1790,7 +1869,15 @@ class Qwen4ExpAttentionDecoderLayer(
             ple_batch=kwargs.get("ple_batch"),
             sp_hc_enter=sp_hc_enter,
             sp_hc_active=sp_hc_active,
+            branch_hc_enter=branch_hc_enter,
+            branch_hc_active=branch_hc_active,
         )
+
+        if sp_hc_active:
+            _mlp_idx = getattr(self.mlp_hyper_connection, "_sm70_branch_arena_idx", -1)
+            if _mlp_idx >= 0:
+                from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+                _nv2.prefetch_hc_weights(_mlp_idx, 1)
 
         prune_rows = self._mtp_prune_row_indices(hidden_states, forward_batch)
         if not forward_batch.forward_mode.is_idle():
@@ -1812,12 +1899,30 @@ class Qwen4ExpAttentionDecoderLayer(
                     residual = residual.index_select(0, prune_rows)
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
-            hidden_states, residual, forward_batch, sp_hc_active=sp_hc_active
+            hidden_states,
+            residual,
+            forward_batch,
+            sp_hc_active=sp_hc_active,
+            branch_hc_active=branch_hc_active,
         )
+        _sp_next_idx = kwargs.get("sp_hc_next_arena_idx", -1)
+        if _sp_next_idx >= 0:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+            _nv2.prefetch_hc_weights(_sp_next_idx, 0)
+
         hidden_states = self._run_qwen4_exp_mlp(
-            hidden_states, forward_batch, sp_hc_active=sp_hc_active
+            hidden_states,
+            forward_batch,
+            sp_hc_active=sp_hc_active,
+            branch_hc_active=branch_hc_active,
         )
-        return self._postprocess_qwen4_exp_layer(hidden_states, residual, forward_batch)
+        return self._postprocess_qwen4_exp_layer(
+            hidden_states,
+            residual,
+            forward_batch,
+            branch_hc_active=branch_hc_active,
+            branch_hc_next_gamma_r=kwargs.get("branch_hc_next_gamma_r"),
+        )
 
 
 ALL_DECODER_LAYER_TYPES = {
@@ -1877,6 +1982,23 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             getattr(self.layers[idx], "_is_layer_to_capture", False)
             for idx in range(self.start_layer, self.end_layer)
         )
+        # Mark post-PLE HC blocks (layers 2..47 + mixer) eligible for SM70 Branch-Sharded HC
+        if (
+            not self._is_nextn
+            and get_tp_group().world_size == 4
+            and get_attention_tp_size() == 4
+            and not is_dp_attention_enabled()
+            and get_moe_a2a_backend().is_none()
+            and not self._has_captured_layers
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and config.hc_lowrank == 320
+            and os.environ.get("SGLANG_SM70_BRANCH_HC", "1") == "1"
+        ):
+            for idx in range(self._sp_hc_enter_layer, self.end_layer):
+                self.layers[idx].attn_hyper_connection._sm70_branch_hc_eligible = True
+                self.layers[idx].mlp_hyper_connection._sm70_branch_hc_eligible = True
+            self.hyper_connection_mixer._sm70_branch_hc_eligible = True
 
     def forward(
         self,
@@ -1918,6 +2040,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
         )
         sp_enter = self._sp_hc_enter_layer
+        use_branch_hc = (
+            getattr(self.hyper_connection_mixer, "_sm70_branch_sharded", False)
+            and not use_sp_hc
+            and not forward_batch.forward_mode.is_idle()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.float16
+            and 1 <= hidden_states.shape[0] <= 256
+        )
 
         residual = None
         aux_hidden_states = []
@@ -1927,6 +2057,23 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 next_ple = getattr(self.layers[i + 1], "ple", None)
                 if next_ple is not None:
                     next_ple.start_prefetch(ple_batch, forward_batch)
+            b_active = use_branch_hc and i >= sp_enter
+            b_next_gamma = None
+            if b_active:
+                if i + 1 < self.end_layer:
+                    b_next_gamma = self.layers[i + 1].attn_hyper_connection._branch_gamma_r
+                else:
+                    b_next_gamma = self.hyper_connection_mixer._branch_gamma_r
+            sp_next_idx = -1
+            if use_sp_hc and i >= sp_enter - 1:
+                if i + 1 < self.end_layer:
+                    sp_next_idx = getattr(
+                        self.layers[i + 1].attn_hyper_connection, "_sm70_branch_arena_idx", -1
+                    )
+                else:
+                    sp_next_idx = getattr(
+                        self.hyper_connection_mixer, "_sm70_branch_arena_idx", -1
+                    )
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden_states, residual = layer(
                     positions=positions,
@@ -1936,6 +2083,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     ple_batch=ple_batch,
                     sp_hc_enter=(use_sp_hc and i == sp_enter),
                     sp_hc_active=(use_sp_hc and i >= sp_enter),
+                    sp_hc_next_arena_idx=sp_next_idx,
+                    branch_hc_enter=(use_branch_hc and i == sp_enter),
+                    branch_hc_active=b_active,
+                    branch_hc_next_gamma_r=b_next_gamma,
                     captured_last_layer_outputs=(
                         aux_hidden_states
                         if getattr(layer, "_is_layer_to_capture", False)
@@ -1944,6 +2095,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
 
         _commit_ple_batch(ple_batch, forward_batch)
+
+        if use_branch_hc:
+            from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+            res_r, normed_r = hidden_states, residual
+            hidden_states, _ = self.hyper_connection_mixer.mix_branch(res_r, normed_r)
+            hc_hidden_states = nv2.branch_gather_f16(res_r)
+            return hidden_states, hc_hidden_states
 
         if use_sp_hc:
             hc_local = hidden_states

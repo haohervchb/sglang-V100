@@ -771,6 +771,8 @@ class DefaultModelLoader(BaseModelLoader):
     def load_weights_and_postprocess(model, weights, target_device):
         model.load_weights(weights)
 
+        _freed_sm70_weights = False
+        _sm70_branch_blocks = []
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
             if quant_method is not None:
@@ -782,11 +784,21 @@ class DefaultModelLoader(BaseModelLoader):
                 with device_loading_context(module, target_device):
                     quant_method.process_weights_after_loading(module)
             else:
+                branch_hc_post = getattr(module, "_sm70_branch_hc_post_load", None)
+                if branch_hc_post is not None:
+                    with device_loading_context(module, target_device):
+                        if branch_hc_post():
+                            _freed_sm70_weights = True
+                            _sm70_branch_blocks.append(module)
                 post_load = getattr(module, "_sm70_w8a16_post_load", None)
                 if post_load is not None:
                     with device_loading_context(module, target_device):
                         post_load()
-        if os.environ.get("SGLANG_SM70_W8A16_DENSE", "0") == "1" and torch.cuda.is_available():
+        if _sm70_branch_blocks:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+            from sglang.srt.distributed.parallel_state import get_tp_group
+            _nv2.register_branch_weight_arena(_sm70_branch_blocks, get_tp_group())
+        if (_freed_sm70_weights or os.environ.get("SGLANG_SM70_W8A16_DENSE", "0") == "1") and torch.cuda.is_available():
             import gc
             gc.collect()
             torch.cuda.empty_cache()

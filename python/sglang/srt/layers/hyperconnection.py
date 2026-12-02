@@ -237,6 +237,91 @@ class GatedResidual(HyperConnectionBase):
 
         self._mix_compute = torch.compile(_mix_compute)
         self._combine_compute = torch.compile(_combine_compute)
+        self._sm70_branch_hc_eligible = False
+        self._sm70_branch_sharded = False
+        self._sm70_branch_arena_idx = -1
+
+    def _sm70_branch_hc_post_load(self) -> bool:
+        import os
+        from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+        if (
+            not self._sm70_branch_hc_eligible
+            or self._sm70_branch_sharded
+            or os.environ.get("SGLANG_SM70_BRANCH_HC", "1") != "1"
+            or not nv2.is_initialized()
+            or self.hc_count != 4
+            or self.hidden_size != 2560
+            or self.config.hc_lowrank != 320
+        ):
+            return False
+        w_down = getattr(self, "input_mix_weight_down", None)
+        w_up = getattr(self, "input_mix_weight_up", None)
+        if (
+            w_down is None
+            or w_up is None
+            or w_down.weight.dtype != torch.float16
+            or w_up.weight.dtype != torch.float16
+            or not w_down.weight.is_cuda
+            or w_down.weight.shape != (320, 10240)
+            or w_up.weight.shape != (10240, 320)
+        ):
+            return False
+
+        rank = nv2._NV2_RANK
+        dev = w_down.weight.device
+        c0 = rank * 2560
+        c1 = c0 + 2560
+
+        w_up_r = w_up.weight.data[c0:c1, :].contiguous()
+        gamma_r = self.hc_norm.weight.data[c0:c1].contiguous()
+        if hasattr(self, "block_inject_weight") and self.block_inject_weight is not None:
+            dg = torch.zeros((328, 2560), dtype=torch.float16, device=dev)
+            dg[:320].copy_(w_down.weight.data[:, c0:c1])
+            dg[320:324].copy_(self.block_inject_weight.weight.data[:, c0:c1])
+            self._branch_w_down_gate_r = nn.Parameter(dg, requires_grad=False)
+            self._branch_w_down_r = self._branch_w_down_gate_r[:320]
+        else:
+            w_down_r = w_down.weight.data[:, c0:c1].contiguous()
+            self._branch_w_down_gate_r = nn.Parameter(w_down_r, requires_grad=False)
+            self._branch_w_down_r = self._branch_w_down_gate_r
+
+        self._branch_w_up_r = nn.Parameter(w_up_r, requires_grad=False)
+        self.register_buffer("_branch_gamma_r", gamma_r)
+
+        # Free full replicated FP16 weights (~915 MB/GPU saved across 93 post-PLE HC blocks!)
+        w_down.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
+        w_up.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
+        self._sm70_branch_sharded = True
+        return True
+
+    def mix_branch(self, res_r: torch.Tensor, normed_r: torch.Tensor):
+        from sglang.jit_kernel import sm70_hmma_gemm as hmma
+        from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+        m = res_r.shape[0]
+        if m == 0:
+            return res_r.new_empty((0, self.hidden_size), dtype=self.params_dtype), (res_r, None)
+        need_gate = hasattr(self, "block_inject_weight") and self.block_inject_weight is not None
+        if m <= 4:
+            down_silu, gate_r = nv2.branch_hc_down_gate_gemv_push_ar_f16(
+                normed_r, self._branch_w_down_gate_r, need_gate
+            )
+            mixed = nv2.branch_hc_up_mul_push_ar_gemv_f16(
+                down_silu, self._branch_w_up_r, normed_r
+            )
+        else:
+            if m <= 64 and hmma.supported(normed_r, self._branch_w_down_gate_r):
+                dg_part = hmma.linear(normed_r, self._branch_w_down_gate_r)
+            else:
+                dg_part = F.linear(normed_r, self._branch_w_down_gate_r)
+            down_silu, gate_r = nv2.push_ar_hc_down_gate_f16(dg_part, need_gate)
+            if m <= 64 and hmma.supported(down_silu, self._branch_w_up_r):
+                up_r = hmma.linear(down_silu, self._branch_w_up_r)
+            else:
+                up_r = F.linear(down_silu, self._branch_w_up_r)
+            mixed = nv2.branch_hc_sig_mul_push_ar_f16(up_r, normed_r)
+        return mixed, (res_r, gate_r)
 
     def _sm70_w8a16_post_load(self) -> None:
         from sglang.jit_kernel.sm70_w8a16_dense import (
@@ -245,7 +330,7 @@ class GatedResidual(HyperConnectionBase):
             w8a16_dense_enabled,
         )
 
-        if not w8a16_dense_enabled():
+        if not w8a16_dense_enabled() or self._sm70_branch_sharded:
             return
         w_down = getattr(self, "input_mix_weight_down", None)
         w_up = getattr(self, "input_mix_weight_up", None)
@@ -288,8 +373,21 @@ class GatedResidual(HyperConnectionBase):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         gate_partials = None
+        _hc_weight_slot = -1
+        if self._sm70_branch_sharded:
+            from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+            w_down_w, w_up_w, _hc_weight_slot = nv2.acquire_hc_weights(
+                self._sm70_branch_arena_idx,
+                self._branch_w_down_r,
+                self._branch_w_up_r,
+            )
+        else:
+            w_down_w = self.input_mix_weight_down.weight
+            w_up_w = self.input_mix_weight_up.weight
+
         if (
-            self.input_mix_weight_down.weight.dtype == torch.uint8
+            w_down_w.dtype == torch.uint8
             and hasattr(self, "input_mix_weight_down_scale")
             and hasattr(self, "input_mix_weight_up_scale")
         ):
@@ -297,17 +395,17 @@ class GatedResidual(HyperConnectionBase):
 
             mixed_input = w8a16_hc_mix(
                 hyper_input_normed,
-                self.input_mix_weight_down.weight,
+                w_down_w,
                 self.input_mix_weight_down_scale,
-                self.input_mix_weight_up.weight,
+                w_up_w,
                 self.input_mix_weight_up_scale,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
         elif sm70_hc_down_gemv_silu_supported(
             hyper_input_normed,
-            self.input_mix_weight_down.weight,
-            self.input_mix_weight_up.weight,
+            w_down_w,
+            w_up_w,
         ):
             from sglang.jit_kernel.sm70_hc_mix import gate_supported, hc_down_with_gate
 
@@ -316,24 +414,25 @@ class GatedResidual(HyperConnectionBase):
             ):
                 activated_mix_weight_down_out, gate_partials = hc_down_with_gate(
                     hyper_input_normed,
-                    self.input_mix_weight_down.weight,
+                    w_down_w,
                     self.block_inject_weight.weight,
                 )
             else:
                 activated_mix_weight_down_out = sm70_hc_down_gemv_silu(
                     hyper_input_normed,
-                    self.input_mix_weight_down.weight,
+                    w_down_w,
                     self.hc_count,
                 )
             mixed_input = sm70_hc_up_gemv_reduce(
                 activated_mix_weight_down_out,
                 hyper_input_normed,
-                self.input_mix_weight_up.weight,
+                w_up_w,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
         elif (
             self._jit_mix_ok
+            and not self._sm70_branch_sharded
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
             and hyper_input_normed.shape[0] <= 24
@@ -345,47 +444,51 @@ class GatedResidual(HyperConnectionBase):
 
             if self._mix_up_weight_padded is None:
                 self._mix_up_weight_padded = permute_pad_up_weight(
-                    self.input_mix_weight_up.weight, self.hc_count
+                    w_up_w, self.hc_count
                 )
             mixed_input = hc_mix(
                 hyper_input_normed,
-                self.input_mix_weight_down.weight.data,
+                w_down_w.data,
                 self._mix_up_weight_padded,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
         elif 5 <= hyper_input_normed.shape[0] <= 64 and sm70_hmma_hc_mix_supported(
             hyper_input_normed,
-            self.input_mix_weight_down.weight,
-            self.input_mix_weight_up.weight,
+            w_down_w,
+            w_up_w,
             self.hc_count,
             self.hidden_size,
         ):
             mixed_input = sm70_hmma_hc_mix(
                 hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
+                w_down_w,
+                w_up_w,
             ).to(self.params_dtype)
         elif fused_hc_mix_supported(
             hyper_input_normed,
-            self.input_mix_weight_down.weight,
-            self.input_mix_weight_up.weight,
+            w_down_w,
+            w_up_w,
         ):
             mixed_input = fused_hc_mix(
                 hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
+                w_down_w,
+                w_up_w,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
+                w_down_w,
+                w_up_w,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        if _hc_weight_slot >= 0:
+            from sglang.jit_kernel import sm70_nv2_p2p as nv2
+
+            nv2.release_hc_weights(_hc_weight_slot)
         if gate_partials is not None:
             return mixed_input, (hyper_input, hyper_input_normed, gate_partials)
         return mixed_input, (hyper_input, hyper_input_normed)

@@ -1,0 +1,248 @@
+"""Native Volta (SM70) CUDA GDN Packed Decode & MTP Target-Verify Kernels."""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+from pathlib import Path
+from typing import Optional
+
+import torch
+from torch.utils.cpp_extension import load
+
+logger = logging.getLogger(__name__)
+
+_EXT = None
+_EXT_FAILED = False
+
+
+def enabled() -> bool:
+    if os.environ.get("SGLANG_SM70_CUDA_GDN_DECODE", "1") != "1":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+
+
+def _load_ext():
+    global _EXT, _EXT_FAILED
+    if _EXT is not None:
+        return _EXT
+    if _EXT_FAILED:
+        return None
+    src = Path(__file__).resolve().parent / "csrc" / "sm70_gdn_decode.cu"
+    build_dir = Path(
+        os.environ.get(
+            "SGLANG_SM70_GDN_BUILD_DIR",
+            os.path.expanduser("~/.cache/sglang-v100/sm70_gdn_decode"),
+        )
+    )
+    build_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = build_dir / ".build.lock"
+    try:
+        with open(lock_path, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            _EXT = load(
+                name="sm70_gdn_decode_ops",
+                sources=[str(src)],
+                build_directory=str(build_dir),
+                extra_cuda_cflags=[
+                    "-O3",
+                    "-gencode=arch=compute_70,code=sm_70",
+                    "-std=c++17",
+                ],
+                verbose=False,
+            )
+    except Exception as exc:
+        logger.warning("Failed to build SM70 GDN decode extension: %s", exc)
+        _EXT_FAILED = True
+        return None
+    return _EXT
+
+
+def can_packed_decode(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    initial_state: torch.Tensor,
+    out: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+) -> bool:
+    if not enabled():
+        return False
+    if (
+        not (1 <= mixed_qkv.shape[0] <= 8)
+        or mixed_qkv.dtype != torch.float16
+        or a.dtype != torch.float16
+        or b.dtype != torch.float16
+        or initial_state.dtype != torch.float16
+        or out.dtype != torch.float16
+        or A_log.dtype not in (torch.float32, torch.float16)
+        or dt_bias.dtype not in (torch.float32, torch.float16)
+        or ssm_state_indices.dtype not in (torch.int32, torch.int64)
+        or initial_state.ndim != 4
+        or initial_state.shape[2] != 128
+        or initial_state.shape[3] != 128
+        or initial_state.stride(-1) != 1
+        or initial_state.stride(-2) != 128
+        or initial_state.stride(-3) != 128 * 128
+        or not out.is_contiguous()
+        or mixed_qkv.stride(-1) != 1
+    ):
+        return False
+    HV = initial_state.shape[1]
+    qkv_dim = mixed_qkv.shape[1]
+    if qkv_dim <= HV * 128 or (qkv_dim - HV * 128) % 256 != 0:
+        return False
+    H = (qkv_dim - HV * 128) // 256
+    if H <= 0 or HV % H != 0:
+        return False
+    return _load_ext() is not None
+
+
+def packed_decode(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    out: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    HV = initial_state.shape[1]
+    H = (mixed_qkv.shape[1] - HV * 128) // 256
+    _EXT.packed_decode(
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        initial_state,
+        out,
+        ssm_state_indices,
+        float(scale),
+        int(H),
+        int(HV),
+        bool(use_qk_l2norm_in_kernel),
+    )
+    return out, initial_state
+
+
+def can_verify(
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    b: torch.Tensor,
+    initial_state_source: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    intermediate_states_buffer: Optional[torch.Tensor],
+    intermediate_state_indices: Optional[torch.Tensor],
+    is_kda: bool,
+    retrieve_parent_token: Optional[torch.Tensor],
+) -> bool:
+    if not enabled() or is_kda or retrieve_parent_token is not None:
+        return False
+    if (
+        q.ndim != 4
+        or k.ndim != 4
+        or v.ndim != 4
+        or q.shape[0] != 1
+        or q.shape[-1] != 128
+        or k.shape[-1] != 128
+        or v.shape[-1] != 128
+        or q.dtype != torch.float16
+        or k.dtype != torch.float16
+        or v.dtype != torch.float16
+        or a.dtype != torch.float16
+        or b.dtype != torch.float16
+        or initial_state_source.dtype != torch.float16
+        or A_log.dtype not in (torch.float32, torch.float16)
+        or dt_bias.dtype not in (torch.float32, torch.float16)
+        or initial_state_indices.dtype not in (torch.int32, torch.int64)
+        or q.stride(-1) != 1
+        or k.stride(-1) != 1
+        or v.stride(-1) != 1
+        or initial_state_source.stride(-1) != 1
+        or initial_state_source.stride(-2) != 128
+    ):
+        return False
+    H = q.shape[2]
+    HV = v.shape[2]
+    if H <= 0 or HV % H != 0:
+        return False
+    if intermediate_states_buffer is not None:
+        if (
+            intermediate_states_buffer.dtype != torch.float16
+            or intermediate_states_buffer.stride(-1) != 1
+            or intermediate_states_buffer.stride(-2) != 128
+            or intermediate_state_indices is None
+            or intermediate_state_indices.dtype != initial_state_indices.dtype
+        ):
+            return False
+    return _load_ext() is not None
+
+
+def verify(
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    softplus_beta: float,
+    softplus_threshold: float,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    b: torch.Tensor,
+    initial_state_source: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    scale: Optional[float] = None,
+    use_qk_l2norm_in_kernel: bool = False,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    disable_state_update: bool = False,
+    intermediate_states_buffer: Optional[torch.Tensor] = None,
+    intermediate_state_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    B, T, H, K = k.shape
+    HV = v.shape[2]
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    if scale is None:
+        scale = K**-0.5
+    out = q.new_empty(v.shape)
+    quantize_each_step = (
+        intermediate_states_buffer is not None
+        and initial_state_source.dtype in (torch.float16, torch.bfloat16)
+    )
+    _EXT.verify(
+        q,
+        k,
+        v,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        initial_state_source,
+        initial_state_indices,
+        cu_seqlens,
+        intermediate_states_buffer,
+        intermediate_state_indices,
+        out,
+        float(scale),
+        float(softplus_beta),
+        float(softplus_threshold),
+        int(N),
+        int(T),
+        int(H),
+        int(HV),
+        bool(use_qk_l2norm_in_kernel),
+        bool(disable_state_update),
+        bool(quantize_each_step),
+    )
+    return out
