@@ -513,7 +513,31 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         else:
             shared_output = self._forward_shared_experts(hidden_states)
-            final_hidden_states = self._forward_router_experts(hidden_states)
+            _did_set_moe_rs = False
+            if (
+                use_reduce_scatter
+                and self.tp_size == 4
+                and getattr(self.experts, "ep_size", 1) == 1
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.float16
+                and hidden_states.shape[0] >= 256
+                and hidden_states.shape[0] % 4 == 0
+            ):
+                from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+                if _nv2.is_moe_rs_allowed() and _nv2.can_moe_sum_add_rs(
+                    hidden_states.shape[0], hidden_dim, hidden_states.dtype, hidden_states.device
+                ):
+                    _nv2.set_pending_moe_rs(shared_output)
+                    _did_set_moe_rs = True
+            try:
+                final_hidden_states = self._forward_router_experts(hidden_states)
+            finally:
+                if _did_set_moe_rs:
+                    from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+                    _nv2.clear_pending_moe_rs()
+            if _did_set_moe_rs and final_hidden_states.shape[0] * 4 == num_tokens:
+                return final_hidden_states
 
         if shared_output is not None:
             final_hidden_states += shared_output

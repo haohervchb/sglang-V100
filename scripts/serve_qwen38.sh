@@ -7,11 +7,21 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
 Usage: bash serve_qwen38.sh [SGLang arguments]
 
 Serve Flash-Next on port 8082 in this terminal; Ctrl-C stops it.
-Defaults: 4x V100, MTP-3/4, up to 16 requests, FP16 KV, 262K context (v5.5-opt).
-Set PORT to change the port, or SGLANG_PYTHON to select the serving Python.
+Defaults: 4x V100, MTP-3/4, up to 16 requests, FP16 KV, 262K context,
+8K macro-chunks + fused NV2 MoE-RS + .v100w instant boot (v5.6-opt).
+Set PORT to change the port, HOST to change bind address (default 0.0.0.0),
+or SGLANG_PYTHON to select the serving Python.
 No service, boot startup or automatic restart is installed.
 EOF
     exit 0
+fi
+
+if [[ -d /usr/local/cuda-12.8 ]]; then
+    export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.8}
+    case ":$PATH:" in
+        *":/usr/local/cuda-12.8/bin:"*) ;;
+        *) export PATH="/usr/local/cuda-12.8/bin:$PATH" ;;
+    esac
 fi
 
 q38_script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
@@ -47,6 +57,7 @@ if [[ -z ${SGLANG_PYTHON:-} ]]; then
     fi
 fi
 
+export HOST=${HOST:-0.0.0.0}
 export PORT=${PORT:-8082}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3}
 export SGLANG_SM70_MTP_LOCAL_TOP1=${SGLANG_SM70_MTP_LOCAL_TOP1:-1}

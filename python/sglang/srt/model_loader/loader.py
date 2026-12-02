@@ -760,9 +760,13 @@ class DefaultModelLoader(BaseModelLoader):
                     quant_config,
                 )
 
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
+            from sglang.jit_kernel import sm70_v100w_loader as _v100w
+
+            if not _v100w.try_load_v100w_pack(model, model_config, target_device):
+                self.load_weights_and_postprocess(
+                    model, self._get_all_weights(model_config, model), target_device
+                )
+                _v100w.save_v100w_pack(model, model_config)
 
         self.counter_after_loading_weights = time.perf_counter()
         return model.eval()

@@ -81,20 +81,28 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
             layer.w13_weight[:, intermediate_size:],
         )
         w13 = torch.stack((gate, up), dim=2).reshape(-1, hidden_size)
+        layer.w13_weight = None
+        del gate, up
+        torch.cuda.empty_cache()
         ops = torch.ops.sglang_sm70_turbomind
         r13 = ops.f16_prepare(w13)
+        del w13
         w13_k_ld = int(r13[1][0].item())
         w13_tm = r13[0].reshape(num_experts, 2 * intermediate_size, hidden_size)
+        del r13
+        layer.w13_tm_weight = Parameter(w13_tm, requires_grad=False)
+        torch.cuda.empty_cache()
 
         w2 = layer.w2_weight.reshape(-1, intermediate_size)
+        layer.w2_weight = None
+        torch.cuda.empty_cache()
         r2 = ops.f16_prepare(w2)
+        del w2
         w2_k_ld = int(r2[1][0].item())
         w2_tm = r2[0].reshape(num_experts, hidden_size, intermediate_size)
-
-        layer.w13_tm_weight = Parameter(w13_tm, requires_grad=False)
+        del r2
         layer.w2_tm_weight = Parameter(w2_tm, requires_grad=False)
-        layer.w13_weight = None
-        layer.w2_weight = None
+        torch.cuda.empty_cache()
 
         layer.w13_weight_ptrs = Parameter(
             ops.f16_moe_build_ptrs(
@@ -113,6 +121,8 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
         layer.sm70_hidden_size = hidden_size
         layer.sm70_intermediate_size = intermediate_size
         layer.sm70_top_k = self.moe_runner_config.top_k
+        layer.sm70_w13_k_ld = w13_k_ld
+        layer.sm70_w2_k_ld = w2_k_ld
         self._allocate_buffers(layer, 32)
         config = (num_experts, hidden_size, intermediate_size, layer.sm70_top_k)
         if config not in _LOGGED_CONFIGS:

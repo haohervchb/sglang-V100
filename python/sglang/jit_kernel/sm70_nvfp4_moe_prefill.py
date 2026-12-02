@@ -172,7 +172,6 @@ def sm70_nvfp4_moe_prefill(
     use_atomic = is_ep or (
         os.environ.get("SGLANG_SM70_NVFP4_PREFILL_ATOMIC", "0") == "1"
     )
-    output = torch.empty((m, k), dtype=torch.float16, device=device)
     if use_atomic:
         out_f32 = torch.zeros((m, k), dtype=torch.float32, device=device)
         ext.down_fwd(
@@ -189,7 +188,9 @@ def sm70_nvfp4_moe_prefill(
             block_m,
             True,
         )
+        output = torch.empty((m, k), dtype=torch.float16, device=device)
         ext.cast_f32_to_f16(out_f32, output)
+        return output
     else:
         down_out = torch.empty((m * topk, k), dtype=torch.float16, device=device)
         ext.down_fwd(
@@ -206,5 +207,14 @@ def sm70_nvfp4_moe_prefill(
             block_m,
             False,
         )
+        del activated
+        from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+        _rs_active, _rs_shared = _nv2.pop_pending_moe_rs()
+        if _rs_active and _nv2.can_moe_sum_add_rs(m, k, down_out.dtype, device):
+            return _nv2.moe_sum_add_reduce_scatter_f16(
+                down_out.view(m, topk, k), _rs_shared
+            )
+        output = torch.empty((m, k), dtype=torch.float16, device=device)
         moe_sum_reduce_triton(down_out.view(m, topk, k), output, 1.0)
-    return output
+        return output

@@ -1020,12 +1020,94 @@ class Qwen4ExpPLELayer(nn.Module):
                 conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
 
+        extend_lens_cpu = (
+            forward_batch.extend_seq_lens_cpu
+            if not batch.mode.is_target_verify() and not get_is_capture_mode()
+            else None
+        )
+        if (
+            extend_lens_cpu is not None
+            and len(extend_lens_cpu) == batch.lengths.shape[0]
+            and sum(extend_lens_cpu) == x.shape[0]
+            and (
+                batch.lengths.shape[0] == 1
+                or batch.lengths.shape[0] * batch.row_width > 2048
+            )
+        ):
+            # Contiguous extend prefill: avoid allocating padded_seq (B x row_width x C)
+            # and process per-request so ragged multi-request 8K chunks never multiply
+            # transient VRAM by B.
+            weight = self.conv1d.weight.to(dtype=x.dtype)
+            track = _ple_track_targets(forward_batch, batch)
+            if len(extend_lens_cpu) == 1:
+                seq_len = int(extend_lens_cpu[0])
+                st = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
+                conv_in = torch.cat([st, x.transpose(0, 1).unsqueeze(0)], dim=-1)
+                del st
+                conv_out = F.conv1d(
+                    conv_in,
+                    weight,
+                    bias=None,
+                    dilation=self.short_conv_dilation,
+                    groups=self.conv_channels,
+                )
+                conv_state[batch.state_indices] = conv_in[
+                    :, :, seq_len : seq_len + self.short_conv_state_len
+                ].to(dtype=conv_state.dtype)
+                if track is not None:
+                    tr_idx, tr_off_t = track
+                    tr_off = int(tr_off_t[0].item())
+                    conv_state[tr_idx] = conv_in[
+                        :, :, tr_off : tr_off + self.short_conv_state_len
+                    ].to(dtype=conv_state.dtype)
+                del conv_in
+                F.silu(conv_out, inplace=True)
+                out = conv_out.squeeze(0).transpose(0, 1).contiguous()
+                del conv_out
+                return out
+
+            out = x.new_empty(x.shape)
+            track_offsets_cpu = track[1].tolist() if track is not None else None
+            offset = 0
+            for i, raw_len in enumerate(extend_lens_cpu):
+                seq_len = int(raw_len)
+                if seq_len <= 0:
+                    continue
+                xi = x[offset : offset + seq_len]
+                st_idx = batch.state_indices[i : i + 1]
+                st = conv_state.index_select(0, st_idx).to(dtype=x.dtype)
+                conv_in = torch.cat([st, xi.transpose(0, 1).unsqueeze(0)], dim=-1)
+                del st
+                conv_out = F.conv1d(
+                    conv_in,
+                    weight,
+                    bias=None,
+                    dilation=self.short_conv_dilation,
+                    groups=self.conv_channels,
+                )
+                conv_state[st_idx] = conv_in[
+                    :, :, seq_len : seq_len + self.short_conv_state_len
+                ].to(dtype=conv_state.dtype)
+                if track is not None:
+                    tr_idx = track[0][i : i + 1]
+                    tr_off = int(track_offsets_cpu[i])
+                    conv_state[tr_idx] = conv_in[
+                        :, :, tr_off : tr_off + self.short_conv_state_len
+                    ].to(dtype=conv_state.dtype)
+                del conv_in
+                F.silu(conv_out, inplace=True)
+                out[offset : offset + seq_len].copy_(conv_out.squeeze(0).transpose(0, 1))
+                del conv_out
+                offset += seq_len
+            return out
+
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
         padded_seq = x.new_zeros(
             (batch.lengths.shape[0], batch.row_width, self.conv_channels)
         )
         padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
+        del padded_seq, state
         conv_output = F.conv1d(
             conv_input,
             self.conv1d.weight.to(dtype=x.dtype),
@@ -1089,7 +1171,13 @@ class Qwen4ExpPLELayer(nn.Module):
                     dtype=conv_state.dtype
                 )
 
-        return F.silu(conv_output[batch.req_indices, batch.token_offsets])
+        del conv_input
+        if batch.lengths.shape[0] == 1 and x.shape[0] == batch.row_width:
+            out = conv_output.squeeze(0).contiguous()
+        else:
+            out = conv_output[batch.req_indices, batch.token_offsets]
+        del conv_output
+        return F.silu(out, inplace=True)
 
     def forward_idle(self, forward_batch: ForwardBatch) -> None:
         if self._prefetch_state is not None:
@@ -1190,6 +1278,7 @@ class Qwen4ExpPLELayer(nn.Module):
             embeddings = self.ple_embedding(batch, forward_batch)
         key, _ = self.key_proj(embeddings)
         value, _ = self.value_proj(embeddings)
+        del embeddings
         token_count = hidden_states.shape[0]
         hidden_size = self.hidden_size
         hc_count = self.hc_count
@@ -1201,8 +1290,11 @@ class Qwen4ExpPLELayer(nn.Module):
         key = key.reshape(token_count, hc_count, hidden_size)
         query = hidden_states.reshape(token_count, hc_count, hidden_size)
         key_normed = self._apply_ple_norm(self.norm_key, key)
+        del key
         query_normed = self._apply_ple_norm(self.norm_query, query)
+        del query
         gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+        del key_normed, query_normed
         gate = gate / math.sqrt(hidden_size)
         fused_gate_value = False
         if batch.use_decode_fast_path:
@@ -1218,6 +1310,7 @@ class Qwen4ExpPLELayer(nn.Module):
             gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
             gate = torch.sigmoid(gate)
             gated_value = gate * value.unsqueeze(-2)
+        del gate, value
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
@@ -1226,13 +1319,12 @@ class Qwen4ExpPLELayer(nn.Module):
             forward_batch,
             batch,
         )
-        output = gated_value + conv_output
+        del gated_value_normed
+        gated_value.add_(conv_output)
+        del conv_output
+        output = gated_value
         if not batch.use_decode_fast_path:
-            output = torch.where(
-                batch.valid_tokens.unsqueeze(-1),
-                output,
-                torch.zeros_like(output),
-            )
+            output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
         return _pad_token_rows(output, batch.physical_tokens)
 
 
@@ -1470,21 +1562,31 @@ class Qwen4ExpLayerExtensionMixin:
             attn_tp_chunks = list(hidden_states.tensor_split(attn_tp_size))
             hidden_states = attn_tp_chunks[get_attention_tp_rank()].contiguous()
 
-        hidden_states = self.mlp(
-            hidden_states,
-            forward_batch,
-            use_reduce_scatter=(sp_hc_active or branch_hc_active),
-        )
+        _in_tokens = hidden_states.shape[0]
+        if sp_hc_active:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+            _nv2.set_allow_moe_rs(True)
+        try:
+            hidden_states = self.mlp(
+                hidden_states,
+                forward_batch,
+                use_reduce_scatter=(sp_hc_active or branch_hc_active),
+            )
+        finally:
+            if sp_hc_active:
+                from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+                _nv2.set_allow_moe_rs(False)
         if sp_hc_active:
             tp_group = get_tp_group()
-            t_local = hidden_states.shape[0] // tp_group.world_size
-            reduced_local = torch.empty(
-                (t_local, hidden_states.shape[-1]),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
-            tp_group.reduce_scatter_tensor(reduced_local, hidden_states.contiguous())
-            hidden_states = reduced_local
+            t_local = _in_tokens // tp_group.world_size
+            if hidden_states.shape[0] != t_local:
+                reduced_local = torch.empty(
+                    (t_local, hidden_states.shape[-1]),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                tp_group.reduce_scatter_tensor(reduced_local, hidden_states.contiguous())
+                hidden_states = reduced_local
 
         if use_dp_moe_gather:
             hidden_states, global_hidden_states = (
@@ -2024,6 +2126,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         )
         tp_group = get_tp_group()
         tp_size = tp_group.world_size
+        _branch_hc_max_m = int(os.environ.get("SGLANG_SM70_BRANCH_HC_MAX_M", "512"))
         use_sp_hc = (
             not self._is_nextn
             and tp_size > 1
@@ -2035,7 +2138,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and forward_batch.forward_mode.is_extend_without_speculative()
             and not forward_batch.forward_mode.is_idle()
             and hidden_states.is_cuda
-            and hidden_states.shape[0] >= 256
+            and hidden_states.shape[0] > _branch_hc_max_m
             and hidden_states.shape[0] % tp_size == 0
             and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
         )
@@ -2046,7 +2149,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and not forward_batch.forward_mode.is_idle()
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.float16
-            and 1 <= hidden_states.shape[0] <= 256
+            and 1 <= hidden_states.shape[0] <= _branch_hc_max_m
         )
 
         residual = None

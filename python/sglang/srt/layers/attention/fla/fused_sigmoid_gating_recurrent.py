@@ -299,7 +299,7 @@ def fused_sigmoid_gating_delta_rule_update(
     if (
         os.environ.get("SGLANG_SM70_MTP_GDN", "1") == "1"
         and (B, H, HV, K, V) == (1, 4, 12, 128, 128)
-        and T in (2 * N, 4 * N)
+        and T in (2 * N, 3 * N, 4 * N, 5 * N, 6 * N, 8 * N)
         and q.is_cuda
         and q.dtype == torch.float16
         and intermediate_states_buffer is not None

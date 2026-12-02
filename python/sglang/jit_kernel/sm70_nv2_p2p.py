@@ -22,8 +22,8 @@ _INITIALIZED = False
 _INIT_ATTEMPTED = False
 _NV2_RANK = -1
 
-MAX_PULL_BYTES = 24 * 1024 * 1024
-MAX_PUSH_BYTES = 2 * 1024 * 1024
+MAX_PULL_BYTES = 44 * 1024 * 1024
+MAX_PUSH_BYTES = 3 * 1024 * 1024
 
 
 def enabled() -> bool:
@@ -423,3 +423,66 @@ def all_gather_hc_weights_f16(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     out_w_down, out_w_up, _ = acquire_hc_weights(-1, w_down_r, w_up_r)
     return out_w_down, out_w_up
+
+
+_ALLOW_MOE_RS: bool = False
+_PENDING_MOE_RS_SHARED: Optional[torch.Tensor] = None
+_PENDING_MOE_RS_ACTIVE: bool = False
+
+
+def set_allow_moe_rs(flag: bool) -> None:
+    global _ALLOW_MOE_RS
+    _ALLOW_MOE_RS = flag
+
+
+def is_moe_rs_allowed() -> bool:
+    return _ALLOW_MOE_RS
+
+
+def set_pending_moe_rs(shared_out: Optional[torch.Tensor]) -> None:
+    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_ACTIVE
+    _PENDING_MOE_RS_SHARED = shared_out
+    _PENDING_MOE_RS_ACTIVE = True
+
+
+def clear_pending_moe_rs() -> None:
+    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_ACTIVE
+    _PENDING_MOE_RS_SHARED = None
+    _PENDING_MOE_RS_ACTIVE = False
+
+
+def pop_pending_moe_rs() -> tuple[bool, Optional[torch.Tensor]]:
+    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_ACTIVE
+    if not _PENDING_MOE_RS_ACTIVE:
+        return False, None
+    s = _PENDING_MOE_RS_SHARED
+    _PENDING_MOE_RS_SHARED = None
+    _PENDING_MOE_RS_ACTIVE = False
+    return True, s
+
+
+def can_moe_sum_add_rs(m: int, h: int, dtype: torch.dtype, device: torch.device) -> bool:
+    return (
+        _INITIALIZED
+        and os.environ.get("SGLANG_SM70_NV2_FUSED_MOE_RS", "1") == "1"
+        and device.type == "cuda"
+        and dtype == torch.float16
+        and m >= 4
+        and m % 4 == 0
+        and h % 8 == 0
+        and m * h * 2 <= MAX_PULL_BYTES
+    )
+
+
+def moe_sum_add_reduce_scatter_f16(
+    down_out: torch.Tensor,
+    shared_out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    m, _topk, h = down_out.shape
+    out_local = torch.empty((m // 4, h), dtype=torch.float16, device=down_out.device)
+    _EXT.nv2_moe_sum_add_reduce_scatter_f16(
+        down_out.contiguous(),
+        shared_out.contiguous() if shared_out is not None else None,
+        out_local,
+    )
+    return out_local

@@ -29,11 +29,11 @@ namespace sglang::sm70_nv2_p2p {
 
 constexpr int kNumGPU = 4;
 constexpr int kPullSlots = 3;
-constexpr size_t kPullSlotBytes = 24ull * 1024 * 1024;  // 24 MB (> 4096*2560*2B = 20.97 MB)
+constexpr size_t kPullSlotBytes = 44ull * 1024 * 1024;  // 44 MB (> 8192*2560*2B = 41.94 MB)
 constexpr int kPullCTAs = 80;                            // Constant 1 CTA per SM on V100
 
 constexpr int kPushEpochs = 3;
-constexpr size_t kPushRankBytes = 2ull * 1024 * 1024;    // 2 MB per rank per epoch
+constexpr size_t kPushRankBytes = 3ull * 1024 * 1024;    // 3 MB per rank per epoch (supports M<=512 Branch-HC)
 constexpr int kPushCTAs = 32;                            // Constant across ALL Lamport push ops
 
 struct NV2Context {
@@ -1189,6 +1189,100 @@ nv2_all_gather_hc_weights_kernel(
 // ============================================================================
 // IPC Setup & Host Launchers
 // ============================================================================
+
+// ============================================================================
+// 14. FUSED MoE Top-K Sum + Shared Expert Add + 3-Peer Pull ReduceScatter:
+//     down_out   : [M, topk, H] FP16 (H divisible by 8)
+//     shared_out : [M, H] FP16 (optional, may be nullptr)
+//     out_local  : [M/4, H] FP16
+// ============================================================================
+__global__ void __launch_bounds__(512, 2)
+nv2_moe_sum_add_reduce_scatter_f16_kernel(
+    const __half* __restrict__ down_out,
+    const __half* __restrict__ shared_out,
+    __half* __restrict__ out_local,
+    PullPtrs ptrs,
+    uint32_t* __restrict__ d_step,
+    int rank,
+    uint32_t M,
+    uint32_t topk,
+    uint32_t H_u4) {
+  const uint32_t step = d_step[blockIdx.x];
+  const uint32_t slot = step % (uint32_t)kPullSlots;
+  const size_t slot_off = (size_t)slot * kPullSlotBytes;
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = kPullCTAs * 512u;
+  const uint32_t total_u4 = M * H_u4;
+
+  const uint4* down_u4 = reinterpret_cast<const uint4*>(down_out);
+  const uint4* shared_u4 = reinterpret_cast<const uint4*>(shared_out);
+  const uint32_t shard_u4 = total_u4 >> 2;
+  uint4* peer_dst[kNumGPU];
+#pragma unroll
+  for (int p = 0; p < kNumGPU; ++p) {
+    peer_dst[p] = reinterpret_cast<uint4*>(ptrs.data[p] + slot_off) + (size_t)rank * shard_u4;
+  }
+
+  // Phase 1: Sum top-k routed outputs (+ shared) in FP32 and posted-write directly to target peer's NV2 slot!
+  for (uint32_t d = 0; d < 4u; ++d) {
+    const int p = (rank + (int)d) & 3;
+    const uint32_t base = (uint32_t)p * shard_u4;
+    uint4* dst_p = peer_dst[p];
+    for (uint32_t li = tid; li < shard_u4; li += stride) {
+      const uint32_t i = base + li;
+      const uint32_t row = i / H_u4;
+      const uint32_t col = i - row * H_u4;
+      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+      float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+      if (shared_u4 != nullptr) {
+        uint4 sv = __ldg(shared_u4 + i);
+        const __half2* sh = reinterpret_cast<const __half2*>(&sv);
+        float2 a0 = __half22float2(sh[0]);
+        float2 a1 = __half22float2(sh[1]);
+        float2 a2 = __half22float2(sh[2]);
+        float2 a3 = __half22float2(sh[3]);
+        s0 = a0.x; s1 = a0.y; s2 = a1.x; s3 = a1.y;
+        s4 = a2.x; s5 = a2.y; s6 = a3.x; s7 = a3.y;
+      }
+      const size_t row_base = (size_t)row * topk * H_u4 + col;
+      for (uint32_t k = 0; k < topk; ++k) {
+        uint4 dv = __ldg(down_u4 + row_base + (size_t)k * H_u4);
+        const __half2* dh = reinterpret_cast<const __half2*>(&dv);
+        float2 a0 = __half22float2(dh[0]);
+        float2 a1 = __half22float2(dh[1]);
+        float2 a2 = __half22float2(dh[2]);
+        float2 a3 = __half22float2(dh[3]);
+        s0 += a0.x; s1 += a0.y; s2 += a1.x; s3 += a1.y;
+        s4 += a2.x; s5 += a2.y; s6 += a3.x; s7 += a3.y;
+      }
+      uint4 packed;
+      __half2* ph = reinterpret_cast<__half2*>(&packed);
+      ph[0] = __floats2half2_rn(s0, s1);
+      ph[1] = __floats2half2_rn(s2, s3);
+      ph[2] = __floats2half2_rn(s4, s5);
+      ph[3] = __floats2half2_rn(s6, s7);
+      st_vol_u4(dst_p + li, packed);
+    }
+  }
+
+  grid_p2p_barrier(ptrs, rank, step);
+
+  // Phase 2: All 4 peers' slices are now in LOCAL HBM — reduce locally in FP32!
+  const uint4* s0 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)0 * shard_u4;
+  const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)1 * shard_u4;
+  const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)2 * shard_u4;
+  const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)3 * shard_u4;
+  uint4* dst = reinterpret_cast<uint4*>(out_local);
+
+  for (uint32_t i = tid; i < shard_u4; i += stride) {
+    dst[i] = add_4_f16_u4(s0[i], s1[i], s2[i], s3[i]);
+  }
+
+  if (threadIdx.x == 0) {
+    d_step[blockIdx.x] = step + 1u;
+  }
+}
+
 static void check_cuda(cudaError_t err, const char* msg) {
   if (err != cudaSuccess) {
     throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
@@ -1634,6 +1728,27 @@ void nv2_direct_gather_hc_weights_f16(
       g_ctx.rank);
 }
 
+
+void nv2_moe_sum_add_reduce_scatter_f16(
+    torch::Tensor down_out,
+    c10::optional<torch::Tensor> shared_out_opt,
+    torch::Tensor out_local) {
+  c10::cuda::CUDAGuard guard(down_out.device());
+  const uint32_t M = static_cast<uint32_t>(down_out.size(0));
+  const uint32_t topk = static_cast<uint32_t>(down_out.size(1));
+  const uint32_t H = static_cast<uint32_t>(down_out.size(2));
+  const uint32_t H_u4 = H >> 3;
+  const __half* shared_ptr = shared_out_opt.has_value()
+                                 ? reinterpret_cast<const __half*>(shared_out_opt->data_ptr())
+                                 : nullptr;
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  nv2_moe_sum_add_reduce_scatter_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
+      reinterpret_cast<const __half*>(down_out.data_ptr()),
+      shared_ptr,
+      reinterpret_cast<__half*>(out_local.data_ptr()),
+      make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M, topk, H_u4);
+}
+
 }  // namespace sglang::sm70_nv2_p2p
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1654,4 +1769,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("alloc_and_export_weight_arena", &sglang::sm70_nv2_p2p::alloc_and_export_weight_arena);
   m.def("open_weight_arena_handles", &sglang::sm70_nv2_p2p::open_weight_arena_handles);
   m.def("nv2_direct_gather_hc_weights_f16", &sglang::sm70_nv2_p2p::nv2_direct_gather_hc_weights_f16);
+  m.def("nv2_moe_sum_add_reduce_scatter_f16", &sglang::sm70_nv2_p2p::nv2_moe_sum_add_reduce_scatter_f16);
 }
