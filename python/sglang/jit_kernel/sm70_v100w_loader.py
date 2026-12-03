@@ -102,6 +102,7 @@ def _load_ext():
             _EXT = load(
                 name="sm70_v100w_loader_ops",
                 sources=[str(src)],
+                with_cuda=True,
                 build_directory=str(build_dir),
                 extra_cflags=["-O3", "-std=c++17", "-pthread"],
                 extra_ldflags=["-pthread"],
