@@ -176,6 +176,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
             and self.tokenizer_manager.model_config.hf_config.model_type == "gemma4"
         )
+        self.is_inkling2 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and getattr(self.tokenizer_manager.model_config.hf_config, "model_type", None)
+            in ("inkling2", "inkling2_loop")
+        )
 
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
@@ -566,7 +571,7 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
         # GptOss model needs to keep special tokens for harmony parsing
-        if self.is_gpt_oss or self.is_gemma4:
+        if self.is_gpt_oss or self.is_gemma4 or self.is_inkling2:
             request.skip_special_tokens = False
 
         self._patch_mistral_skip_special_tokens(request)

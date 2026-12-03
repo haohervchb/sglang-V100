@@ -677,8 +677,14 @@ def maybe_add_mtp_safetensors(
     baseten-admin/glm-4.7-fp4 where mtp.safetensors exists but
     isn't referenced in model.safetensors.index.json.
     """
-    # Only apply for GLM4Moe architecture with nextn layers
     arch = getattr(hf_config, "architectures", [None])[0]
+    if arch == "Inkling2ForConditionalGenerationMTP" or getattr(hf_config, "model_type", None) == "inkling2_mtp":
+        mtp_path = os.path.join(hf_folder, "mtp.safetensors")
+        if os.path.isfile(mtp_path):
+            return [mtp_path]
+        return hf_weights_files
+
+    # Only apply for GLM4Moe architecture with nextn layers
     num_nextn_layers = getattr(
         getattr(hf_config, "text_config", hf_config),
         "num_nextn_predict_layers",

@@ -15,19 +15,29 @@ logger = logging.getLogger(__name__)
 class _DSparkGraphSampler:
     """Capture-safe greedy proposal tail for the draft CUDA graph."""
 
-    def __init__(self, *, model, lm_head, gamma: int, max_bs: int, device) -> None:
+    def __init__(
+        self,
+        *,
+        model,
+        lm_head,
+        gamma: int,
+        forward_width: int,
+        max_bs: int,
+        device,
+    ) -> None:
         self.model = model
         self.lm_head = lm_head
         self.gamma = int(gamma)
+        self.forward_width = int(forward_width)
         self.out = torch.empty(
             (int(max_bs), self.gamma), dtype=torch.int64, device=device
         )
 
     def __call__(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> None:
-        bs = int(hidden_states.shape[0]) // self.gamma
+        bs = int(hidden_states.shape[0]) // self.forward_width
         proposals = self.model.sample_greedy_block(
-            hidden_states=hidden_states.view(bs, self.gamma, -1),
-            anchor_tokens=input_ids.view(bs, self.gamma)[:, 0],
+            hidden_states=hidden_states.view(bs, self.forward_width, -1),
+            anchor_tokens=input_ids.view(bs, self.forward_width)[:, 0],
             lm_head=self.lm_head,
         )
         self.out[:bs].copy_(proposals)
@@ -71,7 +81,10 @@ class DSparkWorkerV2(DFlashWorkerV2):
             self.draft_model_runner.model_config.hf_config
         )
         self.gamma = int(config.gamma)
-        self.draft_forward_size = self.gamma
+        sample_from_anchor = bool(getattr(self.draft_model, "sample_from_anchor", True))
+        self.draft_forward_size = (
+            self.gamma if sample_from_anchor else int(self.block_size)
+        )
         if int(self.block_size) != self.gamma + 1:
             raise ValueError(
                 "DSPARK target verify width must equal gamma + 1: "
@@ -83,20 +96,32 @@ class DSparkWorkerV2(DFlashWorkerV2):
                 f"{type(self.draft_model).__name__}."
             )
 
-        # The draft evaluates gamma positions; the target evaluates the anchor
-        # plus gamma proposals.  They deliberately use different graph widths.
+        target_model = self.target_worker.model_runner.model
+        lm_head = getattr(target_model, "lm_head", None)
+        if hasattr(self.draft_model, "attach_shared_modules"):
+            embed_fn = (
+                target_model.get_draft_input_embeddings()
+                if hasattr(target_model, "get_draft_input_embeddings")
+                else target_model.get_input_embeddings()
+            )
+            self.draft_model.attach_shared_modules(
+                embed_tokens=embed_fn, lm_head=lm_head
+            )
+        if hasattr(self.draft_model, "ensure_propose_staging"):
+            self.draft_model.ensure_propose_staging(
+                int(self.model_runner.req_to_token_pool.req_to_token.shape[0])
+            )
+
         self._draft_block_spec_info = DFlashVerifyInput(
             draft_token=torch.empty((0,), dtype=torch.long, device=self.device),
             positions=torch.empty((0,), dtype=torch.int64, device=self.device),
-            draft_token_num=self.gamma,
+            draft_token_num=self.draft_forward_size,
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.NULL,
         )
 
         self._graph_sampler: Optional[_DSparkGraphSampler] = None
         if self._draft_cuda_graph_deferred:
-            target_model = self.target_worker.model_runner.model
-            lm_head = getattr(target_model, "lm_head", None)
             if lm_head is None or not hasattr(lm_head, "weight"):
                 raise RuntimeError(
                     "DSPARK requires the target model to expose `lm_head` with `weight`."
@@ -108,6 +133,7 @@ class DSparkWorkerV2(DFlashWorkerV2):
                 model=self.draft_model,
                 lm_head=lm_head,
                 gamma=self.gamma,
+                forward_width=self.draft_forward_size,
                 max_bs=max(int(bs) for bs in graph_bs),
                 device=self.device,
             )

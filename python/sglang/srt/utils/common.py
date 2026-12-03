@@ -575,7 +575,20 @@ def get_available_gpu_memory(
             # memory metric instead.
             free_gpu_memory = psutil.virtual_memory().available
         else:
-            free_gpu_memory, _ = torch.cuda.mem_get_info(gpu_id)
+            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info(gpu_id)
+            cap_gib_str = os.environ.get("SGLANG_V100_VRAM_CAP_GIB", "").strip()
+            if cap_gib_str:
+                cap_bytes = int(float(cap_gib_str) * (1 << 30))
+                if cap_bytes < total_gpu_memory:
+                    if not getattr(get_available_gpu_memory, "_capped_devs", None):
+                        get_available_gpu_memory._capped_devs = set()
+                    if gpu_id not in get_available_gpu_memory._capped_devs:
+                        torch.cuda.set_per_process_memory_fraction(
+                            cap_bytes / float(total_gpu_memory), gpu_id
+                        )
+                        get_available_gpu_memory._capped_devs.add(gpu_id)
+                    used_gpu_memory = total_gpu_memory - free_gpu_memory
+                    free_gpu_memory = max(0, cap_bytes - used_gpu_memory)
 
     elif device == "xpu":
         num_gpus = torch.xpu.device_count()

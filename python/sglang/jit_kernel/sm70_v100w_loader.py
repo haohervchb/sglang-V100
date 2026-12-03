@@ -155,15 +155,21 @@ def _build_signature(model: nn.Module, model_config: Any) -> dict[str, Any]:
     except Exception:
         ep_rank = 0
 
+    raw_mp = str(getattr(model_config, "model_path", "") or "")
+    raw_rev = str(getattr(model_config, "revision", "") or "")
+    if "/hub/models--" in raw_mp:
+        tail = raw_mp.split("/hub/models--", 1)[1]
+        if "/snapshots/" in tail:
+            org_repo, snap_rest = tail.split("/snapshots/", 1)
+            raw_mp = org_repo.replace("--", "/", 1)
+            raw_rev = raw_rev or snap_rest.split("/", 1)[0]
+        else:
+            raw_mp = "hf_hub/" + tail
     return {
         "v": _VERSION,
         "model_class": model.__class__.__name__,
-        "model_path": (
-            "hf_hub/" + str(getattr(model_config, "model_path", "")).split("/hub/models--", 1)[1]
-            if "/hub/models--" in str(getattr(model_config, "model_path", ""))
-            else str(getattr(model_config, "model_path", ""))
-        ),
-        "revision": str(getattr(model_config, "revision", "") or ""),
+        "model_path": raw_mp,
+        "revision": raw_rev,
         "dtype": str(getattr(model_config, "dtype", "")),
         "quant": str(getattr(model_config, "quantization", "") or ""),
         "tp_rank": tp_rank,

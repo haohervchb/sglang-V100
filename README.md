@@ -29,6 +29,8 @@ archived in [docs/v100/legacy-models.md](docs/v100/legacy-models.md).
 
 | Model checkpoint | Measured configuration | 1K prefill | 1K decode | 25K prefill | 25K decode | Results |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `thinkingmachines/Inkling-2-Mini` | DSPARK-7, FP16 KV, Docker/host | 1,928 tok/s (2,383 @ 8K) | 64.9 tok/s | 2,312 tok/s | — | **C8: 131.9 dec; C16: 221.7 dec; 4×16 (<15 GB): 65.5 / 214.0 dec; 2×32 & 2×16 NVLink: 45.3 / 127.5 dec; PCIe 2×32 & 2×16: 43.7 / 116.9 dec; 1×32: 29.2 / 77.3 dec.** [7-profile V100 guide](docs/v100/models/inkling-2-mini.md); [Docker command](#serve-inkling-2-mini-from-docker) |
+| `thinkingmachines/Inkling-2-Mini` | Target only, FP16 KV, Docker/host | 2,045 tok/s (2,422 @ 8K) | 35.2 tok/s | 2,337 tok/s | — | **C4: 78.7 dec; C8: 117.8 dec; C16: 174.2 dec; 4×16 (11.1 GiB): 175.7 dec; 2×32 & 2×16 NVLink: 111.9 / 110.8 dec; PCIe 2×32 & 2×16: 106.6 / 106.0 dec; 1×32: 65.7 dec.** [7-profile V100 guide](docs/v100/models/inkling-2-mini.md) |
 | `RadixArk/Qwen3.8-Flash-Next-NVFP4` | MTP-3/4, FP16 KV, Docker/host v5.6; 1K output | 7,503 tok/s (8K) | 149.2 tok/s | 8,092 tok/s | — | **C4: 403/449 dec; C8: 636/701 dec; C16: 875/938 dec (peak 1,065); 160K TTFT: 20.21s (7,918 tok/s); ~92s `.v100w` warm boot.** [v5.6 guide](docs/v100/models/qwen38-flash-next-nvfp4.md); [Docker command](#serve-qwen38-flash-next-nvfp4-from-docker) |
 | `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Target only, FP16 KV, Docker/host v5.6; 1K output | 7,503 tok/s (8K) | 96.1 tok/s | 8,092 tok/s | — | **C4: 269/278 dec; C8: 475/499 dec; C16: 744/770 dec; C64: 1,302/1,452 dec; ~82s `.v100w` warm boot.** [v5.6 guide](docs/v100/models/qwen38-flash-next-nvfp4.md) |
 | `Qwen/Qwen3.8-27B-FP8` | Target only, E5M2 KV | 2,992 tok/s | 60.9 tok/s | 3,714 tok/s | 56.3 tok/s | **4K prefill/decode: 4,224/63.2; 70K decode: 59.1; 200K decode: 49.6 tok/s** with the SM70 CUDA split-KV decode partial and fused QPN8 gate/up path; [audited FP8 sweep](benchmark/qwen38_27b_fp8_target_e5m2_v100_20260822/README.md) |
@@ -91,9 +93,48 @@ below. Docker creates named cache volumes automatically.
 
 ## Latest model serving guides
 
-The three most recently implemented models on `main` are Qwen3.8 Flash Next,
+The most recently implemented models on `main` are Inkling-2-Mini, Qwen3.8 Flash Next,
 Qwen3.8-27B and MiniMax-H3. Their current launch examples are below. Run one
-server at a time on the four GPUs and activate `sglang-v100` for host commands.
+server at a time on the GPUs and activate `sglang-v100` for host commands.
+
+### Inkling-2-Mini (4×32, 2×32, 1×32, 4×16, 2×16 NVLink & PCIe)
+
+`thinkingmachines/Inkling-2-Mini` (`26B-A5.4B` looped NVFP4 MoE with vision,
+tool calling, `.v100w` instant warm startup, and bundled `mtp.safetensors`
+DSPARK-7 speculative decoding) includes tuned profiles for all 7 common V100
+hardware setups: `nvlink-4x32` (default), `nvlink-2x32`, `1x32`, `nvlink-4x16`,
+`nvlink-2x16`, `pcie-2x32`, and `pcie-2x16`.
+
+#### Serve Inkling-2-Mini from Docker
+
+**No repository checkout is needed.** Extract `inkling2.sh` from the image and launch:
+
+```bash
+export INKLING2_IMAGE=geesegeesegeese/sglang-v100:latest
+docker pull "$INKLING2_IMAGE"
+docker run --rm --entrypoint cat "$INKLING2_IMAGE" /usr/local/bin/inkling2.sh > inkling2.sh
+bash inkling2.sh
+```
+
+Switch hardware topology or speculative mode with `INKLING2_PROFILE` and `INKLING2_SPEC`:
+
+```bash
+# 2x V100 16 GB PCIe (<16 GB/GPU, FP8 E5M2 KV):
+INKLING2_PROFILE=pcie-2x16 bash inkling2.sh recreate
+
+# Single V100 32 GB (target-only):
+INKLING2_PROFILE=1x32 INKLING2_SPEC=none bash inkling2.sh recreate
+```
+
+#### Foreground host launch
+
+```bash
+bash scripts/serve_inkling2_mini_v100.sh --profile nvlink-4x32
+```
+
+See the [full Inkling-2-Mini 7-profile V100 guide](docs/v100/models/inkling-2-mini.md)
+for complete `1K/8K/25.6K` prefill + `C1–C16` decode benchmark tables, VRAM caps,
+multimodal vision, and tool-calling examples.
 
 ### Qwen3.8 Flash Next NVFP4
 
@@ -403,3 +444,4 @@ repository. The relationship column states which kind of use applies.
 | Tensor-core templates used by TurboMind and Marlin builds | [NVIDIA/CUTLASS](https://github.com/NVIDIA/cutlass) | Header/template build dependency. TurboMind uses `da5e086`; Marlin uses CUTLASS `v4.2.1`. | BSD-3-Clause |
 | Qwen3.8 DFlash2 speculative decoding | [z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) | Draft checkpoint, published block configuration, and model contract used by the DFlash2 integration and benchmarks. | Apache-2.0 / model revision `ac04198` |
 | Qwen3.8 DSpark speculative decoding | [RadixArk/Qwen3.8-27B-DSpark](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark) | Draft checkpoint and model configuration used by the DSpark serving path and benchmarks. | See model card |
+| Inkling-2-Mini looped MoE + bundled MTP drafter | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Model checkpoint, vision tower, NVFP4 quantization metadata, and bundled `mtp.safetensors` DSPARK-7 draft checkpoint served on SM70. | Apache-2.0 |

@@ -23,7 +23,8 @@ ENV SGLANG_PYTHON=/opt/venv/bin/python \
     SGLANG_SM70_NV2_BUILD_DIR=/opt/sglang-v100-prebuilt/nv2 \
     SGLANG_SM70_GDN_BUILD_DIR=/opt/sglang-v100-prebuilt/gdn \
     SGLANG_SM70_W8A16_BUILD_DIR=/opt/sglang-v100-prebuilt/w8a16 \
-    SGLANG_SM70_V100W_BUILD_DIR=/opt/sglang-v100-prebuilt/v100w
+    SGLANG_SM70_V100W_BUILD_DIR=/opt/sglang-v100-prebuilt/v100w \
+    SGLANG_SM70_INKLING2_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2
 
 # Build the patched grouped-QSA dependency (including Volta hmma.884 Page4 QSA)
 # inside the image against its Torch ABI. Host shared libraries are excluded.
@@ -62,6 +63,7 @@ COPY scripts/serve_qwen38_flash_next_nvfp4_v100.sh \
      scripts/serve_qwen38_flash_next_nvfp4_v100_high_concurrency.sh \
      scripts/serve_qwen38_flash_next_nvfp4_v100_dp2_ep4.sh \
      scripts/serve_qwen38.sh scripts/qwen38.sh \
+     scripts/serve_inkling2_mini_v100.sh scripts/inkling2.sh \
      scripts/smoke_v100.sh /opt/sglang/scripts/
 COPY docker/v100-entrypoint.sh /usr/local/bin/v100-entrypoint
 
@@ -82,6 +84,7 @@ from sglang.jit_kernel import (
     sm70_w8a16_dense,
     sm70_nvfp4_moe_decode,
     sm70_nvfp4_moe_prefill,
+    sm70_inkling2_ops,
 )
 from sglang.srt.layers.attention.tilelang_fa_v100 import _decode_cuda
 
@@ -91,14 +94,17 @@ assert sm70_gdn_decode._load_ext() is not None
 assert sm70_w8a16_dense._load_ext() is not None
 assert sm70_nvfp4_moe_decode._load_sm70_nvfp4_moe_decode_ops() is not None
 assert sm70_nvfp4_moe_prefill._load_extension() is not None
+assert sm70_inkling2_ops._load_ext() is not None
 assert _decode_cuda._load_sm70_cuda_decode_ops() is not None
-print("All 7 SM70 C++/CUDA extensions pre-compiled & verified!")
+print("All 8 SM70 C++/CUDA extensions pre-compiled & verified!")
 PY
 RUN chmod -R a+rwX /opt/sglang-v100-prebuilt \
-    && for q38_script in /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh; do bash -n "$q38_script" || exit; done \
-    && chmod +x /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/smoke_v100.sh \
+    && for v100_script in /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/*inkling2*.sh; do bash -n "$v100_script" || exit; done \
+    && chmod +x /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/*inkling2*.sh /opt/sglang/scripts/smoke_v100.sh \
     && ln -sf /opt/sglang/scripts/serve_qwen38.sh /usr/local/bin/serve-qwen38 \
-    && ln -sf /opt/sglang/scripts/qwen38.sh /usr/local/bin/qwen38.sh
+    && ln -sf /opt/sglang/scripts/qwen38.sh /usr/local/bin/qwen38.sh \
+    && ln -sf /opt/sglang/scripts/serve_inkling2_mini_v100.sh /usr/local/bin/serve-inkling2 \
+    && ln -sf /opt/sglang/scripts/inkling2.sh /usr/local/bin/inkling2.sh
 
 # Revision metadata comes last so it does not invalidate native build layers.
 ARG SGLANG_SOURCE_REVISION=unknown

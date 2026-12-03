@@ -47,9 +47,9 @@ def parse_dspark_draft_config(config: Any) -> DSparkDraftConfig:
         raise ValueError(f"DSPARK block_size (gamma) must be positive, got {gamma}.")
     if markov_rank <= 0:
         raise ValueError(f"DSPARK markov_rank must be positive, got {markov_rank}.")
-    if markov_head_type != "vanilla":
+    if markov_head_type not in ("vanilla", "rnn_hidden"):
         raise ValueError(
-            "The V100 DSPARK worker currently supports the vanilla Markov head; "
+            "The V100 DSPARK worker supports vanilla and rnn_hidden Markov heads; "
             f"got markov_head_type={markov_head_type!r}."
         )
     if mask_token_id is None:

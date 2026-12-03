@@ -170,7 +170,7 @@ class SpeculativeAlgorithm(Enum):
         return self.is_eagle() or self.is_standalone()
 
     def get_num_tokens_per_bs_for_target_verify(
-        self, num_draft_tokens: int, is_draft_worker: bool
+        self, num_draft_tokens: int, is_draft_worker: bool, model=None
     ) -> int:
         # FIXME: Remove this after the forward mode refactor. Target verify is
         # essentially a fixed sequence length prefill/extend with full cuda
@@ -178,6 +178,8 @@ class SpeculativeAlgorithm(Enum):
         # other cases which is not target verify but fixed length prefill.
         # Here, we expose this interface to allow the other use cases.
         if self.is_dspark() and is_draft_worker:
+            if model is not None and getattr(model, "sample_from_anchor", True) is False:
+                return num_draft_tokens
             # DSpark proposes gamma tokens from gamma draft positions, then the
             # target verifies the anchor plus those gamma proposals.
             return num_draft_tokens - 1

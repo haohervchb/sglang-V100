@@ -762,7 +762,9 @@ class DefaultModelLoader(BaseModelLoader):
 
             from sglang.jit_kernel import sm70_v100w_loader as _v100w
 
-            if not _v100w.try_load_v100w_pack(model, model_config, target_device):
+            if _v100w.try_load_v100w_pack(model, model_config, target_device):
+                _post_load_weights(model)
+            else:
                 self.load_weights_and_postprocess(
                     model, self._get_all_weights(model_config, model), target_device
                 )

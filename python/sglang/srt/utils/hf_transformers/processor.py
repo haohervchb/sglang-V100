@@ -24,6 +24,10 @@ from transformers import (
 )
 
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
+from sglang.srt.multimodal.inkling2_mm import Inkling2HFProcessor
+
+_CUSTOMIZED_MM_PROCESSOR.setdefault("inkling2", Inkling2HFProcessor)
+_CUSTOMIZED_MM_PROCESSOR.setdefault("inkling2_loop", Inkling2HFProcessor)
 from sglang.srt.utils import logger
 
 from .common import (

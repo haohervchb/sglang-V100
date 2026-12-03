@@ -645,7 +645,7 @@ class CudaGraphRunner:
             self.capture_forward_mode = ForwardMode.TARGET_VERIFY
             self.num_tokens_per_bs = (
                 model_runner.spec_algorithm.get_num_tokens_per_bs_for_target_verify(
-                    self.speculative_num_draft_tokens, model_runner.is_draft_worker
+                    self.speculative_num_draft_tokens, model_runner.is_draft_worker, model=model_runner.model
                 )
             )
         elif self.is_dllm:
@@ -1461,6 +1461,7 @@ class CudaGraphRunner:
                     self.model_runner.spec_algorithm.get_num_tokens_per_bs_for_target_verify(
                         self.model_runner.server_args.speculative_num_draft_tokens,
                         self.model_runner.is_draft_worker,
+                        model=self.model_runner.model,
                     )
                 ),
                 custom_mask=(

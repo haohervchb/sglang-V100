@@ -79,6 +79,8 @@ class FunctionCallParser:
         "minimax-m2": MinimaxM2Detector,
         "trinity": TrinityDetector,
         "interns1": InternlmDetector,
+        "inkling2": __import__("sglang.srt.function_call.inkling2_detector", fromlist=["Inkling2Detector"]).Inkling2Detector,
+        "inkling": __import__("sglang.srt.function_call.inkling2_detector", fromlist=["Inkling2Detector"]).Inkling2Detector,
         "hermes": HermesDetector,
         "hunyuan": HunyuanDetector,
         "gigachat3": GigaChat3Detector,

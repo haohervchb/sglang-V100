@@ -331,9 +331,9 @@ def _handle_dspark(server_args: "ServerArgs") -> None:
     if server_args.pp_size != 1:
         raise ValueError("DSPARK speculative decoding only supports pp_size == 1.")
     if server_args.speculative_draft_model_path is None:
-        raise ValueError(
-            "DSPARK speculative decoding requires --speculative-draft-model-path."
-        )
+        server_args.speculative_draft_model_path = server_args.model_path
+        if server_args.speculative_draft_model_revision is None:
+            server_args.speculative_draft_model_revision = server_args.revision
 
     draft_hf_config = None
     try:
@@ -345,14 +345,20 @@ def _handle_dspark(server_args: "ServerArgs") -> None:
             revision=server_args.speculative_draft_model_revision,
             model_override_args=json.loads(server_args.json_model_override_args),
         )
+        if getattr(draft_hf_config, "model_type", None) in ("inkling2", "inkling2_loop"):
+            from sglang.srt.configs.inkling2 import Inkling2MTPConfig
+            draft_hf_config = Inkling2MTPConfig.from_target(draft_hf_config)
     except Exception as e:
         logger.warning("Failed to inspect the DSPARK draft config: %s", e)
 
     if draft_hf_config is not None:
         architectures = getattr(draft_hf_config, "architectures", None) or []
-        if "DSparkDraftModel" not in architectures:
+        if not any(
+            a in ("DSparkDraftModel", "Inkling2ForConditionalGenerationMTP")
+            for a in architectures
+        ):
             raise ValueError(
-                "DSPARK requires a DSparkDraftModel checkpoint, but got "
+                "DSPARK requires a DSparkDraftModel or Inkling2ForConditionalGenerationMTP checkpoint, but got "
                 f"architectures={architectures}."
             )
         if (
@@ -370,7 +376,9 @@ def _handle_dspark(server_args: "ServerArgs") -> None:
 
     gamma = server_args.speculative_dspark_block_size
     if gamma is None and draft_hf_config is not None:
-        gamma = getattr(draft_hf_config, "block_size", None)
+        gamma = getattr(draft_hf_config, "dspark_block_size", None)
+        if gamma is None:
+            gamma = getattr(draft_hf_config, "block_size", None)
     if gamma is None:
         gamma = 7
         logger.warning("DSPARK block size is not set; defaulting gamma to 7.")

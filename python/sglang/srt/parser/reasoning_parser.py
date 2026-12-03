@@ -629,6 +629,8 @@ class ReasoningParser:
         "nemotron_3": Nemotron3Detector,
         "interns1": Qwen3Detector,
         "gemma4": Gemma4Detector,
+        "inkling": __import__("sglang.srt.parser.inkling_parser", fromlist=["InklingReasoningDetector"]).InklingReasoningDetector,
+        "inkling2": __import__("sglang.srt.parser.inkling_parser", fromlist=["InklingReasoningDetector"]).InklingReasoningDetector,
     }
 
     def __init__(

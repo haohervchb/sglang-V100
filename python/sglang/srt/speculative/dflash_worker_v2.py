@@ -405,6 +405,10 @@ class DFlashWorkerV2(DFlashWorker):
                 cache_loc=batch.out_cache_loc,
                 positions=positions,
             )
+            if hasattr(self.draft_model, "store_f_rnn"):
+                last_row_ids = torch.cumsum(ctx_lens.to(torch.int64), dim=0) - 1
+                last_rows = logits_output.hidden_states.index_select(0, last_row_ids)
+                self.draft_model.store_f_rnn(batch.req_pool_indices, last_rows)
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -532,8 +536,11 @@ class DFlashWorkerV2(DFlashWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
-        noise_embedding = embed_module(block_ids[:, :draft_forward_size])
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+        if hasattr(self.draft_model, "forward_embed"):
+            input_embeds = None
+        else:
+            noise_embedding = embed_module(block_ids[:, :draft_forward_size])
+            input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
 
         positions = positions_2d.reshape(-1)
         draft_positions = positions_2d[:, :draft_forward_size].reshape(-1)
@@ -796,6 +803,8 @@ class DFlashWorkerV2(DFlashWorker):
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 commit_lens=commit_lens,
             )
+        if hasattr(target_model, "commit_verify_sconv"):
+            target_model.commit_verify_sconv(batch.req_pool_indices, commit_lens)
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
@@ -817,6 +826,13 @@ class DFlashWorkerV2(DFlashWorker):
             positions=positions,
             commit_lens=commit_lens,
         )
+        if hasattr(self.draft_model, "store_verify_commit"):
+            self.draft_model.store_verify_commit(
+                req_pool_indices=batch.req_pool_indices,
+                verify_hidden=hidden,
+                commit_lens=commit_lens,
+                stride=int(self.block_size),
+            )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

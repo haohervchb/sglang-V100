@@ -1289,6 +1289,18 @@ class DFlashWorker:
                 commit_lens = commit_lens.to(torch.int32)
 
         with torch.inference_mode():
+            if not getattr(self.draft_model, "supports_fused_context_kv", True) and hasattr(
+                self.draft_model, "write_target_hidden_kv"
+            ):
+                self.draft_model.write_target_hidden_kv(
+                    target_hidden=target_hidden,
+                    pool=self.draft_model_runner.token_to_kv_pool,
+                    positions=positions,
+                    cache_loc=cache_loc,
+                    cache_loc_2d=cache_loc_2d,
+                    commit_lens=commit_lens,
+                )
+                return
             ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
 
             if cache_loc_2d is not None:

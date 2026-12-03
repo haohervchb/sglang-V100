@@ -459,6 +459,10 @@ class ModelConfig:
         ):
             self.hf_config = self.hf_text_config
             self.hf_config.architectures = ["Step3p5MTP"]
+        if is_draft_model and getattr(self.hf_config, "model_type", None) in ("inkling2", "inkling2_loop"):
+            from sglang.srt.configs.inkling2 import Inkling2MTPConfig
+            self.hf_config = Inkling2MTPConfig.from_target(self.hf_config)
+            self.hf_text_config = self.hf_config
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",
@@ -1034,6 +1038,14 @@ class ModelConfig:
 
     def _parse_modelopt_quant_config(self, quant_config_dict: dict) -> Optional[dict]:
         """Parse ModelOpt quantization config and return the appropriate quant_method."""
+        if (
+            "model" in quant_config_dict
+            and isinstance(quant_config_dict["model"], dict)
+            and "parameter_groups" in quant_config_dict["model"]
+        ):
+            if self.is_draft_model:
+                return None
+            return {"quant_method": "inkling2", **quant_config_dict}
         json_quant_configs = quant_config_dict["quantization"]
         quant_algo = json_quant_configs.get("quant_algo", None)
 
@@ -1708,6 +1720,9 @@ def is_hybrid_swa_model(
         "Gemma4ForCausalLM",
         "Gemma4ForConditionalGeneration",
         "LagunaForCausalLM",
+        "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
+        "Inkling2ForConditionalGenerationMTP",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
         return True
@@ -1730,7 +1745,15 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = [
             i for i in range(num_hidden_layers) if (i + 1) % 4 == 0
         ]
-    elif "GptOssForCausalLM" in model_architectures:
+    elif any(
+        arch in (
+            "GptOssForCausalLM",
+            "Inkling2ForConditionalGeneration",
+            "Inkling2LoopForConditionalGeneration",
+            "Inkling2ForConditionalGenerationMTP",
+        )
+        for arch in model_architectures
+    ):
         layer_types = getattr(hf_text_config, "layer_types", [])
         swa_attention_layer_ids = [
             i for i, x in enumerate(layer_types) if x == "sliding_attention"

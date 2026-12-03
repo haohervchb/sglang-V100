@@ -2728,7 +2728,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             capture_forward_mode = ForwardMode.TARGET_VERIFY
             num_tokens_per_bs = (
                 self.spec_algorithm.get_num_tokens_per_bs_for_target_verify(
-                    self.server_args.speculative_num_draft_tokens, self.is_draft_worker
+                    self.server_args.speculative_num_draft_tokens, self.is_draft_worker, model=self.model
                 )
             )
 
@@ -2884,6 +2884,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     draft_token_num=self.spec_algorithm.get_num_tokens_per_bs_for_target_verify(
                         self.server_args.speculative_num_draft_tokens,
                         self.is_draft_worker,
+                        model=self.model,
                     ),
                     custom_mask=None,
                     capture_hidden_mode=(
