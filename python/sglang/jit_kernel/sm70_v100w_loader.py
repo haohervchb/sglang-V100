@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import struct
 import time
 from pathlib import Path
@@ -70,12 +71,14 @@ def enabled() -> bool:
 
 
 def pack_dir() -> Path:
-    return Path(
-        os.environ.get(
-            "SGLANG_SM70_FAST_PACK_DIR",
-            os.path.expanduser("~/.cache/sglang-v100/v100w_packs"),
-        )
-    )
+    explicit = os.environ.get("SGLANG_SM70_FAST_PACK_DIR")
+    if explicit:
+        return Path(explicit)
+    legacy = Path(os.path.expanduser("~/.cache/sglang-v100/qwen38-v56-packs"))
+    if legacy.is_dir() and any(legacy.glob("*.v100w")):
+        return legacy
+    hf_home = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+    return Path(hf_home) / "v100w-packs"
 
 
 def _load_ext():
@@ -154,7 +157,11 @@ def _build_signature(model: nn.Module, model_config: Any) -> dict[str, Any]:
     return {
         "v": _VERSION,
         "model_class": model.__class__.__name__,
-        "model_path": str(getattr(model_config, "model_path", "")),
+        "model_path": (
+            "hf_hub/" + str(getattr(model_config, "model_path", "")).split("/hub/models--", 1)[1]
+            if "/hub/models--" in str(getattr(model_config, "model_path", ""))
+            else str(getattr(model_config, "model_path", ""))
+        ),
         "revision": str(getattr(model_config, "revision", "") or ""),
         "dtype": str(getattr(model_config, "dtype", "")),
         "quant": str(getattr(model_config, "quantization", "") or ""),
@@ -385,7 +392,37 @@ def save_v100w_pack(model: nn.Module, model_config: Any) -> bool:
         cpu_data_nbytes,
     )
 
+    # Check available disk space before writing (~30.5 GiB/rank for target, ~1.3 GiB/rank for MTP).
+    # Require space for all missing rank packs + 6 GiB headroom so low-disk Docker/host setups
+    # skip cleanly instead of hitting ENOSPC mid-write.
+    missing_ranks = sum(
+        1
+        for r in range(int(sig["tp_size"]))
+        if not _pack_path_for(dict(sig, tp_rank=r)).exists()
+    )
+    min_free_all = total_size * max(1, missing_ranks) + (6 << 30)
+    try:
+        free_now = shutil.disk_usage(dst_path.parent).free
+    except OSError:
+        free_now = 0
+    if free_now < min_free_all:
+        if int(sig["tp_rank"]) == 0:
+            logger.info(
+                "SM70 v100w: skipping fast-pack cache build in %s (%.1f GiB free, need %.1f GiB across %d rank(s)); continuing normally.",
+                dst_path.parent,
+                free_now / (1024**3),
+                min_free_all / (1024**3),
+                max(1, missing_ranks),
+            )
+        return False
+
     def _write_my_file() -> bool:
+        try:
+            if shutil.disk_usage(dst_path.parent).free < total_size + (4 << 30):
+                logger.warning("SM70 v100w: insufficient disk space in %s for %s; skipping.", dst_path.parent, dst_path.name)
+                return False
+        except OSError:
+            return False
         t0 = time.perf_counter()
         try:
             with open(tmp_path, "wb") as f:

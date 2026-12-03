@@ -1,26 +1,35 @@
 # syntax=docker/dockerfile:1.7
-# Balanced Flash-Next profile, with the validated native SM70 stack from v4.
+# Validated Flash-Next v5.6-opt profile, built atop the native SM70 stack from v4.
 FROM geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v4@sha256:9aa44672321e21e38e6727a218cd67710e683c195fc2fc713f482e85e2d61735
 
 ENV SGLANG_PYTHON=/opt/venv/bin/python \
     PORT=8082 \
+    HOST=0.0.0.0 \
     CUDA_VISIBLE_DEVICES=0,1,2,3 \
     PYTHONUNBUFFERED=1 \
     MAX_JOBS=2 \
     NVCC_THREADS=2 \
     CXX=/usr/bin/g++-12 \
-    SGLANG_SM70_MTP_LOCAL_TOP1=0 \
-    SGLANG_SM70_HC_COMBINE_NORM=0 \
+    TORCH_CUDA_ARCH_LIST=7.0 \
+    SGLANG_SM70_MTP_LOCAL_TOP1=1 \
+    SGLANG_SM70_HC_COMBINE_NORM=1 \
     SGLANG_SM70_AR_PUSH16=0 \
+    SGLANG_SM70_FAST_PACK=1 \
     SGLANG_MM_PREPROCESS_ON_CPU=1 \
     TVM_FFI_CACHE_DIR=/root/sglang-v100-jit/tvm-ffi \
     TORCH_EXTENSIONS_DIR=/root/sglang-v100-jit/torch_extensions \
-    SGLANG_V100_NVFP4_MOE_BUILD_DIR=/root/sglang-v100-jit/nvfp4_moe \
-    SGLANG_V100_DECODE_CUDA_BUILD_DIR=/root/sglang-v100-jit/longctx_decode
+    SGLANG_V100_NVFP4_MOE_BUILD_DIR=/opt/sglang-v100-prebuilt/nvfp4_moe \
+    SGLANG_V100_DECODE_CUDA_BUILD_DIR=/opt/sglang-v100-prebuilt/longctx_decode \
+    SGLANG_SM70_NV2_BUILD_DIR=/opt/sglang-v100-prebuilt/nv2 \
+    SGLANG_SM70_GDN_BUILD_DIR=/opt/sglang-v100-prebuilt/gdn \
+    SGLANG_SM70_W8A16_BUILD_DIR=/opt/sglang-v100-prebuilt/w8a16 \
+    SGLANG_SM70_V100W_BUILD_DIR=/opt/sglang-v100-prebuilt/v100w
 
-# Build the patched grouped-QSA dependency inside the image, against its Torch
-# ABI. Host shared libraries are excluded from the Docker build context.
+# Build the patched grouped-QSA dependency (including Volta hmma.884 Page4 QSA)
+# inside the image against its Torch ABI. Host shared libraries are excluded.
 COPY scripts/setup_v100_grouped_qsa.py /opt/sglang/scripts/
+COPY python/sglang/jit_kernel/csrc/sm70_grouped_qsa_hmma.cu \
+     /opt/sglang/python/sglang/jit_kernel/csrc/
 COPY python/sglang/jit_kernel/third_party/flash_v100/grouped_masked_kv.patch \
      python/sglang/jit_kernel/third_party/flash_v100/vision_host_compat.patch \
      python/sglang/jit_kernel/third_party/flash_v100/vision_container_build.patch \
@@ -50,21 +59,51 @@ COPY python/sglang /opt/sglang/python/sglang
 COPY scripts/serve_qwen38_flash_next_nvfp4_v100.sh \
      scripts/serve_qwen38_flash_next_nvfp4_v100_mtp.sh \
      scripts/serve_qwen38_flash_next_nvfp4_v100_throughput.sh \
+     scripts/serve_qwen38_flash_next_nvfp4_v100_high_concurrency.sh \
+     scripts/serve_qwen38_flash_next_nvfp4_v100_dp2_ep4.sh \
      scripts/serve_qwen38.sh scripts/qwen38.sh \
      scripts/smoke_v100.sh /opt/sglang/scripts/
 COPY docker/v100-entrypoint.sh /usr/local/bin/v100-entrypoint
 
+# Pre-compile all SM70 C++/CUDA extensions (.v100w instant loader, NV2 P2P,
+# GDN decode, W8A16 dense, NVFP4 MoE decode/prefill, long-context QSA decode)
+# inside the image so repo-free Docker users pay zero nvcc/g++ compile time.
 RUN python -m compileall -q /opt/sglang/python/sglang \
-    && python -c 'import torch, flash_attn_v100; from sglang.srt.layers.attention.tilelang_fa_v100._grouped_qsa import load_grouped_qsa_ops; assert load_grouped_qsa_ops().sglang_masked_sparse_kv' \
+    && SGLANG_SM70_PREBUILD=1 MAX_JOBS=4 NVCC_THREADS=2 python - <<'PY'
+import torch, flash_attn_v100
+from sglang.srt.layers.attention.tilelang_fa_v100._grouped_qsa import load_grouped_qsa_ops
+ops = load_grouped_qsa_ops()
+assert ops.sglang_masked_sparse_kv and getattr(ops, "sglang_sm70_hmma_page4", False)
+
+from sglang.jit_kernel import (
+    sm70_v100w_loader,
+    sm70_nv2_p2p,
+    sm70_gdn_decode,
+    sm70_w8a16_dense,
+    sm70_nvfp4_moe_decode,
+    sm70_nvfp4_moe_prefill,
+)
+from sglang.srt.layers.attention.tilelang_fa_v100 import _decode_cuda
+
+assert sm70_v100w_loader._load_ext() is not None
+assert sm70_nv2_p2p._load_ext() is not None
+assert sm70_gdn_decode._load_ext() is not None
+assert sm70_w8a16_dense._load_ext() is not None
+assert sm70_nvfp4_moe_decode._load_sm70_nvfp4_moe_decode_ops() is not None
+assert sm70_nvfp4_moe_prefill._load_extension() is not None
+assert _decode_cuda._load_sm70_cuda_decode_ops() is not None
+print("All 7 SM70 C++/CUDA extensions pre-compiled & verified!")
+PY
+RUN chmod -R a+rwX /opt/sglang-v100-prebuilt \
     && for q38_script in /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh; do bash -n "$q38_script" || exit; done \
-    && chmod +x /usr/local/bin/v100-entrypoint /opt/sglang/scripts/serve_qwen38.sh /opt/sglang/scripts/qwen38.sh \
-    && ln -s /opt/sglang/scripts/serve_qwen38.sh /usr/local/bin/serve-qwen38 \
-    && ln -s /opt/sglang/scripts/qwen38.sh /usr/local/bin/qwen38.sh
+    && chmod +x /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/smoke_v100.sh \
+    && ln -sf /opt/sglang/scripts/serve_qwen38.sh /usr/local/bin/serve-qwen38 \
+    && ln -sf /opt/sglang/scripts/qwen38.sh /usr/local/bin/qwen38.sh
 
 # Revision metadata comes last so it does not invalidate native build layers.
 ARG SGLANG_SOURCE_REVISION=unknown
 LABEL org.opencontainers.image.title="SGLang Qwen3.8 Flash Next on V100" \
-      org.opencontainers.image.version="v100-qwen38-flash-next-v5.2" \
+      org.opencontainers.image.version="v100-qwen38-flash-next-v5.6" \
       org.opencontainers.image.revision="${SGLANG_SOURCE_REVISION}"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60m --retries=3 \

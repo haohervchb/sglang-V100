@@ -33,6 +33,8 @@ configuration has no comparable retained end-to-end benchmark.
 
 | Model checkpoint | Measured configuration | 1K prefill | 1K decode | 25K prefill | 25K decode | Results |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `RadixArk/Qwen3.8-Flash-Next-NVFP4` | MTP-3/4, FP16 KV, Docker/host v5.6; 1K output | 7,503 tok/s (8K) | 149.2 tok/s | 8,092 tok/s | — | **C4: 403/449 dec; C8: 636/701 dec; C16: 875/938 dec (peak 1,065); 160K TTFT: 20.21s (7,918 tok/s); ~92s `.v100w` warm boot.** [v5.6 guide](docs/v100/models/qwen38-flash-next-nvfp4.md); [Docker command](#serve-qwen38-flash-next-nvfp4-from-docker) |
+| `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Target only, FP16 KV, Docker/host v5.6; 1K output | 7,503 tok/s (8K) | 96.1 tok/s | 8,092 tok/s | — | **C4: 269/278 dec; C8: 475/499 dec; C16: 744/770 dec; C64: 1,302/1,452 dec; ~82s `.v100w` warm boot.** [v5.6 guide](docs/v100/models/qwen38-flash-next-nvfp4.md) |
 | `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Target only, E5M2 KV, Docker v4; 2K output | 2,704 tok/s | 74.265 tok/s | 4,872 tok/s | 73.548 tok/s | Fresh host decode matched within 0.03%; [Docker/host validation](benchmark/qwen38_nvfp4_v100_docker_v4_20260908/README.md) |
 | `RadixArk/Qwen3.8-Flash-Next-NVFP4` | MTP-3/4, E5M2 KV, Docker v4; prose/code, 1K output | 3,269 tok/s | 117.55 tok/s | 4,693 tok/s | 119.84 tok/s | 1K–70K mean decode within 2.9% of fresh host; individual requests 114–126 tok/s; [Docker/host validation](benchmark/qwen38_nvfp4_v100_docker_v4_20260908/README.md) |
 | `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Target only, E5M2 KV, optimized host source | 2,444 tok/s | 73.46 tok/s | 4,865 tok/s | 71.96 tok/s | **25K→8K: 71.83 decode tok/s; slowest 256-token window: 71.71.** [Source benchmark and limits](benchmark/qwen38_nvfp4_v100_70tps_20260907/README.md); source changes are included in Docker v4 |
@@ -99,7 +101,7 @@ docker pull geesegeesegeese/sglang-v100:latest
 For a reproducible deployment, pin the tested Qwen3.8 Flash Next release:
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.2
+docker pull geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.6
 ```
 
 Build the current checkout:
@@ -123,10 +125,13 @@ server at a time on the four GPUs and activate `sglang-v100` for host commands.
 
 ### Qwen3.8 Flash Next NVFP4
 
-The current image contains the balanced MTP-3/4 profile for four V100 32 GB
-GPUs with NVLink, FP16 KV, eight request slots, 4K prefill chunks and 262K
-context. Model and kernel parameters live in the shell scripts, and concurrent
-requests share the KV pool. Startup and restarts are manual.
+The current image (`v5.6`) contains the validated MTP-3/4 throughput profile for
+four V100 32 GB GPUs with NVLink: FP16 KV, up to 16 concurrent request slots,
+8K macro-chunk prefill with fused 3-peer NV2 MoE ReduceScatter, Branch-Sharded
+FP16 HyperConnection, pre-compiled SM70 CUDA/C++ kernels, `.v100w` instant warm
+startup (`~92s` after initial pack creation), and 262K context. Model and kernel
+parameters live in the shell scripts, and concurrent requests share the KV pool.
+Startup and restarts are manual.
 
 #### Serve Qwen3.8 Flash Next NVFP4 from Docker
 
@@ -141,9 +146,14 @@ bash qwen38.sh
 ```
 
 This starts port **8082**, model name **qwen**, and keeps downloaded model
-weights and compiled kernels in persistent caches. The current launcher
-release is `v100-qwen38-flash-next-v5.2`; replace `latest` above with that tag
-to pin it. No Conda, host CUDA compiler or systemd setup is required.
+weights, `.v100w` pre-packed rank files (`~/.cache/huggingface/v100w-packs`),
+and runtime Triton/TileLang caches in persistent host volumes. The current
+release tag is `v100-qwen38-flash-next-v5.6`; replace `latest` above with that
+tag to pin it. No Conda, host CUDA compiler or systemd setup is required: all
+native SM70 C++/CUDA extensions are pre-compiled inside the image, and on first
+startup (when sufficient disk space is available under `HF_HOME`) the server
+automatically builds persistent `.v100w` rank packs so every subsequent `start`,
+`restart` or `recreate` reaches `/health = 200` in **~92 seconds**.
 
 ```bash
 bash qwen38.sh logs
@@ -151,30 +161,29 @@ bash qwen38.sh status
 bash qwen38.sh stop
 ```
 
-The API is `http://127.0.0.1:8082/v1`. Check readiness with
-`curl --fail http://127.0.0.1:8082/health`; initial weight loading and kernel
-compilation take time. Set `PORT=8083` or `HF_HOME=/srv/huggingface` before
-the launcher to change the port or model-cache location. One serving instance
-uses the four GPUs. Nothing is enabled at boot.
+The API is `http://127.0.0.1:8082/v1` (listening on `0.0.0.0:8082` by default;
+set `HOST=127.0.0.1` for localhost-only). Check readiness with
+`curl --fail http://127.0.0.1:8082/health`. Set `PORT=8083`,
+`HF_HOME=/srv/huggingface`, or `SGLANG_SM70_FAST_PACK=0` before the launcher to
+change the port, model-cache location, or disable `.v100w` pack caching. One
+serving instance uses the four GPUs. Nothing is enabled at boot.
 
 #### Foreground host launch
 
-For an already prepared V100 host environment, use the
-[v5.2 release checkout](https://github.com/haohervchb/sglang-V100/tree/v100-qwen38-docker-v5.2),
-which contains the current host profile and shell launcher:
+For an already prepared V100 host environment on `main`:
 
 ```bash
-git fetch origin tag v100-qwen38-docker-v5.2
-git switch --detach v100-qwen38-docker-v5.2
+git checkout main && git pull --ff-only
 bash scripts/serve_qwen38.sh
 ```
 
 The script finds the prepared serving Python. Logs stay in the terminal;
 Ctrl-C stops the server. Set `SGLANG_PYTHON` for a custom serving environment.
 
-See the [release setup guide](https://github.com/haohervchb/sglang-V100/blob/v100-qwen38-docker-v5.2/docs/v100/models/qwen38-flash-next-nvfp4.md)
-for caches and updates, and the [validated default profile](https://github.com/haohervchb/sglang-V100/tree/v100-qwen38-docker-v5.2/benchmark/qwen38_v52_20261111)
-for full-context, image, tool and concurrency checks. The earlier
+See the [model setup guide](docs/v100/models/qwen38-flash-next-nvfp4.md)
+for caches, `.v100w` instant startup, high-concurrency profiles, and updates,
+and the [v5.2 validation baseline](benchmark/qwen38_v52_20261111/README.md)
+for full-context, image, tool and concurrency check scripts. The earlier
 [v4 deployment](benchmark/qwen38_nvfp4_v100_full_context_mtp_concurrency_20260925/README.md)
 and [8× V100 community report](benchmark/qwen38_nvfp4_v100_opencode_field_report_20260927/README.md)
 retain their original configurations and measurements.

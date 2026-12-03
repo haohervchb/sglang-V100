@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command balanced Flash-Next serving on 4x V100 32 GB.
+# One-command v5.6-opt Flash-Next serving on 4x V100 32 GB NVLink.
 set -euo pipefail
 
 q38_script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
@@ -7,10 +7,10 @@ q38_script_dir=$(dirname -- "$q38_script_path")
 q38_repo_dir=$(cd -- "$q38_script_dir/.." && pwd)
 q38_action=${1:-start}
 if (( $# )); then shift; fi
-q38_image=${QWEN38_IMAGE:-geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.2}
+q38_image=${QWEN38_IMAGE:-geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.6}
 q38_container=${QWEN38_CONTAINER:-qwen38}
 q38_cache=${HF_HOME:-$HOME/.cache/huggingface}
-q38_jit_volume=${QWEN38_JIT_VOLUME:-qwen38-v5-jit}
+q38_jit_volume=${QWEN38_JIT_VOLUME:-qwen38-v56-jit}
 q38_port=${PORT:-8082}
 q38_label=org.sglang.qwen38.managed
 
@@ -28,9 +28,10 @@ Usage: bash qwen38.sh [start|logs|status|stop|restart|recreate|pull|build|host]
   build     Build the Docker image (requires the source checkout).
   host      Serve in this terminal (requires a prepared source checkout).
 
-Defaults: port 8082, model qwen, native MTP-3/4, eight requests, 262K context.
+Defaults: port 8082, model qwen, native MTP-3/4, up to 16 requests, 8K prefill
+chunks, .v100w instant warm startup (~92s after first pack build), 262K context.
 Startup and restarts are manual; nothing is enabled for boot.
-Set PORT, HF_HOME, QWEN38_CONTAINER or QWEN38_IMAGE when needed.
+Set PORT, HF_HOME, SGLANG_SM70_FAST_PACK, QWEN38_CONTAINER or QWEN38_IMAGE when needed.
 Extra arguments after start/recreate/host are passed to SGLang.
 EOF
 }
@@ -79,7 +80,7 @@ start() {
     fi
     mkdir -p "$q38_cache"
     q38_env=()
-    for q38_key in HF_TOKEN HF_HUB_OFFLINE; do
+    for q38_key in HF_TOKEN HF_HUB_OFFLINE SGLANG_SM70_FAST_PACK SGLANG_SM70_FAST_PACK_DIR HOST; do
         if [[ -v $q38_key ]]; then q38_env+=(--env "$q38_key"); fi
     done
     docker run -d --name "$q38_container" --label "$q38_label=true" \
@@ -93,8 +94,8 @@ start() {
         "${q38_env[@]}" "$q38_image" \
         bash /opt/sglang/scripts/serve_qwen38_flash_next_nvfp4_v100_throughput.sh \
         RadixArk/Qwen3.8-Flash-Next-NVFP4 "$@"
-    echo "Starting on http://127.0.0.1:$q38_port/v1 (model: qwen)."
-    echo "Follow progress: bash $q38_script_dir/qwen38.sh logs"
+    echo "Starting on http://0.0.0.0:$q38_port/v1 (model: qwen)."
+    echo "Follow progress: bash $q38_script_path logs"
 }
 
 case "$q38_action" in

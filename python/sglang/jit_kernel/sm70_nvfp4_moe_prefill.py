@@ -20,10 +20,12 @@ def sm70_nvfp4_moe_prefill_enabled() -> bool:
 
 @lru_cache(maxsize=1)
 def _load_extension():
-    if not sm70_nvfp4_moe_prefill_enabled():
-        return None
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
-        return None
+    prebuild = os.environ.get("SGLANG_SM70_PREBUILD", "0") == "1"
+    if not prebuild:
+        if not sm70_nvfp4_moe_prefill_enabled():
+            return None
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+            return None
     source = Path(__file__).resolve().parent / "csrc" / "sm70_nvfp4_moe_prefill.cu"
     base_dir = os.environ.get(
         "SGLANG_V100_NVFP4_MOE_BUILD_DIR",

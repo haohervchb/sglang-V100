@@ -2,10 +2,12 @@
 
 [Back to the main README](../../../README.md) · [Foreground shell launcher](../../../scripts/serve_qwen38.sh)
 
-The default is the balanced MTP-3/4 profile: four V100 32 GB GPUs, NVLink,
-FP16 KV, eight request slots, 4K prefill chunks, 262K context, shared-prefix
-checkpoints and image/video support. The three experimental kernel switches,
-wider MTP and adaptive speculation are off. The serving arguments are kept in
+The default (`v5.6`) is the validated MTP-3/4 throughput profile: four V100
+32 GB GPUs, 300 GB/s NV2 full-mesh direct P2P collectives, Branch-Sharded FP16
+HyperConnection, FP16 KV, up to 16 concurrent request slots, 8K macro-chunk
+prefill with fused MoE top-k sum + shared-expert add + NV2 ReduceScatter,
+`.v100w` instant pre-packed warm startup (`~92s`), 262K context, shared-prefix
+checkpoints and image/video support. The serving arguments are kept in
 [shell scripts](../../../scripts/serve_qwen38_flash_next_nvfp4_v100_throughput.sh).
 
 ## Start Docker
@@ -20,7 +22,7 @@ docker run --rm --entrypoint cat "$QWEN38_IMAGE" /usr/local/bin/qwen38.sh > qwen
 bash qwen38.sh
 ```
 
-This starts `geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.2` in the
+This starts `geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.6` in the
 background, using container name `qwen38` and port 8082. Docker pulls the image
 if needed. The checkpoint revision is pinned to
 `7b719225242aacd3dbd3f9407468c2ee9a9d2594`; weights download into a writable
@@ -50,11 +52,18 @@ PORT=8083 HF_HOME=/srv/huggingface bash qwen38.sh
 ```
 
 `HF_HOME` defaults to `~/.cache/huggingface`. The named volume
-`qwen38-v5-jit` keeps compiled kernels separate from older images. Model files
-and compiled kernels survive stop/recreate operations. First startup needs
-space for approximately 126 GiB of model weights plus the image and JIT cache.
-A populated model cache avoids downloading them again. `HF_TOKEN` and
-`HF_HUB_OFFLINE`, when set, are passed through to the container.
+`qwen38-v56-jit` caches runtime Triton/TileLang kernels, while all native SM70
+C++/CUDA extensions are pre-compiled inside `/opt/sglang-v100-prebuilt`. On the
+first cold startup (when at least ~134 GiB of free space is available in
+`HF_HOME`), the container automatically writes pre-sharded `.v100w` binary rank
+packs into `$HF_HOME/v100w-packs` (`~128 GiB` total across 4 ranks) and evicts
+stale `.safetensors` pages; every subsequent `start`, `restart`, or `recreate`
+streams directly from `.v100w` into GPU HBM and pinned host PLE memory to reach
+`/health = 200` in **~92 seconds** without needing a repository checkout. If
+disk space is tighter, `.v100w` caching skips automatically and serving
+continues normally from safetensors (or set `SGLANG_SM70_FAST_PACK=0` to opt
+out). `HF_TOKEN` and `HF_HUB_OFFLINE`, when set, are passed through to the
+container.
 
 The launcher refuses to start a new container when the selected port is
 already occupied. Stop an existing foreground host server with Ctrl-C, or an
@@ -95,9 +104,16 @@ With weights already cached and a fresh JIT volume, first readiness took about
 The [v5.1 launcher checks](../../../benchmark/qwen38_launcher_20261109/README.md)
 verify image-only extraction and operation from an empty directory, with the
 same runtime files and serving arguments as v5.
-[v5.2](../../../benchmark/qwen38_v52_20261111/README.md) adds the decode kernel
+[v5.2](../../../benchmark/qwen38_v52_20261111/README.md) added the decode kernel
 bundle and 4K prefill: prose 114 -> 142 tok/s at one request and 359 -> 504 at
 eight, and 11-19% shorter time to first token from 8K to 160K prompts.
+**v5.6** adds 300 GB/s NV2 full-mesh direct P2P collectives, Branch-Sharded FP16
+HyperConnection (`M <= 512`), Volta `hmma.884` NVFP4 MoE & Page4 QSA prefill,
+8K macro-chunks with fused MoE-RS, pre-compiled container C++/CUDA extensions,
+and `.v100w` instant startup (`321s -> ~92s`): cold prefill reaches
+**7,503–8,092 tok/s** (`20.21s` at 160K, `+73.2%` vs v5.2), MTP-3/4 prose
+reaches **403 / 636 / 875 tok/s** at C4 / C8 / C16 (peak `1,065` decode), and
+rolling 288-token C8 traffic reaches **497–545 tok/s** (`~2x` vs v5.2).
 
 For a direct Docker invocation, the image's default command already selects
 the balanced profile. The host wrapper supplies GPU access, shared memory,
@@ -131,7 +147,7 @@ bash scripts/serve_qwen38.sh --max-running-requests 4 --cuda-graph-bs 1 2 3 4
 ```
 
 The 262K limit applies to each request; concurrent agents share a 277,280-token
-KV pool. Prefill runs in 4K chunks; a prompt's last long chunk ends on a 2K
+KV pool. Prefill runs in 8K macro-chunks; a prompt's last long chunk ends on a 2K
 boundary (`SGLANG_CHUNKED_PREFILL_CACHE_ALIGN=2048`) so prefix checkpoints land
 where 2K chunks put them, with about 2.6 GB left for temporary activations. Pixel preprocessing
 stays on CPU to avoid competing with TP0 for GPU memory. Document extraction
