@@ -106,7 +106,11 @@ for label, fn in [
     ("longctx_decode", _decode_cuda._load_sm70_cuda_decode_ops),
 ]:
     print(f"Prebuilding {label}...", flush=True)
-    assert fn() is not None, f"Failed to prebuild {label}"
+    ext = fn()
+    assert ext is not None, f"Failed to prebuild {label}"
+    if label == "longctx_decode":
+        assert hasattr(ext, "sm70_dflash_sliding_verify"), "missing sm70_dflash_sliding_verify"
+        assert hasattr(ext, "sm70_qsa_indexer_decode_grouped"), "missing sm70_qsa_indexer_decode_grouped"
 print("All 12 SM70 C++/CUDA extensions pre-compiled & verified!", flush=True)
 PY
 COPY scripts/serve_qwen38_flash_next_nvfp4_v100.sh \

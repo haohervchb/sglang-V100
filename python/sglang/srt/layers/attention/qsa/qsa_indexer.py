@@ -613,6 +613,7 @@ class QSAIndexer(MultiPlatformOp):
         max_model_len: int,
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
+        verify_group_size: int = 1,
     ) -> torch.Tensor:
         logits = qsa_mqa_decode(
             q,
@@ -620,6 +621,7 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
+            verify_group_size=verify_group_size,
         )
         if logits.is_cuda and self.block_topk == 512:
             # Decode rows start at zero, so lengths are the compressed lengths
@@ -770,6 +772,12 @@ class QSAIndexer(MultiPlatformOp):
                     0, select_row_indices
                 )
                 seqlens_i32 = seqlens_i32.index_select(0, select_row_indices)
+            verify_group_size = 1
+            if is_target_verify and select_row_indices is None:
+                spec_info = getattr(forward_batch, "spec_info", None)
+                dtn = int(getattr(spec_info, "draft_token_num", 1) or 1)
+                if dtn in (4, 8) and q.shape[0] % dtn == 0:
+                    verify_group_size = dtn
             return self.select_decode_tokens(
                 q,
                 compressed_cache,
@@ -778,6 +786,7 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 seqlens_i32,
+                verify_group_size=verify_group_size,
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (

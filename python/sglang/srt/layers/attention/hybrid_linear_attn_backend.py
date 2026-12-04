@@ -435,7 +435,7 @@ class MambaAttnBackendBase(AttentionBackend):
         seq_lens_cpu: Optional[torch.Tensor],
     ):
         self.forward_metadata = self._replay_metadata(
-            bs, req_pool_indices, forward_mode, spec_info, seq_lens_cpu
+            bs, req_pool_indices, forward_mode, spec_info, seq_lens_cpu, seq_lens=seq_lens
         )
 
     def init_forward_metadata_capture_cpu_graph(
@@ -554,44 +554,70 @@ class MambaAttnBackendBase(AttentionBackend):
         forward_mode: ForwardMode,
         spec_info: Optional[SpecInput],
         seq_lens_cpu: Optional[torch.Tensor],
+        seq_lens: Optional[torch.Tensor] = None,
     ):
-        if seq_lens_cpu is None:
-            num_padding = 0
-        else:
-            num_padding = torch.count_nonzero(
-                seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+        if seq_lens_cpu is None and seq_lens is not None:
+            # Zero-sync GPU-only padding mask (avoids FutureMap D2H stream.synchronize!)
+            fill_val = self.get_cuda_graph_seq_len_fill_value()
+            is_pad = seq_lens[:bs] == fill_val
+            safe_req = torch.where(
+                is_pad, torch.zeros_like(req_pool_indices[:bs]), req_pool_indices[:bs]
             )
-        # Make sure forward metadata is correctly handled for padding reqs
-        req_pool_indices[bs - num_padding :] = 0
-        mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        mamba_indices[bs - num_padding :] = -1
-        self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
-        if forward_mode.is_decode_or_idle():
-            if num_padding == 0:
-                self.query_start_loc_list[bs - 1].copy_(
-                    self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
-                )
+            req_pool_indices[:bs].copy_(safe_req)
+            mamba_indices = self.req_to_token_pool.get_mamba_indices(safe_req)
+            mamba_indices = torch.where(
+                is_pad, torch.full_like(mamba_indices, -1), mamba_indices
+            )
+            self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+            if forward_mode.is_decode_or_idle():
+                stride = 1
+            elif forward_mode.is_target_verify():
+                stride = int(spec_info.draft_token_num)
             else:
-                self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
-                    self.cached_cuda_graph_decode_query_start_loc[: bs - num_padding]
-                )
-                self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                    bs - num_padding
-                )
-        elif forward_mode.is_target_verify():
-            if num_padding == 0:
-                self.query_start_loc_list[bs - 1].copy_(
-                    self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
-                )
-            else:
-                self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
-                    self.cached_cuda_graph_verify_query_start_loc[: bs - num_padding]
-                )
-                self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                    (bs - num_padding) * spec_info.draft_token_num
-                )
+                raise ValueError(f"Invalid forward mode: {forward_mode=}")
+            qsl = self.query_start_loc_list[bs - 1]
+            qsl[0].zero_()
+            torch.cumsum((~is_pad).to(torch.int32), dim=0, out=qsl[1 : bs + 1])
+            if stride > 1:
+                qsl[1 : bs + 1].mul_(stride)
         else:
-            raise ValueError(f"Invalid forward mode: {forward_mode=}")
+            if seq_lens_cpu is None:
+                num_padding = 0
+            else:
+                num_padding = torch.count_nonzero(
+                    seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+                )
+            # Make sure forward metadata is correctly handled for padding reqs
+            req_pool_indices[bs - num_padding :] = 0
+            mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
+            mamba_indices[bs - num_padding :] = -1
+            self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+            if forward_mode.is_decode_or_idle():
+                if num_padding == 0:
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
+                    )
+                else:
+                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[: bs - num_padding]
+                    )
+                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                        bs - num_padding
+                    )
+            elif forward_mode.is_target_verify():
+                if num_padding == 0:
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
+                    )
+                else:
+                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                        self.cached_cuda_graph_verify_query_start_loc[: bs - num_padding]
+                    )
+                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                        (bs - num_padding) * spec_info.draft_token_num
+                    )
+            else:
+                raise ValueError(f"Invalid forward mode: {forward_mode=}")
 
         # If topk > 1, we need to use retrieve_next_token and retrieve_next_sibling to handle the eagle tree custom attention mask
         if forward_mode.is_target_verify() and self.topk > 1:
@@ -749,7 +775,7 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
         seq_lens_cpu: Optional[torch.Tensor],
     ):
         metadata = self._replay_metadata(
-            bs, req_pool_indices, forward_mode, spec_info, seq_lens_cpu
+            bs, req_pool_indices, forward_mode, spec_info, seq_lens_cpu, seq_lens=seq_lens
         )
         draft_token_num = spec_info.draft_token_num if spec_info is not None else 1
         self.forward_metadata = Mamba2Metadata.prepare_decode(
@@ -818,6 +844,10 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
 
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
+
+    @property
+    def needs_cpu_seq_lens(self) -> bool:
+        return getattr(self.full_attn_backend, "needs_cpu_seq_lens", True)
 
     def __init__(
         self,

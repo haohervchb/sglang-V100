@@ -29,7 +29,7 @@ archived in [docs/v100/legacy-models.md](docs/v100/legacy-models.md).
 
 | Model checkpoint | Measured configuration | 1K prefill | 1K decode | 25K prefill | 25K decode | Results |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-8, FP16 KV, Docker/host v5.7 (**default**) | 10,982 tok/s (8K; 19.6K peak) | **298.4–306.7 tok/s** (Math wall; 306.7 Code steady) | **11,783 tok/s** (11,721 @ 64K) | — | **10.84 GB/GPU; 1.04M GPU KV + 1.56M RAM KV (1M ctx); C1 Math: 298.4–306.7 (`AL=5.35`); Code C4: 524.2; C8: 847.4; C16: 1,123.2 steady; 4×16 + HiCache (`+1.56M` RAM KV, 40.4K reload): 306.7 Math / 574.1 C8; 2×32 TP2: 209.9 Math; PCIe 4×16/2×32 verified; 3.97s `.v100w` warm load.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md); [Docker command](#serve-qwen4-35b-a3b-from-docker) |
+| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-8, FP16 KV, Docker/host v5.7 (**default**) | 10,982 tok/s (8K; 19.6K peak) | **254.0–306.7 tok/s** (Code/Math; 79.3 steps/s) | **11,681–11,783 tok/s** (11.1K @ 187K) | **158.7 tok/s** @ 45K (`147.4` @ 137K; 72–75 steps/s) | **10.84 GB/GPU; 1.04M GPU KV + 1.56M RAM KV (1M ctx, `write_back`); WMMA DFlash2+QSA verify (`12.6–13.9 ms/step` flat `0.5K–187K`); Code C1: 254.0; C4: 684.2; C8: 1,043.1; C16: 1,535.8 steady; 4×16 + HiCache (`+1.56M` RAM KV, 44.6K reload): 306.7 Math / 574.1 C8; 2×32 TP2: 209.9 Math; PCIe 4×16/2×32 verified; 3.97s `.v100w` warm load.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md); [Docker command](#serve-qwen4-35b-a3b-from-docker) |
 | `Qwen/Qwen4-35B-A3B-FP8` | Target only, FP16 KV, Docker/host v5.7 | 10,982 tok/s (8K; 19.6K peak) | **139.5 tok/s** steady | **11,783 tok/s** (11,721 @ 64K) | — | **10.09 GB/GPU; 1.62M GPU KV; C4: 364.7 (453.0 steady); C8: 663.7 (769.4 steady); C16: 936.9 (1,212.7 steady); 2×32 TP2: 98.0 / 327.4 / 519.1 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `Qwen/Qwen4-35B-A3B` | DFlash2-8, BF16→FP16, Docker/host v5.7 | 11,807 tok/s (8K; 19.4K peak) | **268.8 tok/s** (Math wall; 215.9 Code steady) | **12,867 tok/s** (12,885 @ 64K) | — | **18.31 GB/GPU; 492K GPU KV; C1 Math: 268.8 (`AL=5.53`); Code C4: 420.6; C8: 695.4; C16: 956.8 steady; MTP-3/4: 214.0 Math / 1,018.8 C16 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `Qwen/Qwen4-35B-A3B` | Target only, BF16→FP16, Docker/host v5.7 | **11,807 tok/s** (8K; 19.4K peak) | **139.6 tok/s** steady | **12,867 tok/s** (12,885 @ 64K) | — | **17.56 GB/GPU; 842K GPU KV; C4: 283.4 (388.4 steady); C8: 488.0 (609.2 steady); C16: 649.1 (860.7 steady).** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
@@ -107,7 +107,8 @@ launch examples are below. Run one server at a time on the GPUs and activate
 `Qwen/Qwen4-35B-A3B-FP8` (**default**, `10.48–10.84 GB/GPU` on TP4) and
 `Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in `v5.7` with native SM70 Block-128×128
 FP8 MoE v2, native CUDA GDN `T=4/8` verify (6× faster than Triton), standalone
-Volta `hmma.884` grouped Page4 QSA, `.v100w` instant warm startup (`3.97 s`
+Volta `hmma.884` grouped Page4 QSA, Volta WMMA DFlash2 sliding-window & grouped
+QSA indexer verify (`12.6–13.9 ms/step` flat `0.5K–187K`), `.v100w` instant warm startup (`3.97 s`
 target + `0.73 s` draft), and **zero-config hardware auto-detection** across
 `4×32`, `4×16`, and `2×32` on both **SXM2 NVLink** (full 300 GB/s NV2 P2P +
 Branch-HC + custom all-reduce) and **PCIe** (automatic PCIe-safe NCCL
@@ -151,7 +152,7 @@ bash scripts/serve_qwen4_35b_a3b_v100.sh --port 8082
 
 See the [full Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) for
 complete FP8/BF16 `8K/25.6K/64K` prefill, `C1–C16` decode, `4×16`/`2×32`/PCIe
-1M HiCache Host RAM offload (`40,440 tok/s` reload), `.v100w` instant startup,
+1M HiCache Host RAM offload (`40.4K–44.6K tok/s` reload, `write_back`), `.v100w` instant startup,
 reasoning/tool-calling, and multimodal vision examples.
 
 ### Inkling-2-Mini (4×32, 2×32, 1×32, 4×16, 2×16 NVLink & PCIe)

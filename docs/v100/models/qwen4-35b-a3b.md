@@ -13,9 +13,9 @@ both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
   automatically switches to **PCIe-safe NCCL collectives** (disabling NV2 P2P
   and custom all-reduce) on PCIe rigs so PCIe cards never hang or break.
 - **1M native context (`1,048,576`) + HiCache Host RAM offload DEFAULT ON:**
-  `HiMambaRadixCache` (`KV + MAMBA + DFlash2 draft KV`, `write_through`) is
+  `HiMambaRadixCache` (`KV + MAMBA + DFlash2 draft KV`, `write_back` — zero decode DMA stalls) is
   enabled by default on **every** profile (`4×32`, `4×16`, `2×32`, NVLink &
-  PCIe), giving every rig **`1.56M` host KV tokens** (`40,440 tok/s` evicted
+  PCIe), giving every rig **`1.56M` host KV tokens** (`40.4K–44.6K tok/s` evicted
   prefix reload) with OOM-proof auto-sizing from `/proc/meminfo`.
 - **`.v100w` instant warm startup DEFAULT ON:** streams pre-sharded FP8 target
   weights in **`3.97–4.08 s` (`3.41–3.50 GiB/s`)** and DFlash2 draft weights in
@@ -81,11 +81,24 @@ multimodal image understanding (`Red`).
 
 | Checkpoint & Mode | VRAM/GPU | GPU KV Tokens | Accuracy (Tool / Math / Vision) | Prefill (8K / 25.6K / 64K) | C1 Math Wall (`AL`) | C1 Code / Essay (e2e / steady) | C4 (e2e / steady) | C8 (e2e / steady) | C16 (e2e / steady) |
 | --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B-FP8` + DFlash2-8** *(default)* | **10.84 GB** | **1,043,136** *(+1.56M RAM)* | **5/5 / PASS / PASS** | `11.0K / 11.8K / 11.7K` | **298.4–306.7 tok/s** (`5.35`) | Code **203.6 (306.7)**; Essay 117.7 (123.4) | Code **395.4 (524.2)**; Essay 285.9 (367.9) | Code **692.9 (847.4)**; Essay 513.1 (601.3) | Code **1,022.0 (1,123.2)**; Essay 696.8 (849.6) |
+| **`Qwen4-35B-A3B-FP8` + DFlash2-8** *(default)* | **10.84 GB** | **1,043,136** *(+1.56M RAM)* | **5/5 / PASS / PASS** | `11.0K / 11.8K / 11.7K` | **298.4–306.7 tok/s** (`5.35`) | Code **235.7–254.0 (274.6–306.7)**; Prose 156.0 | Code **541.2 (684.2)**; Essay 285.9 (367.9) | Code **792.7 (1,043.1)**; Essay 513.1 (601.3) | Code **1,254.3 (1,535.8)**; Essay 696.8 (849.6) |
 | **`Qwen4-35B-A3B-FP8` Target-only** | **10.09 GB** | **1,624,816** | **5/5 / PASS / PASS** | `11.0K / 11.8K / 11.7K` | 130.4 tok/s (`1.00`) | 88.8 (**139.5** steady) | 364.7 (**453.0** steady) | 663.7 (**769.4** steady) | 936.9 (**1,212.7** steady) |
 | `Qwen4-35B-A3B` (BF16) + DFlash2-8 | 18.31 GB | 492,496 | **5/5 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | **268.8 tok/s** (`5.53`) | Code 156.5 (215.9); Essay 102.3 | Code 378.1 (420.6); Essay 244.4 (297.9) | Code 579.7 (695.4); Essay 428.6 (467.0) | Code 852.8 (956.8); Essay 596.7 (702.3) |
 | `Qwen4-35B-A3B` (BF16) Target-only | 17.56 GB | 841,664 | **3/3 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | 109.2 tok/s (`1.00`) | 121.2 (**139.6** steady) | 283.4 (388.4 steady) | 488.0 (609.2 steady) | 649.1 (860.7 steady) |
 | `Qwen4-35B-A3B` (BF16) MTP-3/4 | ~18.0 GB | ~790K | **3/3 / PASS / PASS** | — | **214.0 tok/s** (`3.12`) | Essay 138.8 steady | 354.9 steady | 646.6 steady | 1,018.8 steady |
+
+#### Long-Context Decode Scaling (`0.5K–187K`, FP8 + DFlash2-8 + HiCache `write_back`)
+
+With Volta WMMA DFlash2 sliding-window verify, Volta WMMA grouped QSA indexer verify, zero-sync overlap planning, and `write_back` HiCache, per-step latency stays flat from `0.5K` to `187K` tokens (**`72.1–79.3 steps/s` = `12.6–13.9 ms/step`**, up from `56.5–61.8 steps/s` with `23.3–24.3 ms` spikes):
+
+| Prompt Length | TTFT | Prefill Speed | Pure Decode Speed (Prose, `AL≈1.8–2.7`) | Peak Steady Decode | Server Step Rate (`ms/step`) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `523` (`0.5K`) | `0.44 s` | `1.2K tok/s` | **156.0 tok/s** *(Code: **254.0**)* | **274.6 tok/s** *(Code)* | **79.3 steps/s** (`12.6 ms`) |
+| `11,041` (`11K`) | `1.21 s` | `9,123 tok/s` | **168.2 tok/s** | **190.3 tok/s** | **76.1 steps/s** (`13.1 ms`) |
+| `44,972` (`45K`) | `3.85 s` | **11,681 tok/s** | **158.7 tok/s** | **201.4 tok/s** | **75.3 steps/s** (`13.3 ms`) |
+| `90,768` (`91K`) | `7.90 s` | **11,485 tok/s** | **144.8 tok/s** | **167.7 tok/s** | **74.4 steps/s** (`13.4 ms`) |
+| `136,788` (`137K`) | `12.08 s` | **11,327 tok/s** | **147.4 tok/s** | **177.8 tok/s** | **73.4 steps/s** (`13.6 ms`) |
+| `187,175` (`187K`) | `16.82 s` | **11,127 tok/s** | **130.2 tok/s** | **133.6 tok/s** | **72.1 steps/s** (`13.9 ms`) |
 
 > **TP4 vs TP4+EP4 note:** On 4× V100 NVLink, pure `TP4` beats `TP4+EP4` by
 > **+11–17%** across decode (`C1: 139.5 vs 125.4`, `C4: 453.0 vs 392.7`,
@@ -104,7 +117,7 @@ multimodal image understanding (`Red`).
 | **2×32 GB PCIe** *(`NCCL_P2P_DISABLE=1`, 1M ctx)* — FP8 + DFlash2-8 + **HiCache** | 19.87 GB | `378,128` (**`+1,562,512` Host KV**) | **PASS / PASS / PASS** | — | **124.4 tok/s** *(cold smoke)* | — | — | — |
 
 #### Verified HiCache Pinned Host RAM Offload (`HiMambaRadixCache` + DFlash2)
-On a simulated **4×16 GB** setup (`150,896` GPU KV tokens, `--enable-hierarchical-cache --hicache-size 16 --hicache-write-policy write_through`):
+On a simulated **4×16 GB** setup (`150,896` GPU KV tokens, `--enable-hierarchical-cache --hicache-size 16`, default `--hicache-write-policy write_back` — verified both `write_back` (`44,599 tok/s` reload with zero active-decode PCIe DMA stalls) and `write_through` (`40,440 tok/s` reload)):
 - Attached full hybrid state pool: **`KV + MAMBA (40 layers) + DFlash2 draft KV`** (`1,562,512` host KV slots, `1,944` host Mamba/PLE slots, `1,562,528` host DFlash2 draft KV slots).
 - Filled **6 distinct 32K documents (`6 × 32,235 = 193,410 tokens > 150,896 GPU KV`)** at full **`10,815–11,186 tok/s`** write-through speed (zero prefill slowdown), evicting Document 0 from GPU VRAM into pinned Host RAM.
 - Re-queried evicted Document 0 (`32,232` tokens) from Host RAM in **`0.80 s` (`40,440 tok/s` effective TTFT — ~4× faster than re-prefill)** while keeping tool calling (`0.47 s`) and DFlash2 math (`257–307 tok/s`) at full speed.
@@ -283,10 +296,25 @@ curl -sS http://127.0.0.1:8082/v1/chat/completions \
      the Triton verify fallback during DFlash2 block-8 verification (**6.0×
      faster**: `157.6 us -> 26.3 us` at `N=1, T=8`; `119.5 -> 33.2 us` at
      `N=4, T=8`; `cos = 1.000000`).
-3. **Standalone Volta `hmma.884` Grouped Page4 QSA (`sm70_grouped_qsa_hmma.cu`):**
-   - Supports Qwen4 head ratios `HQ=4` (TP4) and `HQ=6` (TP2) natively on SM70
-     tensor cores (`cos = 1.000000`), paired with CUDA split-KV decode and fused
-     KV-FP4 fake-quantization.
+3. **Standalone Volta `hmma.884` Grouped Page4 QSA (`sm70_grouped_qsa_hmma.cu`) + Volta WMMA Long-Context Verify (`sm70_longctx_decode.cu`):**
+   - Prefill: supports Qwen4 head ratios `HQ=4` (TP4) and `HQ=6` (TP2) natively
+     on SM70 tensor cores (`cos = 1.000000`), paired with CUDA split-KV decode
+     and fused KV-FP4 fake-quantization.
+   - **Volta WMMA DFlash2 sliding-window verify (`sm70_dflash_sliding_verify`):**
+     uses `nvcuda::wmma` `16×16×16` FP16→FP32 tensor cores with direct
+     `req_to_token` indexing (zero page-table copy or `.item()` sync), cutting
+     5-layer DFlash2 draft attention from `186.1 us/L` (`0.931 ms/5L`) to
+     **`32.8 us/L` (`0.164 ms/5L`, 5.67× faster)**.
+   - **Volta WMMA grouped QSA indexer verify (`sm70_qsa_indexer_decode_grouped`):**
+     shares compressed index keys across `G=4/8` verify tokens via `nvcuda::wmma`
+     (`maxd = 0.00000` bit-exact), cutting indexer latency from `78.8 -> 21.5 us/L`
+     at 64K (**3.67× faster**), `145.4 -> 32.8 us/L` at 131K (**4.44× faster**),
+     and `505.9 -> 90.1 us/L` at `B=8, 64K` (**5.61× faster**).
+   - **Zero-sync overlap + `write_back` HiCache:** `HybridLinearAttnBackend`
+     delegates `needs_cpu_seq_lens` (`False`) with a GPU-only padding mask,
+     `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1` overlaps scheduling, and
+     `HICACHE_WRITE_POLICY=write_back` eliminates `23–24 ms` PCIe DMA stalls
+     during long-context decode.
 4. **300 GB/s NV2 Full-Mesh P2P + Branch-Sharded FP16 HyperConnection (NVLink) & PCIe Auto-Fallback:**
    - On NVLink SXM2 nodes, generalized Branch-HC (`H=2048, D=256`) and NV2
      direct P2P collectives eliminate NCCL overhead. On PCIe rigs without

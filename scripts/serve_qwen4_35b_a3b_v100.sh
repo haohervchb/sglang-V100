@@ -511,6 +511,7 @@ export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=${SGLANG_ENABLE_HEALTH_ENDPOINT_
 
 # Force FP16 activations/states on SM70 (Volta has no native BF16 tensor cores)
 export SGLANG_SM70_FORCE_FP16=${SGLANG_SM70_FORCE_FP16:-1}
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=${SGLANG_ENABLE_OVERLAP_PLAN_STREAM:-1}
 export SGLANG_MAMBA_CONV_DTYPE=${SGLANG_MAMBA_CONV_DTYPE:-float16}
 export SGLANG_MAMBA_SSM_DTYPE=${SGLANG_MAMBA_SSM_DTYPE:-float16}
 export SGLANG_MM_PREPROCESS_ON_CPU=${SGLANG_MM_PREPROCESS_ON_CPU:-1}
@@ -656,11 +657,11 @@ if [[ "$q4_hicache" == "1" ]]; then
     fi
   fi
   if (( q4_hc_size > 0 )); then
-    echo "[qwen4] HiCache pinned Host RAM offload ON: --hicache-size ${q4_hc_size} GiB/rank (~$(( q4_hc_size * 97656 )) host KV tokens, write_through)"
+    echo "[qwen4] HiCache pinned Host RAM offload ON: --hicache-size ${q4_hc_size} GiB/rank (~$(( q4_hc_size * 97656 )) host KV tokens, ${HICACHE_WRITE_POLICY:-write_back})"
     cmd+=(
       --enable-hierarchical-cache
       --hicache-size "$q4_hc_size"
-      --hicache-write-policy "${HICACHE_WRITE_POLICY:-write_through}"
+      --hicache-write-policy "${HICACHE_WRITE_POLICY:-write_back}"
     )
   fi
 fi

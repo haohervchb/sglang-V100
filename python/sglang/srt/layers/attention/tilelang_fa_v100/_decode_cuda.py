@@ -12,6 +12,8 @@ Gated by ``SGLANG_V100_DECODE_CUDA=1``; falls back to TileLang otherwise.
 
 from __future__ import annotations
 
+import fcntl
+import importlib.util
 import logging
 import math
 import os
@@ -58,8 +60,19 @@ def sm70_cuda_decode_available() -> bool:
     return capability == (7, 0)
 
 
+def _dlopen_prebuilt_so(so_path: Path):
+    spec = importlib.util.spec_from_file_location(
+        "sglang_sm70_longctx_decode_v100", str(so_path)
+    )
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_sm70_cuda_decode_ops():
-    """Lazy-load the standalone SM70 long-context decode extension (JIT-built)."""
+    """Lazy-load the standalone SM70 long-context decode extension (prebuilt or JIT)."""
     global _EXT, _OPS_LOAD_ATTEMPTED
     if _EXT is not None:
         return _EXT
@@ -69,23 +82,50 @@ def _load_sm70_cuda_decode_ops():
     if not _SRC_PATH.is_file():
         logger.warning("SM70 CUDA decode partial source not found: %s", _SRC_PATH)
         return None
+
+    build_directory = Path(
+        os.environ.get(
+            "SGLANG_V100_DECODE_CUDA_BUILD_DIR", "/tmp/sglang_sm70_longctx_decode"
+        )
+    )
+    so_path = build_directory / "sglang_sm70_longctx_decode_v100.so"
+    src_mtime = _SRC_PATH.stat().st_mtime
+    if so_path.is_file() and so_path.stat().st_mtime >= src_mtime:
+        try:
+            mod = _dlopen_prebuilt_so(so_path)
+            if mod is not None:
+                _EXT = mod
+                logger.info_once("SM70 (V100): CUDA long-context decode partial loaded (prebuilt).")
+                return _EXT
+        except Exception:
+            logger.exception("SM70 CUDA decode prebuilt load failed, falling back to JIT")
+
     from torch.utils.cpp_extension import load_inline
 
-    build_directory = os.environ.get(
-        "SGLANG_V100_DECODE_CUDA_BUILD_DIR", "/tmp/sglang_sm70_longctx_decode"
-    )
-    os.makedirs(build_directory, exist_ok=True)
+    build_directory.mkdir(parents=True, exist_ok=True)
+    lock_path = build_directory / ".build.lock"
     try:
-        _EXT = load_inline(
-            name="sglang_sm70_longctx_decode_v100",
-            cpp_sources="",
-            cuda_sources=_SRC_PATH.read_text(),
-            functions=None,
-            is_python_module=True,
-            verbose=False,
-            build_directory=build_directory,
-            extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr"],
-        )
+        with open(lock_path, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            if so_path.is_file() and so_path.stat().st_mtime >= src_mtime:
+                mod = _dlopen_prebuilt_so(so_path)
+                if mod is not None:
+                    _EXT = mod
+                    logger.info_once("SM70 (V100): CUDA long-context decode partial loaded (prebuilt).")
+                    return _EXT
+            stale_baton = build_directory / "lock"
+            if stale_baton.exists():
+                stale_baton.unlink(missing_ok=True)
+            _EXT = load_inline(
+                name="sglang_sm70_longctx_decode_v100",
+                cpp_sources="",
+                cuda_sources=_SRC_PATH.read_text(),
+                functions=None,
+                is_python_module=True,
+                verbose=False,
+                build_directory=str(build_directory),
+                extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr"],
+            )
     except Exception:  # pragma: no cover - build/environment failures
         logger.exception("SM70 CUDA decode partial failed to build")
         return None
@@ -266,21 +306,82 @@ def sm70_cuda_qsa_indexer_decode(
     context_lens,
     max_model_len,
     score_scale,
+    verify_group_size: int = 1,
 ):
-    """Score compressed QSA index keys without Volta MMA head padding."""
+    """Score compressed QSA index keys on SM70 (uses WMMA grouped kernel for verify G=4/8)."""
     ext = _load_sm70_cuda_decode_ops()
     if ext is None:
         raise RuntimeError("SM70 CUDA QSA indexer extension is unavailable.")
     logits = torch.empty(
         (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
     )
-    ext.sm70_qsa_indexer_decode(
-        q.contiguous(),
-        k_cache.contiguous(),
-        page_table.to(dtype=torch.int32).contiguous(),
-        context_lens.to(dtype=torch.int32).contiguous(),
-        int(max_model_len),
-        float(score_scale),
-        logits,
-    )
+    pt_i32 = page_table.to(dtype=torch.int32).contiguous()
+    cl_i32 = context_lens.to(dtype=torch.int32).contiguous()
+    if (
+        verify_group_size in (4, 8)
+        and q.shape[0] % verify_group_size == 0
+        and hasattr(ext, "sm70_qsa_indexer_decode_grouped")
+    ):
+        ext.sm70_qsa_indexer_decode_grouped(
+            q.contiguous(),
+            k_cache.contiguous(),
+            pt_i32,
+            cl_i32,
+            int(max_model_len),
+            float(score_scale),
+            int(verify_group_size),
+            logits,
+        )
+    else:
+        ext.sm70_qsa_indexer_decode(
+            q.contiguous(),
+            k_cache.contiguous(),
+            pt_i32,
+            cl_i32,
+            int(max_model_len),
+            float(score_scale),
+            logits,
+        )
     return logits
+
+
+def sm70_cuda_dflash_sliding_verify(
+    q,
+    k_cache,
+    v_cache,
+    req_to_token,
+    req_pool_indices,
+    prefix_lens,
+    draft_token_num: int,
+    sliding_window_size: int,
+    softmax_scale: float,
+    out=None,
+):
+    """Volta WMMA split-KV sliding-window causal verify attention for DFlash2 (D=128, HKV=1)."""
+    ext = _load_sm70_cuda_decode_ops()
+    if ext is None or not hasattr(ext, "sm70_dflash_sliding_verify"):
+        return None
+    B = int(prefix_lens.numel())
+    T = int(draft_token_num)
+    HQ = int(q.shape[1])
+    num_splits = 16 if B == 1 else (8 if B <= 4 else (4 if B <= 8 else 2))
+    if out is None:
+        out = torch.empty_like(q)
+    # Transient allocations are pooled into CUDA graph private memory during capture.
+    partial_o = torch.empty((B, num_splits, T, HQ, 128), dtype=torch.float16, device=q.device)
+    partial_lse = torch.empty((B, num_splits, T, HQ), dtype=torch.float32, device=q.device)
+    ext.sm70_dflash_sliding_verify(
+        q.contiguous(),
+        k_cache.view(-1, 1, 128).contiguous(),
+        v_cache.view(-1, 1, 128).contiguous(),
+        req_to_token,
+        req_pool_indices.to(dtype=torch.int32).contiguous(),
+        prefix_lens.to(dtype=torch.int32).contiguous(),
+        T,
+        int(sliding_window_size),
+        float(softmax_scale),
+        partial_o,
+        partial_lse,
+        out,
+    )
+    return out

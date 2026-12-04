@@ -162,6 +162,7 @@ class FlashAttnV100ExtendMetadata:
     smallq_seq_lens: Optional[torch.Tensor] = None
     smallq_active_num_partitions: Optional[torch.Tensor] = None
     smallq_max_seq_len: int = 0
+    req_pool_indices: Optional[torch.Tensor] = None
 
 
 class FlashAttnV100Backend(AttentionBackend):
@@ -519,6 +520,7 @@ class FlashAttnV100Backend(AttentionBackend):
             smallq_seq_lens=smallq_seq_lens,
             smallq_active_num_partitions=smallq_active_num_partitions,
             smallq_max_seq_len=max_seq_len,
+            req_pool_indices=req_pool_indices.to(torch.int32),
         )
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch"):
@@ -592,6 +594,9 @@ class FlashAttnV100Backend(AttentionBackend):
             max_bs + 1, dtype=torch.int32, device=self.device
         )
         self._cg_prefix_kv_lens = torch.zeros(
+            max_bs, dtype=torch.int32, device=self.device
+        )
+        self._cg_req_pool_indices = torch.zeros(
             max_bs, dtype=torch.int32, device=self.device
         )
         self._cg_strided = torch.arange(
@@ -762,6 +767,35 @@ class FlashAttnV100Backend(AttentionBackend):
         self._cg_query_start_loc[1 : bs + 1] = torch.cumsum(seq_lens_b, dim=0)
         self._cg_prefix_kv_lens[:bs].zero_()
 
+    def _uses_fast_dflash_sliding_verify(self, draft_token_num: int) -> bool:
+        if (
+            not self.model_runner.is_draft_worker
+            or self._uses_sm70_fp8_kv
+            or draft_token_num not in (4, 8)
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability(self.device) != (7, 0)
+            or os.environ.get("SGLANG_SM70_DFLASH_WMMA_VERIFY", "1") != "1"
+        ):
+            return False
+        mc = self.model_runner.model_config
+        if mc.head_dim != 128 or mc.get_num_kv_heads(self.model_runner.tp_size) != 1:
+            return False
+        if (mc.num_attention_heads // max(1, self.model_runner.tp_size)) not in (4, 8):
+            return False
+        model = getattr(self.model_runner, "model", None)
+        if model is None or not hasattr(model, "get_attention_sliding_window_size"):
+            return False
+        sw = model.get_attention_sliding_window_size()
+        if sw is None or sw < 0:
+            return False
+        hf_cfg = getattr(mc, "hf_config", None)
+        ltypes = getattr(hf_cfg, "layer_types", None)
+        if ltypes and not all(t == "sliding_attention" for t in ltypes):
+            return False
+        if getattr(hf_cfg, "is_causal", True) is False:
+            return False
+        return True
+
     def _set_linear_verify_cuda_graph_metadata(
         self,
         bs: int,
@@ -771,6 +805,21 @@ class FlashAttnV100Backend(AttentionBackend):
     ):
         """Refresh fixed buffers for a top-k=1 linear causal verify block."""
         prefix_lens_b = prefix_lens[:bs].to(torch.int32)
+        if self._uses_fast_dflash_sliding_verify(draft_token_num):
+            # Zero-sync fast path: WMMA sliding-window verify reads req_to_token
+            # directly, skipping the .item() CPU-GPU barrier and 65K-col page_table copy!
+            self._cg_req_pool_indices[:bs].copy_(req_pool_indices[:bs].to(torch.int32))
+            self._cg_prefix_kv_lens[:bs].copy_(prefix_lens_b)
+            self._cg_seq_lens[:bs].copy_(prefix_lens_b + draft_token_num)
+            self.forward_metadata = FlashAttnV100ExtendMetadata(
+                page_table=self._cg_page_table[:bs],
+                seq_lens=self._cg_seq_lens[:bs],
+                query_start_loc=self._cg_query_start_loc[: bs + 1],
+                prefix_kv_lens=self._cg_prefix_kv_lens[:bs],
+                causal=True,
+                req_pool_indices=self._cg_req_pool_indices[:bs],
+            )
+            return
         seq_lens_b = prefix_lens_b + draft_token_num
         max_len = int(seq_lens_b.max().item()) if bs > 0 else 0
         max_pages = (max_len + self.page_size - 1) // self.page_size
@@ -1157,10 +1206,45 @@ class FlashAttnV100Backend(AttentionBackend):
             device=q.device,
         )
 
-        paged_forward = _load_paged_forward()
         causal, sliding_window_size = _get_native_paged_attention_params(
             layer, md.causal
         )
+        if (
+            self._uses_native_linear_verify(forward_batch.forward_mode)
+            and causal
+            and sliding_window_size >= 0
+            and md.req_pool_indices is not None
+            and layer.head_dim == 128
+            and layer.tp_k_head_num == 1
+            and layer.tp_q_head_num in (4, 8)
+            and q3.dtype == torch.float16
+            and k_cache.dtype == torch.float16
+            and v_cache.dtype == torch.float16
+            and os.environ.get("SGLANG_SM70_DFLASH_WMMA_VERIFY", "1") == "1"
+        ):
+            bs_lv = int(md.prefix_kv_lens.numel())
+            dtn_lv = num_tokens // bs_lv if bs_lv > 0 else 0
+            if dtn_lv in (4, 8) and bs_lv * dtn_lv == num_tokens:
+                from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
+                    sm70_cuda_dflash_sliding_verify,
+                )
+
+                fast_out = sm70_cuda_dflash_sliding_verify(
+                    q3,
+                    k_cache,
+                    v_cache,
+                    self.req_to_token,
+                    md.req_pool_indices,
+                    md.prefix_kv_lens,
+                    dtn_lv,
+                    sliding_window_size,
+                    layer.scaling,
+                    out=out,
+                )
+                if fast_out is not None:
+                    return fast_out.view(num_tokens, -1)
+
+        paged_forward = _load_paged_forward()
         paged_kwargs = dict(
             out=out,
             block_size=prefill_block_size,

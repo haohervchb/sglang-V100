@@ -17,6 +17,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <torch/extension.h>
 
 #include <cstdint>
@@ -602,6 +603,402 @@ qsa_indexer_decode_kernel(
   }
 }
 
+
+// Grouped QSA indexer decode scoring for speculative verification (G=4 or G=8
+// queries per request sharing the same compressed K page table). Uses Volta
+// WMMA Tensor Cores (16x16x16 FP16->FP32) to score all G*4 heads against 32
+// compressed keys per tile while reading each key from HBM only ONCE.
+constexpr int kIdxWmmaWarps = 4;
+constexpr int kIdxWmmaThreads = kIdxWmmaWarps * 32;
+constexpr int kIdxWmmaKeysPerTile = 32;
+constexpr int kIdxWmmaKS = 136;  // padded stride for 128-wide FP16 rows (bank-conflict free)
+
+template <int kG>
+__global__ void __launch_bounds__(kIdxWmmaThreads, 2)
+qsa_indexer_verify_grouped_kernel(
+    const __half* __restrict__ q, const __half* __restrict__ k_cache,
+    const int* __restrict__ page_table,
+    const int* __restrict__ context_lens, const int max_pages,
+    const int max_model_len, const float score_scale,
+    float* __restrict__ logits) {
+  using namespace nvcuda;
+  constexpr int kM = kG * kIndexerHeads;  // 32 for G=8, 16 for G=4
+  constexpr int kMTiles = kM / 16;        // 2 for G=8, 1 for G=4
+
+  const int req_id = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+
+  int ctx_g[kG];
+  int max_ctx = 0;
+  int pt_row = req_id * kG;
+#pragma unroll
+  for (int g = 0; g < kG; ++g) {
+    int c = context_lens[req_id * kG + g];
+    ctx_g[g] = c;
+    if (c >= max_ctx) {
+      max_ctx = c;
+      pt_row = req_id * kG + g;
+    }
+  }
+  const int first_begin = blockIdx.x * kIdxWmmaKeysPerTile;
+  if (first_begin >= max_ctx) {
+    return;
+  }
+
+  __shared__ __half qs[kM * kIdxWmmaKS];
+  __shared__ __half ks[kIdxWmmaKeysPerTile * kIdxWmmaKS];
+  __shared__ float scores_sm[kM * kIdxWmmaKeysPerTile];
+
+  // Cooperative 16-byte vectorized load of Q[kM, 128] into SMEM
+  const __half* q_req = q + (int64_t)req_id * kM * kIndexerDim;
+  for (int idx = tid; idx < kM * (kIndexerDim / 8); idx += kIdxWmmaThreads) {
+    const int r = idx / (kIndexerDim / 8);
+    const int c8 = idx % (kIndexerDim / 8);
+    *reinterpret_cast<uint4*>(qs + r * kIdxWmmaKS + c8 * 8) =
+        __ldg(reinterpret_cast<const uint4*>(q_req + r * kIndexerDim + c8 * 8));
+  }
+  __syncthreads();
+
+  const float inv_scale = 1.0f / score_scale;
+  const int grid_stride = gridDim.x * kIdxWmmaKeysPerTile;
+  const int* pt_ptr = page_table + (int64_t)pt_row * max_pages;
+
+  // Warp tile assignment:
+  // For kG=8 (kMTiles=2): 4 warps cover (m_tile in 0..1, n_tile in 0..1) = 32x32
+  // For kG=4 (kMTiles=1): warps 0..1 cover (m=0, n=0..1), warps 2..3 idle on MMA (or 2x keys!)
+  const int wm = (kMTiles == 2) ? (warp >> 1) : 0;
+  const int wn = (kMTiles == 2) ? (warp & 1) : (warp & 1);
+  const bool active_mma = (kMTiles == 2) || (warp < 2);
+
+  for (int tile_begin = first_begin; tile_begin < max_ctx;
+       tile_begin += grid_stride) {
+    // Load 32 compressed keys (K[32, 128]) with 16-byte vectorized loads (16 threads/row)
+    for (int idx = tid; idx < kIdxWmmaKeysPerTile * (kIndexerDim / 8);
+         idx += kIdxWmmaThreads) {
+      const int kr = idx >> 4;        // 0..31
+      const int c8 = idx & 15;        // 0..15 (16 * 8 = 128 halves)
+      const int pos = tile_begin + kr;
+      uint4 val = make_uint4(0, 0, 0, 0);
+      if (pos < max_ctx && pos < max_model_len) {
+        const int lp = pos >> 2;
+        const int po = pos & 3;
+        const int pp = __ldg(pt_ptr + lp);
+        const __half* kp =
+            k_cache + ((int64_t)pp * kIndexerPageSize + po) * kIndexerDim;
+        val = __ldg(reinterpret_cast<const uint4*>(kp + c8 * 8));
+      }
+      *reinterpret_cast<uint4*>(ks + kr * kIdxWmmaKS + c8 * 8) = val;
+    }
+    __syncthreads();
+
+    if (active_mma) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+      wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+      for (int kk = 0; kk < kIndexerDim; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
+        wmma::load_matrix_sync(a_frag, qs + wm * 16 * kIdxWmmaKS + kk, kIdxWmmaKS);
+        wmma::load_matrix_sync(b_frag, ks + wn * 16 * kIdxWmmaKS + kk, kIdxWmmaKS);
+        wmma::mma_sync(acc, a_frag, b_frag, acc);
+      }
+      wmma::store_matrix_sync(
+          scores_sm + wm * 16 * kIdxWmmaKeysPerTile + wn * 16, acc,
+          kIdxWmmaKeysPerTile, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    // Reduce 4 ReLU heads per (g, kr) and store logits
+    // Total outputs per tile = kG * 32 (256 for G=8, 128 for G=4)
+    for (int idx = tid; idx < kG * kIdxWmmaKeysPerTile; idx += kIdxWmmaThreads) {
+      const int g = idx >> 5;
+      const int kr = idx & 31;
+      const int pos = tile_begin + kr;
+      if (pos < ctx_g[g] && pos < max_model_len) {
+        const int base_r = g * kIndexerHeads;
+        float s0 = scores_sm[(base_r + 0) * kIdxWmmaKeysPerTile + kr];
+        float s1 = scores_sm[(base_r + 1) * kIdxWmmaKeysPerTile + kr];
+        float s2 = scores_sm[(base_r + 2) * kIdxWmmaKeysPerTile + kr];
+        float s3 = scores_sm[(base_r + 3) * kIdxWmmaKeysPerTile + kr];
+        float score = fmaxf(s0, 0.f) + fmaxf(s1, 0.f) + fmaxf(s2, 0.f) +
+                      fmaxf(s3, 0.f);
+        logits[(int64_t)(req_id * kG + g) * max_model_len + pos] =
+            score * inv_scale;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Native Volta SM70 WMMA Tensor Core split-KV sliding-window causal verify
+// attention for DFlash2 draft layers (D=128, HKV=1, HQ in {4, 8}, T=4/8).
+// Processes 32 KV tokens per iteration using 16x16x16 FP16->FP32 WMMA for both
+// QK^T and PV, reading each K/V row ONCE across all T queries directly from
+// req_to_token (zero page_table build, zero repeat_interleave, zero .item() sync).
+constexpr int kDfDim = 128;
+constexpr int kDfWarps = 4;
+constexpr int kDfThreads = kDfWarps * 32;
+constexpr int kDfBN = 32;        // 32 KV tokens per tile (2 x 16 WMMA blocks)
+constexpr int kDfStride = 136;   // padded stride for 128-wide FP16 rows
+
+template <int kT>
+__global__ void __launch_bounds__(kDfThreads, 2)
+dflash_sliding_verify_partial_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    const int* __restrict__ req_to_token,
+    const int* __restrict__ req_pool_indices,
+    const int* __restrict__ prefix_lens,
+    const int req_stride,
+    const int num_q_heads,
+    const int sliding_window_size,
+    const int num_splits,
+    const float scale_log2,
+    __half* __restrict__ partial_o,
+    float* __restrict__ partial_lse) {
+  using namespace nvcuda;
+  const int split = blockIdx.x;
+  const int h = blockIdx.y;
+  const int b = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int req_idx = req_pool_indices[b];
+  const int prefix_len = prefix_lens[b];
+  const int seq_len = prefix_len + kT;
+  const int win_start =
+      (sliding_window_size >= 0 && prefix_len > sliding_window_size)
+          ? (prefix_len - sliding_window_size)
+          : 0;
+  const int win_end = seq_len;
+  const int total_kv = win_end - win_start;
+  const int split_len = (total_kv + num_splits - 1) / num_splits;
+  const int s_begin = win_start + split * split_len;
+  const int s_end = min(win_end, s_begin + split_len);
+
+  if (s_begin >= s_end) {
+    if (tid < kT) {
+      partial_lse[((int64_t)(b * num_splits + split) * kT + tid) * num_q_heads +
+                  h] = -1.0e30f;
+    }
+    return;
+  }
+
+  // Shared memory layout (~24 KB total -> 3-4 CTAs/SM on V100!)
+  __shared__ __half q_sm[16 * kDfStride];          // 16x136 (kT active rows, rest 0)
+  __shared__ __half k_sm[kDfBN * kDfStride];       // 32x136
+  __shared__ __half v_sm[kDfBN * kDfStride];       // 32x136
+  __shared__ float s_sm[16 * kDfBN];               // 16x32 QK scores (FP32)
+  __shared__ __half p_sm[16 * kDfBN];              // 16x32 softmax probs (FP16)
+  __shared__ float o_sm[16 * kDfDim];              // 16x128 PV tile output (FP32)
+  __shared__ float m_sm[kT];
+  __shared__ float l_sm[kT];
+  __shared__ float alpha_sm[kT];
+
+  // Load Q[kT, 128] (zero-padded to 16 rows) into q_sm
+  for (int idx = tid; idx < 16 * (kDfDim / 8); idx += kDfThreads) {
+    const int r = idx >> 4;
+    const int c8 = idx & 15;
+    uint4 val = make_uint4(0, 0, 0, 0);
+    if (r < kT) {
+      const __half* qp = q + (((int64_t)(b * kT + r) * num_q_heads) + h) * kDfDim;
+      val = __ldg(reinterpret_cast<const uint4*>(qp + c8 * 8));
+    }
+    *reinterpret_cast<uint4*>(q_sm + r * kDfStride + c8 * 8) = val;
+  }
+  if (tid < kT) {
+    m_sm[tid] = -1.0e30f;
+    l_sm[tid] = 0.f;
+  }
+  // Running normalized/unnormalized O accumulator in registers:
+  // Each of the 128 threads owns 1 column d = tid across all kT rows!
+  float o_acc[kT];
+#pragma unroll
+  for (int t = 0; t < kT; ++t) {
+    o_acc[t] = 0.f;
+  }
+  __syncthreads();
+
+  const int* req_row = req_to_token + (int64_t)req_idx * req_stride;
+  // Preload Q fragments for each warp? QK^T uses warps 0,1 for N=0..15 and 16..31;
+  // PV uses all 4 warps (each warp computes 2 of the 8 D=16 output columns = 32 cols/warp!).
+  for (int tb = s_begin; tb < s_end; tb += kDfBN) {
+    const int valid_n = min(kDfBN, s_end - tb);
+    // Cooperative 16-byte vectorized load of K[32, 128] and V[32, 128]
+    for (int idx = tid; idx < kDfBN * (kDfDim / 8); idx += kDfThreads) {
+      const int r = idx >> 4;
+      const int c8 = idx & 15;
+      uint4 kv = make_uint4(0, 0, 0, 0);
+      uint4 vv = make_uint4(0, 0, 0, 0);
+      if (r < valid_n) {
+        const int slot = __ldg(req_row + tb + r);
+        kv = __ldg(reinterpret_cast<const uint4*>(
+            k_cache + (int64_t)slot * kDfDim + c8 * 8));
+        vv = __ldg(reinterpret_cast<const uint4*>(
+            v_cache + (int64_t)slot * kDfDim + c8 * 8));
+      }
+      *reinterpret_cast<uint4*>(k_sm + r * kDfStride + c8 * 8) = kv;
+      *reinterpret_cast<uint4*>(v_sm + r * kDfStride + c8 * 8) = vv;
+    }
+    __syncthreads();
+
+    // 1. QK^T via Volta WMMA (warps 0,1 compute 16x16 halves of 16x32!)
+    if (warp < 2) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+      wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+      for (int kk = 0; kk < kDfDim; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> af;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bf;
+        wmma::load_matrix_sync(af, q_sm + kk, kDfStride);
+        wmma::load_matrix_sync(bf, k_sm + warp * 16 * kDfStride + kk, kDfStride);
+        wmma::mma_sync(acc, af, bf, acc);
+      }
+      wmma::store_matrix_sync(s_sm + warp * 16, acc, kDfBN, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    // 2. Causal + sliding-window mask & online softmax across 32 keys (1 warp per 2 rows)
+    for (int t = warp; t < kT; t += kDfWarps) {
+      const int pos = tb + lane;
+      const int q_pos = prefix_len + t;
+      const bool valid =
+          (lane < valid_n) && (pos <= q_pos) &&
+          (sliding_window_size < 0 || pos >= q_pos - sliding_window_size);
+      float s = valid ? (s_sm[t * kDfBN + lane] * scale_log2) : -1.0e30f;
+
+      float m_tile = s;
+      m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 16));
+      m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 8));
+      m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 4));
+      m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));
+      m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));
+
+      const float m_old = m_sm[t];
+      const float l_old = l_sm[t];
+      const bool has_tile = (m_tile > -1.0e29f);
+      float m_new = has_tile ? fmaxf(m_old, m_tile) : m_old;
+      float alpha = (has_tile && l_old > 0.f) ? exp2f(m_old - m_new) : 1.0f;
+      float p = (valid && has_tile) ? exp2f(s - m_new) : 0.f;
+
+      float l_tile = p;
+      l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 16);
+      l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 8);
+      l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 4);
+      l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 2);
+      l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 1);
+
+      p_sm[t * kDfBN + lane] = __float2half_rn(p);
+      if (lane == 0) {
+        m_sm[t] = m_new;
+        l_sm[t] = has_tile ? (l_old * alpha + l_tile) : l_old;
+        alpha_sm[t] = alpha;
+      }
+    }
+    // Zero-fill padded rows kT..15 of p_sm
+    for (int r = kT + warp; r < 16; r += kDfWarps) {
+      p_sm[r * kDfBN + lane] = __float2half_rn(0.f);
+    }
+    __syncthreads();
+
+    // 3. PV via Volta WMMA: P[16, 32] x V[32, 128] -> o_sm[16, 128]
+    // 4 warps x 2 column tiles of 16 = 128 output columns!
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const int col = (warp * 2 + sub) * 16;
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag;
+      wmma::fill_fragment(o_frag, 0.0f);
+#pragma unroll
+      for (int kk = 0; kk < kDfBN; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pf;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vf;
+        wmma::load_matrix_sync(pf, p_sm + kk, kDfBN);
+        wmma::load_matrix_sync(vf, v_sm + kk * kDfStride + col, kDfStride);
+        wmma::mma_sync(o_frag, pf, vf, o_frag);
+      }
+      wmma::store_matrix_sync(o_sm + col, o_frag, kDfDim, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    // 4. Rescale running O[t, d=tid] and add tile PV contribution
+#pragma unroll
+    for (int t = 0; t < kT; ++t) {
+      o_acc[t] = fmaf(o_acc[t], alpha_sm[t], o_sm[t * kDfDim + tid]);
+    }
+    __syncthreads();
+  }
+
+  // Write normalized partial_o and partial_lse (1 thread per column d = tid)
+#pragma unroll
+  for (int t = 0; t < kT; ++t) {
+    const int64_t p_idx =
+        ((int64_t)(b * num_splits + split) * kT + t) * num_q_heads + h;
+    const float lt = l_sm[t];
+    if (lt > 0.f) {
+      partial_o[p_idx * kDfDim + tid] = __float2half_rn(o_acc[t] / lt);
+      if (tid == 0) {
+        partial_lse[p_idx] = __log2f(lt) + m_sm[t];
+      }
+    } else if (tid == 0) {
+      partial_lse[p_idx] = -1.0e30f;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(32, 8)
+dflash_sliding_verify_combine_kernel(
+    const __half* __restrict__ partial_o,
+    const float* __restrict__ partial_lse,
+    const int kT,
+    const int num_q_heads,
+    const int num_splits,
+    __half* __restrict__ out) {
+  const int th = blockIdx.x;
+  const int b = blockIdx.y;
+  const int t = th / num_q_heads;
+  const int h = th % num_q_heads;
+  const int lane = threadIdx.x;
+
+  float m_max = -1.0e30f;
+  for (int s = 0; s < num_splits; ++s) {
+    const int64_t p_idx =
+        ((int64_t)(b * num_splits + s) * kT + t) * num_q_heads + h;
+    const float lse = partial_lse[p_idx];
+    if (lse > -1.0e29f) {
+      m_max = fmaxf(m_max, lse);
+    }
+  }
+
+  float sum_w = 0.f;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  for (int s = 0; s < num_splits; ++s) {
+    const int64_t p_idx =
+        ((int64_t)(b * num_splits + s) * kT + t) * num_q_heads + h;
+    const float lse = partial_lse[p_idx];
+    if (lse > -1.0e29f) {
+      const float w = exp2f(lse - m_max);
+      sum_w += w;
+      const __half2* src =
+          reinterpret_cast<const __half2*>(partial_o + p_idx * kDfDim);
+      const __half2 v0 = __ldg(src + lane * 2);
+      const __half2 v1 = __ldg(src + lane * 2 + 1);
+      a0 = fmaf(__half2float(v0.x), w, a0);
+      a1 = fmaf(__half2float(v0.y), w, a1);
+      a2 = fmaf(__half2float(v1.x), w, a2);
+      a3 = fmaf(__half2float(v1.y), w, a3);
+    }
+  }
+
+  const float inv_w = (sum_w > 0.f) ? (1.0f / sum_w) : 0.f;
+  __half2* dst = reinterpret_cast<__half2*>(
+      out + (((int64_t)(b * kT + t) * num_q_heads) + h) * kDfDim);
+  dst[lane * 2] = __floats2half2_rn(a0 * inv_w, a1 * inv_w);
+  dst[lane * 2 + 1] = __floats2half2_rn(a2 * inv_w, a3 * inv_w);
+}
+
 // QSA chunk-prefill for the exact TP4 full-attention shape.  One CTA owns one
 // query token and evaluates all six GQA heads together, so every selected FP8
 // K/V row is fetched and decoded once instead of once per query head.  The
@@ -1008,6 +1405,97 @@ void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+using namespace sm70_longctx;
+
+void sm70_qsa_indexer_decode_grouped(
+    torch::Tensor q, torch::Tensor k_cache, torch::Tensor page_table,
+    torch::Tensor context_lens, int64_t max_model_len, double score_scale,
+    int64_t group_size, torch::Tensor logits) {
+  c10::cuda::CUDAGuard device_guard(q.device());
+  TORCH_CHECK(group_size == 8 || group_size == 4,
+              "sm70_qsa_indexer_decode_grouped expects group_size 4 or 8");
+  TORCH_CHECK(q.size(0) % group_size == 0,
+              "q.size(0) must be divisible by group_size");
+  const int num_reqs = (int)(q.size(0) / group_size);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int total_key_blocks =
+      (int)((max_model_len + kIdxWmmaKeysPerTile - 1) / kIdxWmmaKeysPerTile);
+  const int target_per_req =
+      num_reqs == 1 ? 160 : (num_reqs == 2 ? 80 : (num_reqs <= 4 ? 40 : 20));
+  const int launch_x =
+      total_key_blocks < target_per_req ? total_key_blocks : target_per_req;
+  const dim3 grid((unsigned int)launch_x, (unsigned int)num_reqs);
+  if (group_size == 8) {
+    qsa_indexer_verify_grouped_kernel<8><<<grid, kIdxWmmaThreads, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr()),
+        page_table.data_ptr<int>(), context_lens.data_ptr<int>(),
+        (int)page_table.size(1), (int)max_model_len, (float)score_scale,
+        logits.data_ptr<float>());
+  } else {
+    qsa_indexer_verify_grouped_kernel<4><<<grid, kIdxWmmaThreads, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr()),
+        page_table.data_ptr<int>(), context_lens.data_ptr<int>(),
+        (int)page_table.size(1), (int)max_model_len, (float)score_scale,
+        logits.data_ptr<float>());
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void sm70_dflash_sliding_verify(
+    torch::Tensor q, torch::Tensor k_cache, torch::Tensor v_cache,
+    torch::Tensor req_to_token, torch::Tensor req_pool_indices,
+    torch::Tensor prefix_lens, int64_t draft_token_num,
+    int64_t sliding_window_size, double softmax_scale,
+    torch::Tensor partial_o, torch::Tensor partial_lse, torch::Tensor out) {
+  c10::cuda::CUDAGuard device_guard(q.device());
+  const int B = (int)prefix_lens.numel();
+  const int T = (int)draft_token_num;
+  const int HQ = (int)q.size(1);
+  const int num_splits = (int)partial_lse.size(1);
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kHalf &&
+                  q.dim() == 3 && q.size(0) == B * T && q.size(2) == kDfDim,
+              "sm70_dflash_sliding_verify expects FP16 q [B*T, HQ, 128]");
+  TORCH_CHECK(k_cache.scalar_type() == torch::kHalf &&
+                  v_cache.scalar_type() == torch::kHalf &&
+                  k_cache.size(-1) == kDfDim && v_cache.size(-1) == kDfDim,
+              "sm70_dflash_sliding_verify expects FP16 flat KV [slots, 1, 128]");
+  TORCH_CHECK(T == 8 || T == 4,
+              "sm70_dflash_sliding_verify supports draft_token_num 4 or 8");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const float scale_log2 = (float)softmax_scale * kLog2E;
+  const dim3 grid_p((unsigned int)num_splits, (unsigned int)HQ, (unsigned int)B);
+  if (T == 8) {
+    dflash_sliding_verify_partial_kernel<8><<<grid_p, kDfThreads, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr()),
+        reinterpret_cast<const __half*>(v_cache.data_ptr()),
+        req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+        prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+        (int)sliding_window_size, num_splits, scale_log2,
+        reinterpret_cast<__half*>(partial_o.data_ptr()),
+        partial_lse.data_ptr<float>());
+  } else {
+    dflash_sliding_verify_partial_kernel<4><<<grid_p, kDfThreads, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr()),
+        reinterpret_cast<const __half*>(v_cache.data_ptr()),
+        req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+        prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+        (int)sliding_window_size, num_splits, scale_log2,
+        reinterpret_cast<__half*>(partial_o.data_ptr()),
+        partial_lse.data_ptr<float>());
+  }
+  const dim3 grid_c((unsigned int)(T * HQ), (unsigned int)B);
+  dflash_sliding_verify_combine_kernel<<<grid_c, 32, 0, stream>>>(
+      reinterpret_cast<const __half*>(partial_o.data_ptr()),
+      partial_lse.data_ptr<float>(), T, HQ, num_splits,
+      reinterpret_cast<__half*>(out.data_ptr()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sm70_longctx_decode", &sm70_longctx_decode,
         "Long-context grouped decode partial (D256 G6 E5M2)");
@@ -1017,4 +1505,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "QSA indexer decode scoring (H4 D128 FP16)");
   m.def("sm70_qsa_prefill", &sm70_qsa_prefill,
         "QSA chunk-prefill (D256 G6 E5M2)");
+  m.def("sm70_qsa_indexer_decode_grouped", &sm70_qsa_indexer_decode_grouped,
+        "QSA grouped verify indexer decode scoring (H4 D128 FP16, G=4/8)");
+  m.def("sm70_dflash_sliding_verify", &sm70_dflash_sliding_verify,
+        "DFlash2 split-KV sliding-window causal verify attention (D128 FP16)");
 }
