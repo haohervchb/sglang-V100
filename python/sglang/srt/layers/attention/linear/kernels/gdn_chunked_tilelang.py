@@ -1621,6 +1621,26 @@ def prepare_packed_gdn_sm70(
         raise ValueError("Packed SM70 GDN preparation requires FP16 gate inputs")
     gate_a = gate_a.contiguous()
     gate_b = gate_b.contiguous()
+    if (
+        not copy_v
+        and a_log.dtype == torch.float32
+        and dt_bias.dtype == torch.float16
+    ):
+        from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+        if _sm70_gdn.can_wmma_prefill(q_heads, value_heads, torch.float16):
+            q, k, gate_cumsum, beta = _sm70_gdn.prepare_packed(
+                mixed_qkv,
+                gate_a,
+                gate_b,
+                a_log.contiguous(),
+                dt_bias.contiguous(),
+                cu_seqlens,
+                chunk_indices,
+                q_heads,
+                value_heads,
+            )
+            return q, k, mixed_qkv, gate_cumsum, beta
     q, k = _get_packed_qk_norm(q_heads, value_heads)(mixed_qkv)
     # The native chunk forward kernel can consume V directly from the
     # row-strided projection output.  Keep the compact copy available for the
@@ -1721,6 +1741,35 @@ def chunked_gdn_sm70(
             dtype=torch.float16,
             device=q.device,
         )
+
+    if (
+        q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and g_cumsum.dtype == torch.float32
+        and beta.dtype == torch.float32
+    ):
+        from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+        if _sm70_gdn.can_wmma_prefill(q_heads, value_heads, state.dtype):
+            _sm70_gdn.wmma_prefill(
+                q,
+                k,
+                v,
+                g_cumsum.contiguous(),
+                beta.contiguous(),
+                state,
+                state_indices,
+                cu_seqlens,
+                chunk_indices,
+                chunk_offsets.contiguous(),
+                output,
+                checkpoints,
+                float(scale),
+                packed_v,
+                store_checkpoints,
+            )
+            return output, checkpoints if store_checkpoints else None
 
     full_tilelang = os.environ.get("SGLANG_V100_GDN_FULL_TILELANG", "1").strip().lower()
     if full_tilelang not in ("0", "false", "off", "no", "1", "true", "on", "yes"):

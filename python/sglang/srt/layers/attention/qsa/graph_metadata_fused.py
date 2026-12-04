@@ -144,10 +144,14 @@ def _qsa_graph_row_metadata_kernel(
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
     offs = tl.arange(0, PAGE_BLOCK)
     row_width_pages = req_to_token_row_stride // FULL_PAGE
-    idx = tl.program_id(1) * PAGE_BLOCK + offs
-    valid = idx < tl.minimum(max_pages, row_width_pages)
-    loc = tl.load(req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0)
-    tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
+    active_pages = (seq_len + FULL_PAGE - 1) // FULL_PAGE + 1
+    page_limit = tl.minimum(tl.minimum(max_pages, row_width_pages), active_pages)
+    p0 = tl.program_id(1) * PAGE_BLOCK
+    if p0 < page_limit:
+        idx = p0 + offs
+        valid = idx < page_limit
+        loc = tl.load(req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0)
+        tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
 
 
 def supports_graph_metadata_kernels(pool, device) -> bool:

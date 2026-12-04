@@ -1092,6 +1092,15 @@ class CudaGraphRunner:
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
             next_token_logits_buffer=next_token_logits_buffer,
+            defer_tp_logits_gather=(
+                os.environ.get("SGLANG_SM70_DEFER_LOGITS_GATHER", "1") == "1"
+                and not self.is_dllm
+                and not self.model_runner.is_draft_worker
+                and self.tp_size > 1
+                and not self.model_runner.server_args.enable_dp_attention
+                and self.pp_size == 1
+                and torch.cuda.get_device_capability(input_ids.device) == (7, 0)
+            ),
             orig_seq_lens=seq_lens,
             out_cache_loc=out_cache_loc,
             seq_lens_sum=seq_lens.sum().item(),
@@ -1391,14 +1400,41 @@ class CudaGraphRunner:
                 )
             else:
                 full_logits = None
-                next_token_logits = (
-                    output.next_token_logits[: self.raw_num_token]
-                    if output.next_token_logits is not None
-                    else None
-                )
+                greedy_token_ids = None
+                if (
+                    output.local_logits is not None
+                    and output.greedy_token_ids is not None
+                    and output.next_token_logits is None
+                ):
+                    from sglang.srt.layers.logits_processor import (
+                        _is_strict_greedy_batch_core,
+                    )
+
+                    if _is_strict_greedy_batch_core(forward_batch):
+                        next_token_logits = None
+                        greedy_token_ids = output.greedy_token_ids[: self.raw_num_token]
+                    else:
+                        local_slice = output.local_logits[: self.raw_num_token].contiguous()
+                        next_token_logits = (
+                            self.model_runner.model.logits_processor.materialize_full_logits(
+                                local_slice
+                            )
+                        )
+                else:
+                    next_token_logits = (
+                        output.next_token_logits[: self.raw_num_token]
+                        if output.next_token_logits is not None
+                        else None
+                    )
+                    greedy_token_ids = (
+                        output.greedy_token_ids[: self.raw_num_token]
+                        if output.greedy_token_ids is not None
+                        else None
+                    )
 
             return LogitsProcessorOutput(
                 next_token_logits=next_token_logits,
+                greedy_token_ids=greedy_token_ids if not self.is_dllm else None,
                 full_logits=full_logits,
                 hidden_states=(
                     output.hidden_states[: self.raw_num_token]

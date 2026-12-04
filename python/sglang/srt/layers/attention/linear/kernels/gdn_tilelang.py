@@ -389,8 +389,13 @@ class TileLangGDNKernel(LinearAttnKernelBase):
         value_heads, value_dim, key_dim = ssm_states.shape[-3:]
         qk_dim = mixed_qkv.shape[-1] - value_heads * value_dim
         q_heads = qk_dim // (2 * key_dim)
+        default_direct = (
+            "128"
+            if os.environ.get("SGLANG_SM70_GDN_WMMA_PREFILL", "1") != "0"
+            else "448"
+        )
         direct_max_tokens = int(
-            os.environ.get("SGLANG_V100_GDN_DIRECT_MAX_TOKENS", "448")
+            os.environ.get("SGLANG_V100_GDN_DIRECT_MAX_TOKENS", default_direct)
         )
         if direct_max_tokens < 0:
             raise ValueError("SGLANG_V100_GDN_DIRECT_MAX_TOKENS must be non-negative")

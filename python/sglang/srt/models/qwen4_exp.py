@@ -2257,12 +2257,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     if b_active:
                         from sglang.jit_kernel import sm70_nv2_p2p as _nv2
 
-                        _full_hc = _nv2.branch_gather_f16(hidden_states)
-                        aux_hidden_states.append(
-                            _full_hc.unflatten(-1, (self.hc_count, self.hidden_size)).mean(
-                                dim=-2
-                            )
-                        )
+                        aux_hidden_states.append(_nv2.branch_mean_f16(hidden_states))
                         aux_is_sharded.append(False)
                     else:
                         aux_hidden_states.append(
@@ -2299,7 +2294,12 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 dtype=final_local.dtype,
                 device=final_local.device,
             )
-            tp_group.all_gather_into_tensor(hidden_states, final_local.contiguous())
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+            _fl_c = final_local.contiguous()
+            if _nv2.can_all_gather(hidden_states, _fl_c):
+                _nv2.all_gather_f16(hidden_states, _fl_c)
+            else:
+                tp_group.all_gather_into_tensor(hidden_states, _fl_c)
             if self.dflash_layer_ids:
                 gathered_aux = []
                 for aux_t, is_sharded in zip(aux_hidden_states, aux_is_sharded):
@@ -2309,7 +2309,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                             dtype=aux_t.dtype,
                             device=aux_t.device,
                         )
-                        tp_group.all_gather_into_tensor(full_aux, aux_t.contiguous())
+                        _aux_c = aux_t.contiguous()
+                        if _nv2.can_all_gather(full_aux, _aux_c):
+                            _nv2.all_gather_f16(full_aux, _aux_c)
+                        else:
+                            tp_group.all_gather_into_tensor(full_aux, _aux_c)
                         gathered_aux.append(full_aux)
                     else:
                         gathered_aux.append(aux_t)

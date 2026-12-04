@@ -271,3 +271,109 @@ def verify(
         bool(quantize_each_step),
     )
     return out
+
+
+def wmma_prefill_enabled() -> bool:
+    if os.environ.get("SGLANG_SM70_GDN_WMMA_PREFILL", "1") == "0":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+
+
+def can_wmma_prefill(
+    q_heads: int,
+    value_heads: int,
+    state_dtype: torch.dtype,
+) -> bool:
+    if not wmma_prefill_enabled():
+        return False
+    if q_heads <= 0 or value_heads <= 0 or (value_heads % q_heads) != 0:
+        return False
+    if state_dtype not in (torch.float16, torch.float32):
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "wmma_prefill") and hasattr(ext, "prepare_packed")
+
+
+def prepare_packed(
+    mixed_qkv: torch.Tensor,
+    gate_a: torch.Tensor,
+    gate_b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    q_heads: int,
+    value_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens = mixed_qkv.shape[0]
+    device = mixed_qkv.device
+    q = torch.empty((1, tokens, q_heads, 128), dtype=torch.float16, device=device)
+    k = torch.empty((1, tokens, q_heads, 128), dtype=torch.float16, device=device)
+    g_cumsum = torch.empty((1, tokens, value_heads), dtype=torch.float32, device=device)
+    beta = torch.empty((1, tokens, value_heads), dtype=torch.float32, device=device)
+    _EXT.prepare_packed(
+        mixed_qkv,
+        gate_a,
+        gate_b,
+        a_log,
+        dt_bias,
+        cu_seqlens,
+        chunk_indices,
+        q,
+        k,
+        g_cumsum,
+        beta,
+        int(q_heads),
+        int(value_heads),
+    )
+    return q, k, g_cumsum, beta
+
+
+def wmma_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_cumsum: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    chunk_offsets: torch.Tensor,
+    output: torch.Tensor,
+    checkpoints: torch.Tensor,
+    scale: float,
+    packed_v: bool,
+    store_checkpoints: bool,
+) -> None:
+    tokens = q.shape[1]
+    value_heads = state.shape[1]
+    num_chunks = int(chunk_indices.shape[0])
+    device = q.device
+    w_buf = torch.empty((1, tokens, value_heads, 128), dtype=torch.float16, device=device)
+    u_buf = torch.empty((1, tokens, value_heads, 128), dtype=torch.float16, device=device)
+    h_buf = torch.empty((num_chunks, value_heads, 128, 128), dtype=torch.float16, device=device)
+    vnew_buf = torch.empty((1, tokens, value_heads, 128), dtype=torch.float16, device=device)
+    _EXT.wmma_prefill(
+        q,
+        k,
+        v,
+        g_cumsum,
+        beta,
+        state,
+        state_indices,
+        cu_seqlens,
+        chunk_indices,
+        chunk_offsets,
+        w_buf,
+        u_buf,
+        h_buf,
+        vnew_buf,
+        output,
+        checkpoints,
+        float(scale),
+        bool(packed_v),
+        bool(store_checkpoints),
+    )

@@ -128,8 +128,86 @@ def _mask_future(
     tl.store(out + offset, tl.where(valid, token, -1), offset < ROWS * WIDTH)
 
 
+_WORKSPACES_G12 = {}
+
+
+def _grouped_qsa_prefill_g12(q, k, v, table, req, indices, lens, scale, page_size, hmma_ext):
+    pad = (-q.shape[0]) % 12
+    if pad:
+        q = torch.cat([q[:1].expand(pad, -1, -1), q]).contiguous()
+        indices = torch.cat([indices[:1].expand(pad, -1), indices]).contiguous()
+    rows = q.shape[0]
+    groups = rows // 12
+    pages = triton.cdiv(table.shape[1], page_size)
+    key = (q.device.index, torch.cuda.current_stream(q.device).cuda_stream, pages)
+    cap = _WORKSPACES_G12.get(key)
+    if cap is None or cap["rows"] < rows:
+        cap_rows = rows if cap is None else max(rows, cap["rows"])
+        cap_groups = cap_rows // 12
+        cap = dict(
+            rows=cap_rows,
+            blocks=torch.empty((1, pages), dtype=torch.int32, device=q.device),
+            positions=torch.empty(cap_rows, dtype=torch.int64, device=q.device),
+            token_to_req=torch.empty(cap_rows, dtype=torch.int32, device=q.device),
+            pages12=torch.empty((cap_groups, 6160), dtype=torch.int32, device=q.device),
+            masks12=torch.empty((cap_groups, 6160), dtype=torch.int64, device=q.device),
+            lens12=torch.empty(cap_groups, dtype=torch.int32, device=q.device),
+            lse=torch.empty((cap_rows, 4), dtype=torch.float32, device=q.device),
+        )
+        _WORKSPACES_G12[key] = cap
+    _prepare_metadata[(triton.cdiv(max(rows, pages), 256),)](
+        table,
+        req,
+        lens,
+        cap["blocks"],
+        cap["positions"][:rows],
+        cap["token_to_req"][:rows],
+        table.stride(0),
+        pages,
+        rows,
+        page_size,
+        256,
+    )
+    seq_len_i32 = lens.to(dtype=torch.int32).contiguous()
+    output = torch.empty_like(q)
+    k4 = k.view(-1, 4, 1, 256)
+    v4 = v.view(-1, 4, 1, 256)
+    hmma_ext.fwd_g12(
+        q,
+        k4,
+        v4,
+        indices,
+        cap["blocks"],
+        seq_len_i32,
+        cap["pages12"][:groups],
+        cap["masks12"][:groups],
+        cap["lens12"][:groups],
+        output,
+        cap["lse"][:rows],
+        page_size,
+        pages,
+        float(scale),
+    )
+    logger.info_once(
+        "SM70 QSA grouped-12 Page4 prefill active (2 CTAs/SM, fused GPU hash planner)."
+    )
+    return output[pad:] if pad else output
+
+
 def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16):
     """Read a paged FP16 cache using up to 512 full Page4 groups plus their tail."""
+    if (
+        q.shape[1] == 4
+        and os.environ.get("SGLANG_SM70_QSA_HMMA", "1") != "0"
+        and os.environ.get("SGLANG_SM70_QSA_G12", "1") != "0"
+    ):
+        from sglang.jit_kernel import sm70_grouped_qsa_hmma as _hmma_qsa
+
+        hmma_ext = _hmma_qsa.load_ext()
+        if hmma_ext is not None and hasattr(hmma_ext, "fwd_g12"):
+            return _grouped_qsa_prefill_g12(
+                q, k, v, table, req, indices, lens, scale, page_size, hmma_ext
+            )
     ops = load_grouped_qsa_ops()
     if ops is None:
         return None

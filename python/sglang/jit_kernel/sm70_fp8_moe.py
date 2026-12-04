@@ -184,7 +184,16 @@ def sm70_fp8_moe_forward(
         mode = env_mode
     sel = mode
     if sel < 0:
-        sel = 0 if M <= 24 else (1 if M <= 512 else 2)
+        if M <= 16:
+            sel = 0
+        elif M <= 256:
+            sel = 1
+        elif M <= 448:
+            sel = 2
+        elif M <= 2048:
+            sel = 3
+        else:
+            sel = 4
     use_decode = sel == 0 and (H % 128 == 0) and (I % 128 == 0) and top_k <= 16
     if use_decode:
         base_ctas = (I >> 5) * num_routes
@@ -198,9 +207,17 @@ def sm70_fp8_moe_forward(
         tile_experts = sorted_routes
         total_tiles = sorted_routes
     else:
-        bm = 16 if sel == 1 else 32
+        bm = 8 if sel == 1 else (16 if sel == 2 else (32 if sel == 3 else 64))
         max_tiles = (num_routes + bm - 1) // bm + E_local
-        out_f32 = torch.empty((M, H), dtype=torch.float32, device=x.device)
+        if H % 128 == 0:
+            if M > 2048 and torch.cuda.get_device_properties(x.device).total_memory < 24 * 1024 * 1024 * 1024:
+                n_slice = max(128, (((H * 2) // max(1, top_k)) // 128) * 128)
+                n_slice = min(H, n_slice)
+            else:
+                n_slice = H
+            out_f32 = torch.empty((num_routes, n_slice), dtype=torch.float16, device=x.device)
+        else:
+            out_f32 = torch.empty((M, H), dtype=torch.float32, device=x.device)
         sorted_routes = torch.empty(max_tiles * bm, dtype=torch.int32, device=x.device)
         tile_experts = torch.empty(max_tiles, dtype=torch.int32, device=x.device)
         total_tiles = torch.empty(1, dtype=torch.int32, device=x.device)
@@ -228,3 +245,98 @@ def sm70_fp8_moe_forward(
         if rs_active and _nv2.can_moe_sum_add_rs(M, H, out.dtype, x.device):
             return _nv2.moe_sum_add_reduce_scatter_f16(out.unsqueeze(1), rs_shared)
     return out
+
+
+def sm70_topk8_e256_softmax(
+    gating_output: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> bool:
+    if os.environ.get("SGLANG_SM70_FAST_TOPK8", "1") == "0":
+        return False
+    ext = load_fp8_moe_ext()
+    if ext is None or not hasattr(ext, "topk8_e256_softmax"):
+        return False
+    logits = gating_output if gating_output.is_contiguous() else gating_output.contiguous()
+    ext.topk8_e256_softmax(logits, topk_weights, topk_ids)
+    return True
+
+
+def sm70_topk8_e256_softmax_silu_mul(
+    fused_out: torch.Tensor,
+    shared_inter_dim: int,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ext = load_fp8_moe_ext()
+    if ext is None or not hasattr(ext, "topk8_e256_softmax_silu_mul"):
+        return None
+    M = fused_out.shape[0]
+    dev = fused_out.device
+    topk_weights = torch.empty((M, 8), dtype=torch.float32, device=dev)
+    topk_ids = torch.empty((M, 8), dtype=torch.int32, device=dev)
+    shared_inter = torch.empty((M, shared_inter_dim), dtype=torch.float16, device=dev)
+    fo = fused_out if fused_out.is_contiguous() else fused_out.contiguous()
+    ext.topk8_e256_softmax_silu_mul(fo, topk_weights, topk_ids, shared_inter)
+    return topk_weights, topk_ids, shared_inter
+
+
+def sm70_shared_gate_add_inplace(
+    final_out: torch.Tensor,
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    shared_out: torch.Tensor,
+) -> bool:
+    ext = load_fp8_moe_ext()
+    if ext is None or not hasattr(ext, "shared_gate_add_inplace"):
+        return False
+    if not (
+        final_out.is_cuda
+        and x.is_cuda
+        and w_gate.is_cuda
+        and shared_out.is_cuda
+        and final_out.dtype == torch.float16
+        and x.dtype == torch.float16
+        and w_gate.dtype == torch.float16
+        and shared_out.dtype == torch.float16
+        and final_out.is_contiguous()
+        and x.is_contiguous()
+        and w_gate.is_contiguous()
+        and shared_out.is_contiguous()
+        and final_out.shape == x.shape == shared_out.shape
+        and w_gate.numel() == final_out.shape[1]
+        and final_out.shape[1] % 8 == 0
+    ):
+        return False
+    ext.shared_gate_add_inplace(final_out, x, w_gate, shared_out)
+    return True
+
+
+def sm70_shared_down_gate_add_inplace(
+    final_out: torch.Tensor,
+    shared_inter: torch.Tensor,
+    w_down: torch.Tensor,
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+) -> bool:
+    ext = load_fp8_moe_ext()
+    if ext is None or not hasattr(ext, "shared_down_gate_add_inplace"):
+        return False
+    if (
+        not final_out.is_cuda
+        or final_out.dtype != torch.float16
+        or shared_inter.dtype != torch.float16
+        or w_down.dtype != torch.float16
+        or x.dtype != torch.float16
+        or w_gate.dtype != torch.float16
+        or final_out.ndim != 2
+        or not (1 <= final_out.shape[0] <= 4)
+        or (final_out.shape[1] % 32 != 0)
+        or shared_inter.shape[1] not in (128, 160, 256, 320, 512)
+        or not final_out.is_contiguous()
+    ):
+        return False
+    si = shared_inter if shared_inter.is_contiguous() else shared_inter.contiguous()
+    wd = w_down if w_down.is_contiguous() else w_down.contiguous()
+    xc = x if x.is_contiguous() else x.contiguous()
+    wg = w_gate if w_gate.is_contiguous() else w_gate.contiguous()
+    ext.shared_down_gate_add_inplace(final_out, si, wd, xc, wg)
+    return True

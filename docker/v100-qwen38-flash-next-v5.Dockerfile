@@ -111,6 +111,19 @@ for label, fn in [
     if label == "longctx_decode":
         assert hasattr(ext, "sm70_dflash_sliding_verify"), "missing sm70_dflash_sliding_verify"
         assert hasattr(ext, "sm70_qsa_indexer_decode_grouped"), "missing sm70_qsa_indexer_decode_grouped"
+    elif label == "nv2_p2p":
+        assert hasattr(ext, "nv2_local_top1_f16"), "missing nv2_local_top1_f16"
+        assert hasattr(ext, "nv2_branch_mean_f16"), "missing nv2_branch_mean_f16"
+    elif label == "gdn_decode":
+        assert hasattr(ext, "wmma_prefill"), "missing wmma_prefill"
+        assert hasattr(ext, "prepare_packed"), "missing prepare_packed"
+    elif label == "fp8_moe":
+        assert hasattr(ext, "topk8_e256_softmax"), "missing topk8_e256_softmax"
+        assert hasattr(ext, "topk8_e256_softmax_silu_mul"), "missing topk8_e256_softmax_silu_mul"
+        assert hasattr(ext, "shared_gate_add_inplace"), "missing shared_gate_add_inplace"
+        assert hasattr(ext, "shared_down_gate_add_inplace"), "missing shared_down_gate_add_inplace"
+    elif label == "grouped_qsa_hmma":
+        assert hasattr(ext, "fwd_g12"), "missing fwd_g12"
 print("All 12 SM70 C++/CUDA extensions pre-compiled & verified!", flush=True)
 PY
 COPY scripts/serve_qwen38_flash_next_nvfp4_v100.sh \

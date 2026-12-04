@@ -15,7 +15,7 @@ both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
 - **1M native context (`1,048,576`) + HiCache Host RAM offload DEFAULT ON:**
   `HiMambaRadixCache` (`KV + MAMBA + DFlash2 draft KV`, `write_back` — zero decode DMA stalls) is
   enabled by default on **every** profile (`4×32`, `4×16`, `2×32`, NVLink &
-  PCIe), giving every rig **`1.56M` host KV tokens** (`40.4K–44.6K tok/s` evicted
+  PCIe), giving every rig **`1.56M` host KV tokens** (`40.4K–52.4K tok/s` evicted
   prefix reload) with OOM-proof auto-sizing from `/proc/meminfo`.
 - **`.v100w` instant warm startup DEFAULT ON:** streams pre-sharded FP8 target
   weights in **`3.97–4.08 s` (`3.41–3.50 GiB/s`)** and DFlash2 draft weights in
@@ -81,8 +81,8 @@ multimodal image understanding (`Red`).
 
 | Checkpoint & Mode | VRAM/GPU | GPU KV Tokens | Accuracy (Tool / Math / Vision) | Prefill (8K / 25.6K / 64K) | C1 Math Wall (`AL`) | C1 Code / Essay (e2e / steady) | C4 (e2e / steady) | C8 (e2e / steady) | C16 (e2e / steady) |
 | --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B-FP8` + DFlash2-8** *(default)* | **10.84 GB** | **1,043,136** *(+1.56M RAM)* | **5/5 / PASS / PASS** | `11.0K / 11.8K / 11.7K` | **298.4–306.7 tok/s** (`5.35`) | Code **235.7–254.0 (274.6–306.7)**; Prose 156.0 | Code **541.2 (684.2)**; Essay 285.9 (367.9) | Code **792.7 (1,043.1)**; Essay 513.1 (601.3) | Code **1,254.3 (1,535.8)**; Essay 696.8 (849.6) |
-| **`Qwen4-35B-A3B-FP8` Target-only** | **10.09 GB** | **1,624,816** | **5/5 / PASS / PASS** | `11.0K / 11.8K / 11.7K` | 130.4 tok/s (`1.00`) | 88.8 (**139.5** steady) | 364.7 (**453.0** steady) | 663.7 (**769.4** steady) | 936.9 (**1,212.7** steady) |
+| **`Qwen4-35B-A3B-FP8` + DFlash2-8** *(default)* | **10.48 GB** | **1,043,136** *(+1.56M RAM)* | **3/3 / PASS / PASS** | **`13.1K / 13.8K / 14.3K`** E2E (`15.0K` 8K chunks; `13.9K` @ 144K) | **337.8 tok/s** E2E (**333.9** steady; 313.4 reasoning) | Code **218.9 (218.1)**; Prose **141.9**; 8.5K **149.0**; Non-greedy **143.0** | Mixed **502.5 wall (731.0 stream, 179.3/req)** | Mixed **842.7 wall (1,179.9 stream, 1,166 peak; 729.2 continuous)** | Mixed **1,182.6 wall (1,698.1 stream, 1,554 peak)** |
+| **`Qwen4-35B-A3B-FP8` Target-only** | **9.57 GB** | **1,667,616** *(+1.95M RAM)* | **3/3 / PASS / PASS** | **`12.7K / 13.9K / 14.4K`** E2E (`15.0K` 8K chunks; `14.0K` @ 153K) | **149.0 tok/s** (`1.00`) | **149.1** Code/Prose (**148.0** 4-dom avg; **145.6** non-greedy) | **402.7 wall (468.3 steady)** *(C3 pad: 351.5)* | **671.7 wall (713.6 steady / 737.8 peak; 670.3 cont.)** | **1,059.0 wall (1,131.7 steady / 1,165.5 peak)** |
 | `Qwen4-35B-A3B` (BF16) + DFlash2-8 | 18.31 GB | 492,496 | **5/5 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | **268.8 tok/s** (`5.53`) | Code 156.5 (215.9); Essay 102.3 | Code 378.1 (420.6); Essay 244.4 (297.9) | Code 579.7 (695.4); Essay 428.6 (467.0) | Code 852.8 (956.8); Essay 596.7 (702.3) |
 | `Qwen4-35B-A3B` (BF16) Target-only | 17.56 GB | 841,664 | **3/3 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | 109.2 tok/s (`1.00`) | 121.2 (**139.6** steady) | 283.4 (388.4 steady) | 488.0 (609.2 steady) | 649.1 (860.7 steady) |
 | `Qwen4-35B-A3B` (BF16) MTP-3/4 | ~18.0 GB | ~790K | **3/3 / PASS / PASS** | — | **214.0 tok/s** (`3.12`) | Essay 138.8 steady | 354.9 steady | 646.6 steady | 1,018.8 steady |
@@ -215,7 +215,7 @@ and Docker.
 ### Chain-of-Thought Reasoning (`qwen4` Parser Default ON)
 
 Control thinking budget via `chat_template_kwargs.reasoning_effort` (`"off"`,
-`"low"`, `"medium"`, `"high"`):
+`"low"`, `"high"`, `"xhigh"`):
 
 ```bash
 curl -sS http://127.0.0.1:8082/v1/chat/completions \
@@ -281,21 +281,22 @@ curl -sS http://127.0.0.1:8082/v1/chat/completions \
 
 ## Volta SM70 Kernel & Engineering Notes
 
-1. **Native SM70 Block-128×128 FP8 MoE v2 (`sm70_fp8_moe.cu`):**
-   - Decode (`M <= 24`): 100% 256-byte coalesced `__ldcs` warp tiling,
-     `__shared__` input activation cache, 80-SM `k_splits=4/2` for small `M`,
-     and 8-term `__hfma2` folded into FP32 per 32-element tile (`cos = 0.9999998`,
-     `maxd = 0.00049`). Cold-L2 microbenchmark latency on real FP8 weights:
-     **`18.59 us/L` @ `M=1` (`0.74 ms/40L`, 4.06× faster than v1 and 30% faster
-     than BF16 FP16 MoE)**, **`38.34 us/L` @ `M=4`**, **`61.41 us/L` @ `M=8`
-     (`2.46 ms/40L`, 2.04× faster than BF16!)**.
-   - Prefill (`M > 24`): Volta `hmma.884` grouped FP8 GEMM with fused NV2 MoE
-     ReduceScatter (`SGLANG_SM70_NV2_FUSED_MOE_RS=1`, NVLink only).
-2. **Native SM70 CUDA GDN Decode & `T=4/8` Verify (`sm70_gdn_decode.py`):**
-   - Wired directly into `fused_sigmoid_gating_delta_rule_update`, eliminating
-     the Triton verify fallback during DFlash2 block-8 verification (**6.0×
-     faster**: `157.6 us -> 26.3 us` at `N=1, T=8`; `119.5 -> 33.2 us` at
-     `N=4, T=8`; `cos = 1.000000`).
+1. **Native SM70 Block-128×128 FP8 MoE v4b + Zero-VRAM Fused Router/Shared (`sm70_fp8_moe.cu`):**
+   - Decode (`M <= 16`): `__ldg`-cached 256-byte coalesced warp tiling,
+     `fp8_decode_w2_reduce_h32_kernel` (`M <= 2`, 64 CTAs), zero-VRAM fused
+     Router + Shared `gate_up` (`M <= 512`), 2-warp register-only zero-barrier
+     `topk8_e256_softmax_silu_mul` (`4.15–4.34 us/L`), and fused
+     `shared_down_gate_add_inplace` (`1 <= M <= 4`).
+   - Prefill (`M > 16`): `BM=8/16/32/64` coalesced W13 & zero-atomic W2 with
+     1-slice `n_slice=H` on `>=24 GB` GPUs (`-17.6 ms/chunk`, keeping `n_slice=512`
+     on 16 GB cards for OOM safety) and **3-peer-parallel `topk=1` NV2 MoE
+     ReduceScatter** (`600.8 -> 280.4 us/L`, `2.14×` faster, saturating all 3×
+     50 GB/s NVLink links with zero self-HBM roundtrip).
+2. **Native SM70 Volta WMMA GDN Prefill v3 & `BV=2/4` Verify (`sm70_gdn_decode.cu`):**
+   - Native Volta WMMA chunked GDN prefill (`2.67×` faster at `T=8192`,
+     `-65.8 ms/chunk`), zero-copy `M=1` QKVZ/BA split (`qwen3_5.py`), and
+     tuned `BV=2` (`N <= 2`) / `BV=4` (`N >= 3`) verify (`0.42 ms/30L` C1,
+     `0.91 ms/30L` C8; `cos = 1.000000`).
 3. **Standalone Volta `hmma.884` Grouped Page4 QSA (`sm70_grouped_qsa_hmma.cu`) + Volta WMMA Long-Context Verify (`sm70_longctx_decode.cu`):**
    - Prefill: supports Qwen4 head ratios `HQ=4` (TP4) and `HQ=6` (TP2) natively
      on SM70 tensor cores (`cos = 1.000000`), paired with CUDA split-KV decode
@@ -315,12 +316,23 @@ curl -sS http://127.0.0.1:8082/v1/chat/completions \
      `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1` overlaps scheduling, and
      `HICACHE_WRITE_POLICY=write_back` eliminates `23–24 ms` PCIe DMA stalls
      during long-context decode.
-4. **300 GB/s NV2 Full-Mesh P2P + Branch-Sharded FP16 HyperConnection (NVLink) & PCIe Auto-Fallback:**
-   - On NVLink SXM2 nodes, generalized Branch-HC (`H=2048, D=256`) and NV2
-     direct P2P collectives eliminate NCCL overhead. On PCIe rigs without
-     NVLink, the launcher detects PCIe topology via `nvidia-smi topo -m` and
-     automatically switches to PCIe-safe NCCL collectives while keeping all
-     single-GPU SM70 MoE/GDN/QSA kernels active.
+4. **300 GB/s NV2 Full-Mesh P2P + Branch-HC v2 + 1-Kernel Lamport Deferred Logits Gather & PCIe Auto-Fallback:**
+   - **Branch-HC v2 (`M=1..8`):** `__hfma2` + SMEM-staged zero-barrier `up_mul`
+     with 64-thread parallel NVLink burst push (`0.907 ms` M=1, `1.112 ms` M=4,
+     `1.474 ms` M=8 across 80 blocks) plus `nv2_branch_mean_f16` (`3.7×` faster).
+   - **1-Kernel Lamport `nv2_local_top1_f16` + CUDA-Graph Deferred Logits Gather:**
+     strict-greedy decode computes local logits + 1-kernel distributed argmax
+     inside the CUDA graph (`11.9–12.8 us`, `20–26×` faster, saving up to
+     `545 us/step`), while non-greedy (`temp>0`), logprob, or grammar batches
+     materialize full logits on demand. Automatically falls back to `torch.max`
+     + tiny NCCL gather on PCIe rigs (`QWEN4_INTERCONNECT=pcie`: `266.9 tok/s`
+     C1 Math, `443.2 tok/s` C4, `3/3` tool calling).
+   - **QSA HMMA Group-12 + Active-Page Early Exit + DFlash2 W8A16 Draft Head:**
+     `sm70_grouped_qsa_hmma` Group-12 (`2 CTAs/SM`, fused GPU hash planner,
+     `-25 ms/chunk`), QSA graph metadata active-page early exit (`133 -> ~3 us`),
+     CUDA-graph-calibrated `sm70_hmma_gemm` bounds, and lazy W8A16 HMMA DFlash2
+     draft `lm_head` (`-97 us/step` @ `M=7`, target weights remain 100% pure FP16)
+     + SP4 `project_target_hidden` + packed NV2 `compute_candidates`.
 5. **Known caveat — FP8 + native MTP-3/4 (`QWEN4_SPEC=mtp`):**
    - `Qwen4-35B-A3B-FP8` with `--speculative-algorithm EAGLE` (MTP-3/4) can
      occasionally emit malformed tool-call XML specifically under

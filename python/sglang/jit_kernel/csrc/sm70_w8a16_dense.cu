@@ -756,7 +756,9 @@ torch::Tensor w8a16_gemv(torch::Tensor x,
     int blocks = (N + 3) / 4;
     if (M == 1) w8a16_gemv_kernel<1><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
     else if (M == 2) w8a16_gemv_kernel<2><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
-    else w8a16_gemv_kernel<4><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
+    else if (M <= 4) w8a16_gemv_kernel<4><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
+    else if (M == 7) w8a16_gemv_kernel<7><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
+    else w8a16_gemv_kernel<8><<<blocks, 128, 0, stream>>>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K);
   }
   return out;
 }
@@ -822,6 +824,11 @@ torch::Tensor w8a16_hmma(torch::Tensor x,
     if (M <= 16) launch_hmma<2, 1, 4, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else if (M <= 32) launch_hmma<2, 2, 2, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else launch_hmma<4, 2, 2, 64, 2, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+  } else if (N >= 16384) {
+    // Very large N (e.g. vocab/lm_head [62080, 2048]): 970+ N-tiles already saturate
+    // all 80 V100 SMs; use SK=1 (zero split-K partials, zero atomic reduction).
+    if (M <= 16) launch_hmma<2, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else launch_hmma<4, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else {
     // Large N (e.g. GDN qkvz [4096/8192, 2560], QSA qkv [3584/7168, 2560])
     if (M <= 16) launch_hmma<2, 2, 2, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);

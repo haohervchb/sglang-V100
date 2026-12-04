@@ -19,6 +19,7 @@
 """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
 
 import logging
+import os
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -487,6 +488,195 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         return router_output, shared_output
 
+    def _maybe_init_sm70_fused_router_shared(self, hidden_states: torch.Tensor) -> bool:
+        if getattr(self, "_sm70_fused_rs_checked", False):
+            return getattr(self, "_sm70_fused_rs_w", None) is not None
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        self._sm70_fused_rs_checked = True
+        self._sm70_fused_rs_w = None
+        if os.environ.get("SGLANG_SM70_FUSE_ROUTER_SHARED", "1") == "0":
+            return False
+        if (
+            self.shared_expert is None
+            or self.enable_shared_expert_fusion
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.float16
+            or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
+            or getattr(self.gate, "bias", None) is not None
+            or getattr(self.shared_expert.gate_up_proj, "bias", None) is not None
+        ):
+            return False
+        tc = getattr(self.topk, "topk_config", None)
+        if (
+            tc is None
+            or tc.top_k != 8
+            or not tc.renormalize
+            or tc.scoring_func != "softmax"
+            or tc.use_grouped_topk
+            or tc.correction_bias is not None
+            or tc.custom_routing_function is not None
+        ):
+            return False
+        wg = getattr(self.gate, "weight", None)
+        ws = getattr(self.shared_expert.gate_up_proj, "weight", None)
+        if (
+            wg is None
+            or ws is None
+            or wg.dtype != torch.float16
+            or ws.dtype != torch.float16
+            or not wg.is_cuda
+            or not ws.is_cuda
+            or wg.ndim != 2
+            or ws.ndim != 2
+            or wg.shape[0] != 256
+            or ws.shape[0] % 2 != 0
+            or wg.shape[1] != ws.shape[1]
+        ):
+            return False
+        from sglang.jit_kernel.sm70_fp8_moe import load_fp8_moe_ext
+
+        ext = load_fp8_moe_ext()
+        if ext is None or not hasattr(ext, "topk8_e256_softmax_silu_mul"):
+            return False
+        n_g, k = wg.shape
+        n_s = ws.shape[0]
+        fused = torch.empty((n_g + n_s, k), dtype=torch.float16, device=wg.device)
+        fused[:n_g].copy_(wg.data)
+        fused[n_g:].copy_(ws.data)
+        # Share storage so zero extra VRAM is used and fallback paths stay valid.
+        wg.data = fused[:n_g]
+        ws.data = fused[n_g:]
+        self._sm70_fused_rs_w = fused
+        self._sm70_fused_rs_inter = n_s // 2
+        return True
+
+    def _forward_sm70_fused_router_shared(
+        self,
+        hidden_states: torch.Tensor,
+        use_reduce_scatter: bool,
+    ):
+        from sglang.jit_kernel import sm70_dense_gemv as dgemv
+        from sglang.jit_kernel.sm70_fp8_moe import sm70_topk8_e256_softmax_silu_mul
+        from sglang.jit_kernel.sm70_qwen_fusions import gate, gate_supported
+
+        fused_w = self._sm70_fused_rs_w
+        if dgemv.supported(hidden_states, fused_w):
+            fused_out = dgemv.linear(hidden_states, fused_w)
+        else:
+            fused_out = F.linear(hidden_states, fused_w)
+        topk_weights, topk_ids, shared_inter = sm70_topk8_e256_softmax_silu_mul(
+            fused_out, self._sm70_fused_rs_inter
+        )
+        from sglang.jit_kernel.sm70_fp8_moe import (
+            sm70_shared_down_gate_add_inplace,
+            sm70_shared_gate_add_inplace,
+        )
+
+        _did_set_moe_rs = False
+        _use_fused_gate_add = False
+        _use_fused_down_gate_add = False
+        shared_output = None
+        _wd = getattr(self.shared_expert.down_proj, "weight", None)
+        _can_moe_rs = False
+        if (
+            use_reduce_scatter
+            and self.tp_size == 4
+            and getattr(self.experts, "ep_size", 1) == 1
+            and hidden_states.shape[0] >= 256
+            and hidden_states.shape[0] % 4 == 0
+        ):
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            _can_moe_rs = _nv2.is_moe_rs_allowed() and _nv2.can_moe_sum_add_rs(
+                hidden_states.shape[0],
+                hidden_states.shape[1],
+                hidden_states.dtype,
+                hidden_states.device,
+            )
+        if (
+            not _can_moe_rs
+            and self.shared_expert_gate is not None
+            and getattr(self.shared_expert_gate, "bias", None) is None
+            and getattr(self.shared_expert.down_proj, "bias", None) is None
+            and not getattr(self.shared_expert.down_proj, "reduce_results", False)
+            and _wd is not None
+            and _wd.dtype == torch.float16
+            and shared_inter.shape[1] in (128, 160, 256, 320, 512)
+        ):
+            _use_fused_down_gate_add = True
+        else:
+            shared_output, _ = self.shared_expert.down_proj(
+                shared_inter, skip_all_reduce=False
+            )
+        if _can_moe_rs:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if self.shared_expert_gate is not None:
+                if gate_supported(
+                    hidden_states,
+                    self.shared_expert_gate.weight,
+                    shared_output,
+                    self.shared_expert_gate.bias,
+                ):
+                    shared_output = gate(
+                        hidden_states, self.shared_expert_gate.weight, shared_output
+                    )
+                else:
+                    shared_output = (
+                        F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
+                    )
+            _nv2.set_pending_moe_rs(shared_output)
+            _did_set_moe_rs = True
+        elif _use_fused_down_gate_add:
+            pass
+        elif (
+            self.shared_expert_gate is not None
+            and getattr(self.shared_expert_gate, "bias", None) is None
+        ):
+            _use_fused_gate_add = True
+        elif self.shared_expert_gate is not None:
+            shared_output = (
+                F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
+            )
+
+        topk_output = StandardTopKOutput(
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            router_logits=fused_out[:, :256],
+        )
+        try:
+            final_hidden_states = self.experts(hidden_states, topk_output)
+        finally:
+            if _did_set_moe_rs:
+                from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+                _nv2.clear_pending_moe_rs()
+        if _use_fused_down_gate_add:
+            if sm70_shared_down_gate_add_inplace(
+                final_hidden_states,
+                shared_inter,
+                self.shared_expert.down_proj.weight,
+                hidden_states,
+                self.shared_expert_gate.weight,
+            ):
+                return final_hidden_states, None, False
+            shared_output, _ = self.shared_expert.down_proj(
+                shared_inter, skip_all_reduce=False
+            )
+            _use_fused_gate_add = True
+        if _use_fused_gate_add:
+            if sm70_shared_gate_add_inplace(
+                final_hidden_states,
+                hidden_states,
+                self.shared_expert_gate.weight,
+                shared_output,
+            ):
+                return final_hidden_states, None, False
+            shared_output = (
+                F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
+            )
+        return final_hidden_states, shared_output, _did_set_moe_rs
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -507,6 +697,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output = None
             topk_output = self.topk.empty_topk_output(hidden_states.device)
             final_hidden_states = self.experts(hidden_states, topk_output)
+        elif hidden_states.shape[0] <= 512 and self._maybe_init_sm70_fused_router_shared(hidden_states):
+            final_hidden_states, shared_output, _did_set_moe_rs = (
+                self._forward_sm70_fused_router_shared(hidden_states, use_reduce_scatter)
+            )
+            if _did_set_moe_rs and final_hidden_states.shape[0] * 4 == num_tokens:
+                return final_hidden_states
         elif self.alt_stream is not None and get_is_capture_mode():
             final_hidden_states, shared_output = self.forward_normal_dual_stream(
                 hidden_states

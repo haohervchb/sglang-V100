@@ -162,6 +162,8 @@ class DFlashWorkerV2(DFlashWorker):
                         "DFlash2 requires the target model to expose `lm_head` with `weight`."
                     )
                 self.draft_model.lm_head = lm_head
+                if hasattr(self.draft_model, "maybe_init_sm70_w8_lm_head"):
+                    self.draft_model.maybe_init_sm70_w8_lm_head()
                 graph_bs = server_args.cuda_graph_bs or [
                     server_args.cuda_graph_max_bs or 1
                 ]
@@ -692,7 +694,7 @@ class DFlashWorkerV2(DFlashWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
 
-        if sampling_info is not None:
+        if sampling_info is not None and logits_output.next_token_logits is not None:
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
                 sampling_info=sampling_info,
@@ -734,9 +736,14 @@ class DFlashWorkerV2(DFlashWorker):
             out_tokens[:, int(self.block_size) - 1].fill_(0)
             out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus[:, None])
         else:
-            target_predict = torch.argmax(logits_output.next_token_logits, dim=-1).view(
-                bs, int(self.block_size)
-            )
+            if logits_output.greedy_token_ids is not None:
+                target_predict = logits_output.greedy_token_ids.view(
+                    bs, int(self.block_size)
+                )
+            else:
+                target_predict = torch.argmax(
+                    logits_output.next_token_logits, dim=-1
+                ).view(bs, int(self.block_size))
             if self._use_triton_accept_bonus:
                 try:
                     (

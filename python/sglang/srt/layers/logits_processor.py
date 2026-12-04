@@ -77,10 +77,9 @@ def _v100_greedy_tp_top1_enabled() -> bool:
     return value in ("1", "true", "on", "yes")
 
 
-def _is_strict_greedy_forward_batch(forward_batch: ForwardBatch) -> bool:
-    """Return whether top-1 can bypass every full-vocabulary consumer."""
-
-    if not _v100_greedy_tp_top1_enabled() or forward_batch.is_prefill_only:
+def _is_strict_greedy_batch_core(forward_batch: ForwardBatch) -> bool:
+    """Return whether top-1 can bypass every full-vocabulary consumer (env-independent)."""
+    if forward_batch.is_prefill_only:
         return False
     mode = forward_batch.forward_mode
     spec_algorithm = forward_batch.spec_algorithm
@@ -121,6 +120,14 @@ def _is_strict_greedy_forward_batch(forward_batch: ForwardBatch) -> bool:
     return True
 
 
+def _is_strict_greedy_forward_batch(forward_batch: ForwardBatch) -> bool:
+    """Return whether top-1 can bypass every full-vocabulary consumer."""
+
+    if not _v100_greedy_tp_top1_enabled():
+        return False
+    return _is_strict_greedy_batch_core(forward_batch)
+
+
 @dataclasses.dataclass
 class LogitsProcessorOutput:
     ## Part 1: This part will be assigned in python/sglang/srt/layers/logits_processor.py::LogitsProcessor
@@ -130,6 +137,8 @@ class LogitsProcessorOutput:
     # Strict-greedy TP shortcut. When set, no complete vocabulary logits were
     # materialized and ModelRunner.sample returns these exact global token IDs.
     greedy_token_ids: Optional[torch.Tensor] = None
+    # Rank-local FP16 logits [M, V_shard] for deferred TP gather outside CUDA graphs.
+    local_logits: Optional[torch.Tensor] = None
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
@@ -208,6 +217,7 @@ class LogitsMetadata:
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     use_greedy_tp_top1: bool = False
+    defer_tp_logits_gather: bool = False
 
     mm_input_embeds: Optional[torch.Tensor] = None
 
@@ -255,6 +265,7 @@ class LogitsMetadata:
             padded_static_len=forward_batch.padded_static_len,
             is_prefill_only=forward_batch.is_prefill_only,
             use_greedy_tp_top1=_is_strict_greedy_forward_batch(forward_batch),
+            defer_tp_logits_gather=bool(getattr(forward_batch, 'defer_tp_logits_gather', False)),
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             dp_local_start_pos=forward_batch.dp_local_start_pos,
             dp_local_num_tokens=forward_batch.dp_local_num_tokens,
@@ -412,6 +423,22 @@ class LogitsProcessor(nn.Module):
                 mm_input_embeds=logits_metadata.mm_input_embeds,
             )
 
+        if self._can_use_defer_tp_logits_gather(pruned_states, lm_head, logits_metadata):
+            sampled_states = (
+                pruned_states[sample_indices]
+                if sample_indices is not None
+                else pruned_states
+            )
+            local_logits = self._compute_lm_head(sampled_states, lm_head)
+            greedy_ids = self._get_greedy_tp_top1_from_local(local_logits, lm_head)
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                greedy_token_ids=greedy_ids,
+                local_logits=local_logits,
+                hidden_states=hidden_states_to_store,
+                mm_input_embeds=logits_metadata.mm_input_embeds,
+            )
+
         if not logits_metadata.extend_return_logprob:
             # Compute logits for both input and sampled tokens.
             logits = self._get_logits(pruned_states, lm_head, logits_metadata)
@@ -517,21 +544,67 @@ class LogitsProcessor(nn.Module):
             and weight.shape[0] >= shard.num_org_elements
         )
 
-    def _get_greedy_tp_top1(
+    def _can_use_defer_tp_logits_gather(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> bool:
+        """Check whether CUDA-graph capture can defer full-vocab all-gather and precompute exact top-1."""
+        if not logits_metadata.defer_tp_logits_gather or logits_metadata.extend_return_logprob:
+            return False
+        if (
+            hidden_states.device.type != "cuda"
+            or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
+            or hidden_states.dtype != torch.float16
+        ):
+            return False
+        if (
+            get_tensor_model_parallel_world_size() <= 1
+            or not self.do_tensor_parallel_all_gather
+            or self.do_tensor_parallel_all_gather_dp_attn
+            or self.use_attn_tp_group
+        ):
+            return False
+        if (
+            self.use_fp32_lm_head
+            or self.return_full_logits
+            or self.logit_scale is not None
+            or self.final_logit_softcapping is not None
+        ):
+            return False
+        if not hasattr(lm_head, "weight") or hasattr(lm_head, "apply_lora"):
+            return False
+        weight = lm_head.weight
+        shard = getattr(lm_head, "shard_indices", None)
+        return (
+            weight.device == hidden_states.device
+            and weight.dtype == torch.float16
+            and weight.ndim == 2
+            and shard is not None
+            and getattr(lm_head, "num_added_embeddings", 0) == 0
+            and shard.num_org_elements > 0
+            and weight.shape[0] >= shard.num_org_elements
+        )
+
+    def _get_greedy_tp_top1_from_local(
+        self,
+        local_logits: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
     ) -> torch.Tensor:
-        """Exchange one exact top-1 candidate per tensor-parallel rank."""
-
+        """Compute exact global top-1 token IDs from rank-local logits [M, V_shard]."""
         shard = lm_head.shard_indices
-        valid_rows = shard.num_org_elements
-        local_logits = torch.matmul(hidden_states, lm_head.weight[:valid_rows].T)
-        local_values, local_indices = torch.max(local_logits, dim=-1)
-        global_ids = local_indices + shard.org_vocab_start_index
+        valid_rows = int(shard.num_org_elements)
+        shard_start = int(shard.org_vocab_start_index)
 
-        # FP32 represents Qwen's token IDs exactly. Packing value/id together
-        # turns the full-vocabulary all-gather into one tiny collective.
+        if get_tensor_model_parallel_world_size() == 4:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if _nv2.can_local_top1(local_logits, valid_rows):
+                return _nv2.local_top1_f16(local_logits, valid_rows, shard_start)
+
+        local_values, local_indices = torch.max(local_logits[:, :valid_rows], dim=-1)
+        global_ids = local_indices + shard_start
         candidates = torch.stack((local_values.float(), global_ids.float()), dim=-1)
         gathered = (
             get_tp_group()
@@ -544,6 +617,26 @@ class LogitsProcessor(nn.Module):
         )
         best_rank = gathered[..., 0].argmax(dim=-1, keepdim=True)
         return torch.gather(gathered[..., 1], 1, best_rank).squeeze(1).long()
+
+    def materialize_full_logits(
+        self,
+        local_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """Materialize full FP32 vocabulary logits on demand for non-greedy/logprob/penalty batches."""
+        if self.do_tensor_parallel_all_gather:
+            logits = tensor_model_parallel_all_gather(local_logits)
+        else:
+            logits = local_logits
+        return logits[:, : self.vocab_size].float()
+
+    def _get_greedy_tp_top1(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+    ) -> torch.Tensor:
+        """Exchange one exact top-1 candidate per tensor-parallel rank."""
+        local_logits = self._compute_lm_head(hidden_states, lm_head)
+        return self._get_greedy_tp_top1_from_local(local_logits, lm_head)
 
     def _get_pruned_states(
         self,

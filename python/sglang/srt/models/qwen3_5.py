@@ -539,6 +539,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         if (
+            projected_states_qkvz.shape[0] == 1
+            and projected_states_qkvz.is_contiguous()
+            and projected_states_ba.is_contiguous()
+            and self.num_v_heads // self.num_k_heads in [1, 2, 4]
+        ):
+            k_tp = self.key_dim // self.attn_tp_size
+            v_tp = self.value_dim // self.attn_tp_size
+            nv_tp = self.num_v_heads // self.attn_tp_size
+            qkv_dim_t = 2 * k_tp + v_tp
+            mixed_qkv = projected_states_qkvz[:, :qkv_dim_t]
+            z = projected_states_qkvz[:, qkv_dim_t:].view(1, nv_tp, self.head_v_dim)
+            b = projected_states_ba[:, :nv_tp]
+            a = projected_states_ba[:, nv_tp:]
+            return mixed_qkv, z, b, a
+
+        if (
             self.num_v_heads // self.num_k_heads in [1, 2, 4]
             and not _is_cpu
             and not _is_npu

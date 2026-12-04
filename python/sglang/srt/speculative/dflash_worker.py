@@ -614,6 +614,8 @@ class DFlashWorker:
             ).view(draft_hidden.shape[0], int(self.block_size) - 1)
 
         self.draft_model.lm_head = lm_head
+        if hasattr(self.draft_model, "maybe_init_sm70_w8_lm_head"):
+            self.draft_model.maybe_init_sm70_w8_lm_head()
         bs, num_pred = pred_hidden.shape[:2]
         candidate_ids, unary_logits = self.draft_model.compute_candidates(
             pred_hidden.reshape(-1, pred_hidden.shape[-1])

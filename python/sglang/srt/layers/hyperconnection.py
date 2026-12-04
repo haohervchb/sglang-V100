@@ -305,7 +305,7 @@ class GatedResidual(HyperConnectionBase):
             return res_r.new_empty((0, self.hidden_size), dtype=self.params_dtype), (res_r, None)
         need_gate = hasattr(self, "block_inject_weight") and self.block_inject_weight is not None
         hc_lowrank = self.config.hc_lowrank
-        if m <= 4:
+        if m <= 8:
             down_silu, gate_r = nv2.branch_hc_down_gate_gemv_push_ar_f16(
                 normed_r, self._branch_w_down_gate_r, need_gate, hc_lowrank=hc_lowrank
             )

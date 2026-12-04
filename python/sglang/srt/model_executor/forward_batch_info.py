@@ -411,6 +411,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # === Runtime-filled (set during the forward pass / cuda graph / managers; not at construction) ===
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None
+    defer_tp_logits_gather: bool = False
     temperature: torch.Tensor = None
     top_p: torch.Tensor = None
 

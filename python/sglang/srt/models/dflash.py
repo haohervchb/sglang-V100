@@ -6,13 +6,17 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 from typing import Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from sglang.srt.configs.laguna import normalize_gating
-from sglang.srt.distributed import get_tensor_model_parallel_world_size
+from sglang.srt.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.laguna_rmsnorm import (
@@ -82,6 +86,23 @@ def _use_sm70_bf16_emulation(config) -> bool:
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] < 8
     )
+
+
+def _sm70_fast_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Dispatch eligible SM70 FP16 nn.Linear projections through sm70_dense_gemv/hmma."""
+    if bias is None and x.is_cuda and x.dtype == torch.float16 and weight.dtype == torch.float16:
+        from sglang.jit_kernel import sm70_dense_gemv as dgemv
+
+        orig_shape = x.shape
+        x_2d = x if x.ndim == 2 else x.reshape(-1, orig_shape[-1])
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        if dgemv.supported(x_2d, weight):
+            out = dgemv.linear(x_2d, weight)
+            return out if x.ndim == 2 else out.view(*orig_shape[:-1], weight.shape[0])
+    return F.linear(x, weight, bias)
 
 
 def _resolve_dflash_rope_config(config) -> tuple[float, Optional[dict]]:
@@ -295,7 +316,7 @@ class DFlashAttention(nn.Module):
             bias = (
                 self.qkv_proj.bias[kv_slice] if self.qkv_proj.bias is not None else None
             )
-            kv = F.linear(hidden_states, weight, bias)
+            kv = _sm70_fast_linear(hidden_states, weight, bias)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
             return k, v
 
@@ -443,7 +464,7 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        coefficients = self.kernel_projection(hidden_states).reshape(
+        coefficients = _sm70_fast_linear(hidden_states, self.kernel_projection.weight, self.kernel_projection.bias).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -645,7 +666,30 @@ class DFlashDraftModel(nn.Module):
                 "the draft checkpoint/config expects."
             )
         target_hidden = self._to_runtime_dtype(target_hidden)
-        return self.hidden_norm(self.fc(target_hidden))
+        m = int(target_hidden.shape[0])
+        if (
+            m >= 1024
+            and (m % 4 == 0)
+            and target_hidden.is_cuda
+            and target_hidden.dtype == torch.float16
+            and not torch.cuda.is_current_stream_capturing()
+            and get_tensor_model_parallel_world_size() == 4
+        ):
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            tp_rank = get_tensor_model_parallel_rank()
+            m_loc = m // 4
+            out_dim = int(self.fc.weight.shape[0])
+            out = torch.empty((m, out_dim), dtype=torch.float16, device=target_hidden.device)
+            if _nv2.can_all_gather(out, out[:m_loc]):
+                x_loc = target_hidden[tp_rank * m_loc : (tp_rank + 1) * m_loc]
+                out_loc = self.hidden_norm(
+                    _sm70_fast_linear(x_loc, self.fc.weight, self.fc.bias)
+                ).contiguous()
+                if _nv2.can_all_gather(out, out_loc):
+                    _nv2.all_gather_f16(out, out_loc)
+                    return out
+        return self.hidden_norm(_sm70_fast_linear(target_hidden, self.fc.weight, self.fc.bias))
 
     @torch.no_grad()
     def forward(
@@ -932,7 +976,7 @@ class CandidateSelector(nn.Module):
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
     ) -> torch.Tensor:
-        hidden = self.hidden_projection(hidden_states)
+        hidden = _sm70_fast_linear(hidden_states, self.hidden_projection.weight, self.hidden_projection.bias)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
@@ -1022,6 +1066,86 @@ class DFlash2DraftModel(DFlashDraftModel):
         )
         # The checkpoint has no head; the worker attaches the target's dense head.
         self.lm_head: Optional[nn.Module] = None
+        self._sm70_w8_lm_head_checked: bool = False
+        self._sm70_w8_lm_head_u8: Optional[torch.Tensor] = None
+        self._sm70_w8_lm_head_scale: Optional[torch.Tensor] = None
+        self._sm70_w8_lm_head_src_ptr: int = 0
+
+    def maybe_init_sm70_w8_lm_head(self) -> bool:
+        """Build an INT8 W8A16 copy of the local target lm_head shard on >=24GB SM70 GPUs.
+
+        Used ONLY for small-batch draft candidate proposal (M <= 8, 2x faster via
+        w8a16_gemv); target verification remains 100% lossless FP16.
+        """
+        if os.environ.get("SGLANG_SM70_DFLASH_W8_LM_HEAD", "1") == "0":
+            return False
+        if self.lm_head is None or torch.cuda.is_current_stream_capturing():
+            return False
+        weight = getattr(self.lm_head, "weight", None)
+        if (
+            weight is None
+            or not isinstance(weight, torch.Tensor)
+            or not weight.is_cuda
+            or weight.dtype != torch.float16
+            or weight.ndim != 2
+            or torch.cuda.get_device_capability(weight.device) != (7, 0)
+        ):
+            return False
+        # Skip on 16GB cards to preserve KV headroom (127MB copy is negligible on 32GB cards).
+        total_mem = torch.cuda.get_device_properties(weight.device).total_memory
+        if total_mem < 24 * 1024 * 1024 * 1024:
+            self._sm70_w8_lm_head_checked = True
+            return False
+        src_ptr = weight.data_ptr()
+        if self._sm70_w8_lm_head_checked and self._sm70_w8_lm_head_src_ptr == src_ptr:
+            return self._sm70_w8_lm_head_u8 is not None
+        self._sm70_w8_lm_head_checked = True
+        self._sm70_w8_lm_head_src_ptr = src_ptr
+        try:
+            from sglang.jit_kernel.sm70_w8a16_dense import (
+                preinit_w8a16_runtime,
+                quantize_w8a16_weight,
+            )
+
+            tp_size = int(get_tensor_model_parallel_world_size())
+            if tp_size == 1:
+                nrows = int(getattr(self.lm_head, "org_vocab_size", weight.shape[0]))
+            else:
+                shard = getattr(self.lm_head, "shard_indices", None)
+                if shard is None:
+                    return False
+                nrows = int(shard.num_org_elements)
+            if nrows <= 0 or (weight.shape[1] % 32 != 0):
+                return False
+            preinit_w8a16_runtime(weight.device)
+            w_u8, scales = quantize_w8a16_weight(weight[:nrows].contiguous())
+            self._sm70_w8_lm_head_u8 = w_u8
+            self._sm70_w8_lm_head_scale = scales
+            return True
+        except Exception as exc:
+            logger.warning("SM70 DFlash2 W8A16 draft lm_head init skipped: %s", exc)
+            self._sm70_w8_lm_head_u8 = None
+            self._sm70_w8_lm_head_scale = None
+            return False
+
+    def _draft_lm_head_logits(
+        self, hidden: torch.Tensor, weight: torch.Tensor, nrows: int
+    ) -> torch.Tensor:
+        if not self._sm70_w8_lm_head_checked:
+            self.maybe_init_sm70_w8_lm_head()
+        if (
+            self._sm70_w8_lm_head_u8 is not None
+            and self._sm70_w8_lm_head_u8.shape[0] == nrows
+            and hidden.ndim == 2
+            and 1 <= hidden.shape[0] <= 28
+            and hidden.dtype == torch.float16
+        ):
+            from sglang.jit_kernel.sm70_w8a16_dense import w8a16_linear
+
+            return w8a16_linear(
+                hidden, self._sm70_w8_lm_head_u8, self._sm70_w8_lm_head_scale
+            )
+        return torch.matmul(hidden, weight[:nrows].T)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
@@ -1048,7 +1172,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         tp_size = int(get_tensor_model_parallel_world_size())
         if tp_size == 1:
             org = int(getattr(self.lm_head, "org_vocab_size", weight.shape[0]))
-            vals, ids = _radix_topk(torch.matmul(hidden, weight[:org].T), k)
+            vals, ids = _radix_topk(self._draft_lm_head_logits(hidden, weight, org), k)
             return ids.long(), self._transform_unary_logits(vals)
 
         shard = getattr(self.lm_head, "shard_indices", None)
@@ -1056,10 +1180,40 @@ class DFlash2DraftModel(DFlashDraftModel):
             raise RuntimeError(
                 "DFlash2 TP selector requires target lm_head.shard_indices."
             )
-        vals, ids = _radix_topk(
-            torch.matmul(hidden, weight[: int(shard.num_org_elements)].T), k
-        )
-        global_ids = ids.long() + int(shard.org_vocab_start_index)
+        nrows = int(shard.num_org_elements)
+        vals, ids = _radix_topk(self._draft_lm_head_logits(hidden, weight, nrows), k)
+        start_idx = int(shard.org_vocab_start_index)
+        # Fast single-collective NV2 P2P AllGather for packed [vals_f32 | ids_i32] on 4x V100 NVLink
+        if tp_size == 4 and vals.is_cuda and vals.ndim == 2:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if _nv2.is_initialized():
+                m_rows = vals.shape[0]
+                packed = torch.empty((m_rows, 2 * k), dtype=torch.int32, device=vals.device)
+                packed[:, :k].copy_(vals.float().view(torch.int32))
+                packed[:, k:].copy_(ids.to(torch.int32).add_(start_idx))
+                packed_f16 = packed.view(torch.float16)
+                gathered_f16 = torch.empty(
+                    (4, m_rows, 4 * k), dtype=torch.float16, device=vals.device
+                )
+                if _nv2.can_all_gather(gathered_f16, packed_f16):
+                    _nv2.all_gather_f16(gathered_f16, packed_f16)
+                    gathered_i32 = gathered_f16.view(torch.int32).view(4, m_rows, 2 * k)
+                    gathered_vals = (
+                        gathered_i32[:, :, :k]
+                        .view(torch.float32)
+                        .permute(1, 0, 2)
+                        .reshape(m_rows, 4 * k)
+                    )
+                    gathered_ids = (
+                        gathered_i32[:, :, k:]
+                        .permute(1, 0, 2)
+                        .reshape(m_rows, 4 * k)
+                    )
+                    top_vals, selected = torch.topk(gathered_vals, k, dim=-1)
+                    top_ids = torch.gather(gathered_ids, -1, selected).long()
+                    return top_ids, self._transform_unary_logits(top_vals)
+        global_ids = ids.long() + start_idx
         gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
         gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
         top_vals, selected = torch.topk(gathered_vals, k, dim=-1)

@@ -711,6 +711,24 @@ def fused_topk(
                 topk_ids=topk_ids,
                 topk_weights=topk_weights,
             )
+        elif (
+            renormalize
+            and topk == 8
+            and gating_output.ndim == 2
+            and gating_output.shape[1] == 256 and gating_output.shape[0] <= 512
+            and gating_output.is_cuda
+            and gating_output.dtype in (torch.float16, torch.float32)
+            and torch.cuda.get_device_capability(gating_output.device) == (7, 0)
+        ):
+            from sglang.jit_kernel.sm70_fp8_moe import sm70_topk8_e256_softmax
+
+            if not sm70_topk8_e256_softmax(gating_output, topk_weights, topk_ids):
+                topk_softmax(
+                    topk_weights,
+                    topk_ids,
+                    gating_output,
+                    renormalize,
+                )
         else:
             topk_softmax(
                 topk_weights,

@@ -309,6 +309,14 @@ def branch_gather_f16(res_r: torch.Tensor) -> torch.Tensor:
     return out_full
 
 
+def branch_mean_f16(res_r: torch.Tensor) -> torch.Tensor:
+    m, h = res_r.shape
+    out_mean = torch.empty((m, h), dtype=torch.float16, device=res_r.device)
+    if m > 0:
+        _EXT.nv2_branch_mean_f16(res_r, out_mean)
+    return out_mean
+
+
 _HC_WEIGHT_AG_BUFS: dict[tuple[int, int, int], list[tuple[torch.Tensor, torch.Tensor]]] = {}
 _WEIGHT_ARENA_TENSOR: Optional[torch.Tensor] = None
 _WEIGHT_ARENA_READY: bool = False
@@ -544,3 +552,25 @@ def moe_unpermute_add_reduce_scatter_f16(
         out_local,
     )
     return out_local
+
+
+def can_local_top1(local_logits: torch.Tensor, valid_cols: int) -> bool:
+    return (
+        _INITIALIZED
+        and local_logits.is_cuda
+        and local_logits.dtype == torch.float16
+        and local_logits.ndim == 2
+        and local_logits.stride(1) == 1
+        and 1 <= local_logits.shape[0] <= 1024
+        and 0 < valid_cols <= local_logits.shape[1]
+    )
+
+
+def local_top1_f16(
+    local_logits: torch.Tensor, valid_cols: int, shard_start: int
+) -> torch.Tensor:
+    out_ids = torch.empty(
+        (local_logits.shape[0],), dtype=torch.int64, device=local_logits.device
+    )
+    _EXT.nv2_local_top1_f16(local_logits, int(valid_cols), int(shard_start), out_ids)
+    return out_ids

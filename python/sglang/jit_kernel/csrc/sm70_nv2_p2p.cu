@@ -135,6 +135,25 @@ __device__ __forceinline__ uint4 add_4_f16_u4(uint4 a, uint4 b, uint4 c, uint4 d
   return out;
 }
 
+__device__ __forceinline__ uint4 add_4_f16_u4_fp32_mean(uint4 a, uint4 b, uint4 c, uint4 d) {
+  const __half2* ha = reinterpret_cast<const __half2*>(&a);
+  const __half2* hb = reinterpret_cast<const __half2*>(&b);
+  const __half2* hc = reinterpret_cast<const __half2*>(&c);
+  const __half2* hd = reinterpret_cast<const __half2*>(&d);
+  uint4 out;
+  __half2* ho = reinterpret_cast<__half2*>(&out);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float2 fa = __half22float2(ha[i]);
+    float2 fb = __half22float2(hb[i]);
+    float2 fc = __half22float2(hc[i]);
+    float2 fd = __half22float2(hd[i]);
+    ho[i] = __floats2half2_rn((fa.x + fb.x + fc.x + fd.x) * 0.25f,
+                              (fa.y + fb.y + fc.y + fd.y) * 0.25f);
+  }
+  return out;
+}
+
 struct PullPtrs {
   uint8_t* data[kNumGPU];
   uint32_t* flags[kNumGPU];
@@ -684,14 +703,12 @@ __device__ __forceinline__ uint4 add_4_f16_u4_fp32(uint4 a, uint4 b, uint4 c, ui
 __device__ __forceinline__ float dot_u4_f16(uint4 a, uint4 b) {
   const __half2* ha = reinterpret_cast<const __half2*>(&a);
   const __half2* hb = reinterpret_cast<const __half2*>(&b);
-  float acc = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    float2 fa = __half22float2(ha[i]);
-    float2 fb = __half22float2(hb[i]);
-    acc = fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, acc));
-  }
-  return acc;
+  __half2 s = __hmul2(ha[0], hb[0]);
+  s = __hfma2(ha[1], hb[1], s);
+  s = __hfma2(ha[2], hb[2], s);
+  s = __hfma2(ha[3], hb[3], s);
+  float2 f = __half22float2(s);
+  return f.x + f.y;
 }
 
 // ============================================================================
@@ -764,7 +781,7 @@ nv2_branch_hc_enter_kernel(
 //    Constant kPushCTAs = 32, Block = 256 (8 warps = 1 warp/row per 8-row group).
 // ============================================================================
 template <int M_FIXED, int H, int D>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 1)
 nv2_branch_hc_down_gate_gemv_push_ar_kernel(
     const __half* __restrict__ x_norm_r,       // [M, H]
     const __half* __restrict__ w_down_gate_r,  // [D or D+8, H]
@@ -791,7 +808,12 @@ nv2_branch_hc_down_gate_gemv_push_ar_kernel(
   }
 
   const uint4* x_u4 = reinterpret_cast<const uint4*>(x_norm_r);
+  __shared__ uint4 s_x[M_FIXED][kHU4];
   __shared__ __half s_row[2][M_FIXED][8];
+  for (int idx = tid; idx < M_FIXED * kHU4; idx += 256) {
+    s_x[idx / kHU4][idx % kHU4] = __ldg(x_u4 + idx);
+  }
+  __syncthreads();
 
 #pragma unroll
   for (int iter = 0; iter < 2; ++iter) {
@@ -804,11 +826,10 @@ nv2_branch_hc_down_gate_gemv_push_ar_kernel(
       for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
 
       for (int k_u4 = lane; k_u4 < kHU4; k_u4 += 32) {
-        const uint4 wv = __ldg(w_row + k_u4);
+        const uint4 wv = __ldcs(w_row + k_u4);
 #pragma unroll
         for (int m = 0; m < M_FIXED; ++m) {
-          const uint4 xv = __ldg(x_u4 + (size_t)m * kHU4 + k_u4);
-          acc[m] += dot_u4_f16(wv, xv);
+          acc[m] += dot_u4_f16(wv, s_x[m][k_u4]);
         }
       }
 #pragma unroll
@@ -930,7 +951,7 @@ nv2_branch_hc_up_mul_push_ar_gemv_kernel(
   }
 
   __shared__ uint4 s_down[M_FIXED][kDU4];
-  __shared__ __half s_out[2][M_FIXED][8];
+  __shared__ __half s_out[kGroups][M_FIXED][8];
 
   const uint4* down_u4 = reinterpret_cast<const uint4*>(down_silu);
   for (int i = tid; i < M_FIXED * kDU4; i += 256) {
@@ -957,27 +978,33 @@ nv2_branch_hc_up_mul_push_ar_gemv_kernel(
         }
       }
     }
+    float my_acc = 0.0f;
 #pragma unroll
     for (int m = 0; m < M_FIXED; ++m) {
+      float sum = acc[m];
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) {
-        acc[m] += __shfl_down_sync(0xffffffffu, acc[m], off);
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
       }
-      if (lane == 0) {
-        const float xv = __half2float(x_norm_r[(size_t)m * H + row]);
-        const float sig = 1.0f / (1.0f + __expf(-acc[m]));
-        s_out[g & 1][m][warp] = __float2half_rn(sig * xv * 0.25f);
-      }
+      if (lane == m) my_acc = sum;
     }
-    __syncthreads();
-    if (tid < M_FIXED) {
-      uint4 v = *reinterpret_cast<const uint4*>(&s_out[g & 1][tid][0]);
-      v = clear_pos_zero_u4(v);
-      const uint32_t offset = (uint32_t)tid * (uint32_t)kHU4 + (uint32_t)(b * kGroups + g);
+    if (lane < M_FIXED) {
+      const float xv = __half2float(__ldg(x_norm_r + (size_t)lane * H + row));
+      const float sig = 1.0f / (1.0f + __expf(-my_acc));
+      s_out[g][lane][warp] = __float2half_rn(sig * xv * 0.25f);
+    }
+  }
+  __syncthreads();
+
+  if (tid < M_FIXED * kGroups) {
+    const int m = tid / kGroups;
+    const int g = tid - m * kGroups;
+    uint4 v = *reinterpret_cast<const uint4*>(&s_out[g][m][0]);
+    v = clear_pos_zero_u4(v);
+    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)(b * kGroups + g);
 #pragma unroll
-      for (int p = 0; p < kNumGPU; ++p) {
-        st_vol_u4(push_p[p] + offset, v);
-      }
+    for (int p = 0; p < kNumGPU; ++p) {
+      st_vol_u4(push_p[p] + offset, v);
     }
   }
 
@@ -1152,6 +1179,69 @@ nv2_branch_gather_kernel(
 }
 
 // ============================================================================
+// 11b. FUSED Branch Mean [M, H]/rank -> out_mean [M, H] = 0.25 * sum_r(res_r)
+//      Replaces branch_gather_f16([M, 4*H]) + .unflatten().mean(dim=-2) for
+//      DFlash2 target hidden capture (4x less HBM write + 0 extra mean kernel).
+// ============================================================================
+template <int H>
+__global__ void __launch_bounds__(H / 8, 2)
+nv2_branch_mean_kernel(
+    const __half* __restrict__ res_r,     // [M, H]
+    __half* __restrict__ out_mean,        // [M, H]
+    PushPtrs ptrs,
+    uint32_t* __restrict__ d_epoch,
+    int rank,
+    int M) {
+  constexpr int kHU4 = H >> 3;
+  const int tid = threadIdx.x;
+  const uint32_t epoch = d_epoch[blockIdx.x];
+  const size_t epoch_off = (size_t)epoch * kNumGPU * kPushRankBytes;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  uint4* push_p[kNumGPU];
+  uint4* poll_p[kNumGPU];
+#pragma unroll
+  for (int p = 0; p < kNumGPU; ++p) {
+    push_p[p] = reinterpret_cast<uint4*>(ptrs.data[p] + epoch_off + (size_t)rank * kPushRankBytes);
+    poll_p[p] = reinterpret_cast<uint4*>(ptrs.data[rank] + epoch_off + (size_t)p * kPushRankBytes);
+  }
+
+  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+    const uint4 v = clear_pos_zero_u4(reinterpret_cast<const uint4*>(res_r)[offset]);
+#pragma unroll
+    for (int p = 0; p < kNumGPU; ++p) {
+      st_vol_u4(push_p[p] + offset, v);
+    }
+  }
+
+  uint4* dst = reinterpret_cast<uint4*>(out_mean);
+  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+    uint4 v0, v1, v2, v3;
+    while (true) {
+      v0 = ld_vol_u4(poll_p[0] + offset);
+      v1 = ld_vol_u4(poll_p[1] + offset);
+      v2 = ld_vol_u4(poll_p[2] + offset);
+      v3 = ld_vol_u4(poll_p[3] + offset);
+      if (!has_pos_zero_u4(v0) && !has_pos_zero_u4(v1) &&
+          !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) {
+        break;
+      }
+    }
+    st_vol_u4(poll_p[0] + offset, z4);
+    st_vol_u4(poll_p[1] + offset, z4);
+    st_vol_u4(poll_p[2] + offset, z4);
+    st_vol_u4(poll_p[3] + offset, z4);
+    dst[offset] = add_4_f16_u4_fp32_mean(v0, v1, v2, v3);
+  }
+
+  if (tid == 0) {
+    d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
+// ============================================================================
 // 12. FUSED Prefill Weight AllGather for Branch-Sharded HC:
 //     w_down_r [D, H] -> out_w_down [D, 4*H] (zero-transpose col gather!)
 //     w_up_r   [H, D] -> out_w_up   [4*H, D] (row gather!)
@@ -1245,6 +1335,71 @@ nv2_moe_sum_add_reduce_scatter_f16_kernel(
 #pragma unroll
   for (int p = 0; p < kNumGPU; ++p) {
     peer_dst[p] = reinterpret_cast<uint4*>(ptrs.data[p] + slot_off) + (size_t)rank * shard_u4;
+  }
+
+  // Fast path when topk == 1 (already reduced MoE output + optional shared_out):
+  // Push all 3 remote peers simultaneously (saturates all 3x 50GB/s NVLink links!)
+  // and keep self shard local (zero HBM roundtrip for self!).
+  if (topk == 1u) {
+    const int p1 = (rank + 1) & 3;
+    const int p2 = (rank + 2) & 3;
+    const int p3 = (rank + 3) & 3;
+    const uint32_t b1 = (uint32_t)p1 * shard_u4;
+    const uint32_t b2 = (uint32_t)p2 * shard_u4;
+    const uint32_t b3 = (uint32_t)p3 * shard_u4;
+    uint4* dst1 = peer_dst[p1];
+    uint4* dst2 = peer_dst[p2];
+    uint4* dst3 = peer_dst[p3];
+
+    auto add2_u4 = [](uint4 a, uint4 b) -> uint4 {
+      const __half2* ha = reinterpret_cast<const __half2*>(&a);
+      const __half2* hb = reinterpret_cast<const __half2*>(&b);
+      uint4 r;
+      __half2* hr = reinterpret_cast<__half2*>(&r);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 fa = __half22float2(ha[j]);
+        float2 fb = __half22float2(hb[j]);
+        hr[j] = __floats2half2_rn(fa.x + fb.x, fa.y + fb.y);
+      }
+      return r;
+    };
+
+    if (shared_u4 != nullptr) {
+      for (uint32_t li = tid; li < shard_u4; li += stride) {
+        dst1[li] = add2_u4(__ldg(down_u4 + b1 + li), __ldg(shared_u4 + b1 + li));
+        dst2[li] = add2_u4(__ldg(down_u4 + b2 + li), __ldg(shared_u4 + b2 + li));
+        dst3[li] = add2_u4(__ldg(down_u4 + b3 + li), __ldg(shared_u4 + b3 + li));
+      }
+    } else {
+      for (uint32_t li = tid; li < shard_u4; li += stride) {
+        dst1[li] = __ldg(down_u4 + b1 + li);
+        dst2[li] = __ldg(down_u4 + b2 + li);
+        dst3[li] = __ldg(down_u4 + b3 + li);
+      }
+    }
+
+    grid_p2p_barrier(ptrs, rank, step);
+
+    const uint32_t b0 = (uint32_t)rank * shard_u4;
+    const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p1 * shard_u4;
+    const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p2 * shard_u4;
+    const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p3 * shard_u4;
+    uint4* dst = reinterpret_cast<uint4*>(out_local);
+    if (shared_u4 != nullptr) {
+      for (uint32_t li = tid; li < shard_u4; li += stride) {
+        uint4 v0 = add2_u4(__ldg(down_u4 + b0 + li), __ldg(shared_u4 + b0 + li));
+        dst[li] = add_4_f16_u4(v0, s1[li], s2[li], s3[li]);
+      }
+    } else {
+      for (uint32_t li = tid; li < shard_u4; li += stride) {
+        dst[li] = add_4_f16_u4(__ldg(down_u4 + b0 + li), s1[li], s2[li], s3[li]);
+      }
+    }
+    if (threadIdx.x == 0) {
+      d_step[blockIdx.x] = step + 1u;
+    }
+    return;
   }
 
   // Phase 1: Sum top-k routed outputs (+ shared) in FP32 and posted-write directly to target peer's NV2 slot!
@@ -1717,8 +1872,24 @@ static void dispatch_down_gate_gemv(
       nv2_branch_hc_down_gate_gemv_push_ar_kernel<4, H, D><<<kPushCTAs, 256, 0, stream>>>(
           x, w, out_down, gate_ptr, ptrs, g_ctx.d_push_epoch, g_ctx.rank, stride_u4);
       break;
+    case 5:
+      nv2_branch_hc_down_gate_gemv_push_ar_kernel<5, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          x, w, out_down, gate_ptr, ptrs, g_ctx.d_push_epoch, g_ctx.rank, stride_u4);
+      break;
+    case 6:
+      nv2_branch_hc_down_gate_gemv_push_ar_kernel<6, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          x, w, out_down, gate_ptr, ptrs, g_ctx.d_push_epoch, g_ctx.rank, stride_u4);
+      break;
+    case 7:
+      nv2_branch_hc_down_gate_gemv_push_ar_kernel<7, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          x, w, out_down, gate_ptr, ptrs, g_ctx.d_push_epoch, g_ctx.rank, stride_u4);
+      break;
+    case 8:
+      nv2_branch_hc_down_gate_gemv_push_ar_kernel<8, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          x, w, out_down, gate_ptr, ptrs, g_ctx.d_push_epoch, g_ctx.rank, stride_u4);
+      break;
     default:
-      TORCH_CHECK(false, "nv2_branch_hc_down_gate_gemv_push_ar_f16 only supports 1<=M<=4");
+      TORCH_CHECK(false, "nv2_branch_hc_down_gate_gemv_push_ar_f16 only supports 1<=M<=8");
   }
 }
 
@@ -1768,8 +1939,24 @@ static void dispatch_up_mul_gemv(
       nv2_branch_hc_up_mul_push_ar_gemv_kernel<4, H, D><<<kPushCTAs, 256, 0, stream>>>(
           down_silu, w_up_r, x_norm_r, out_mixed, ptrs, g_ctx.d_push_epoch, g_ctx.rank);
       break;
+    case 5:
+      nv2_branch_hc_up_mul_push_ar_gemv_kernel<5, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          down_silu, w_up_r, x_norm_r, out_mixed, ptrs, g_ctx.d_push_epoch, g_ctx.rank);
+      break;
+    case 6:
+      nv2_branch_hc_up_mul_push_ar_gemv_kernel<6, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          down_silu, w_up_r, x_norm_r, out_mixed, ptrs, g_ctx.d_push_epoch, g_ctx.rank);
+      break;
+    case 7:
+      nv2_branch_hc_up_mul_push_ar_gemv_kernel<7, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          down_silu, w_up_r, x_norm_r, out_mixed, ptrs, g_ctx.d_push_epoch, g_ctx.rank);
+      break;
+    case 8:
+      nv2_branch_hc_up_mul_push_ar_gemv_kernel<8, H, D><<<kPushCTAs, 256, 0, stream>>>(
+          down_silu, w_up_r, x_norm_r, out_mixed, ptrs, g_ctx.d_push_epoch, g_ctx.rank);
+      break;
     default:
-      TORCH_CHECK(false, "nv2_branch_hc_up_mul_push_ar_gemv_f16 only supports 1<=M<=4");
+      TORCH_CHECK(false, "nv2_branch_hc_up_mul_push_ar_gemv_f16 only supports 1<=M<=8");
   }
 }
 
@@ -1839,6 +2026,26 @@ void nv2_branch_gather_f16(torch::Tensor res_r, torch::Tensor out_full) {
         make_push_ptrs(), g_ctx.d_push_epoch, g_ctx.rank, M);
   } else {
     TORCH_CHECK(false, "nv2_branch_gather_f16 unsupported H=", H);
+  }
+}
+
+void nv2_branch_mean_f16(torch::Tensor res_r, torch::Tensor out_mean) {
+  c10::cuda::CUDAGuard guard(res_r.device());
+  const int M = static_cast<int>(res_r.size(0));
+  const int H = static_cast<int>(res_r.size(1));
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  if (H == 2560) {
+    nv2_branch_mean_kernel<2560><<<kPushCTAs, 320, 0, stream>>>(
+        reinterpret_cast<const __half*>(res_r.data_ptr()),
+        reinterpret_cast<__half*>(out_mean.data_ptr()),
+        make_push_ptrs(), g_ctx.d_push_epoch, g_ctx.rank, M);
+  } else if (H == 2048) {
+    nv2_branch_mean_kernel<2048><<<kPushCTAs, 256, 0, stream>>>(
+        reinterpret_cast<const __half*>(res_r.data_ptr()),
+        reinterpret_cast<__half*>(out_mean.data_ptr()),
+        make_push_ptrs(), g_ctx.d_push_epoch, g_ctx.rank, M);
+  } else {
+    TORCH_CHECK(false, "nv2_branch_mean_f16 unsupported H=", H);
   }
 }
 
@@ -2003,6 +2210,183 @@ void nv2_moe_unpermute_add_reduce_scatter_f16(
       make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M, topk, H_u4, max_sorted_rows);
 }
 
+
+// ============================================================================
+// 11. FUSED 1-Kernel Local Row-Argmax + Lamport 1-Shot P2P Top-1 Exchange
+//     Input:  local_logits [M, V_stride] FP16 (only cols [0, valid_cols) valid)
+//     Output: out_ids [M] int64 exact global argmax (lowest global ID on ties)
+//     Constant kPushCTAs=32, 256 threads/CTA, lockstep with all Lamport ops.
+// ============================================================================
+__global__ void __launch_bounds__(256, 2)
+nv2_local_top1_f16_kernel(
+    const __half* __restrict__ local_logits,
+    int64_t* __restrict__ out_ids,
+    PushPtrs ptrs,
+    uint32_t* __restrict__ d_epoch,
+    int rank,
+    int M,
+    int V_stride,
+    int valid_cols,
+    int shard_start,
+    bool vec_aligned) {
+  const uint32_t epoch = d_epoch[blockIdx.x];
+  const size_t epoch_off = (size_t)epoch * kNumGPU * kPushRankBytes;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  uint4* push_p[kNumGPU];
+  uint4* poll_p[kNumGPU];
+#pragma unroll
+  for (int p = 0; p < kNumGPU; ++p) {
+    push_p[p] = reinterpret_cast<uint4*>(ptrs.data[p] + epoch_off + (size_t)rank * kPushRankBytes);
+    poll_p[p] = reinterpret_cast<uint4*>(ptrs.data[rank] + epoch_off + (size_t)p * kPushRankBytes);
+  }
+
+  __shared__ float s_val[8];
+  __shared__ int s_col[8];
+
+  // Stage 1: scan all rows assigned to this CTA and push (best_val, global_id) to all 4 peers
+  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+    const __half* row = local_logits + (size_t)m * (size_t)V_stride;
+    float best_val = -INFINITY;
+    int best_col = 0;
+
+    if (vec_aligned) {
+      const int valid_u4 = valid_cols >> 3;
+      const uint4* row_u4 = reinterpret_cast<const uint4*>(row);
+      for (int i = tid; i < valid_u4; i += 256) {
+        const uint4 raw = __ldg(row_u4 + i);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+        const int base = i << 3;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __half22float2(h2[j]);
+          const int c0 = base + (j << 1);
+          if (f.x > best_val || (f.x == best_val && c0 < best_col)) {
+            best_val = f.x;
+            best_col = c0;
+          }
+          const int c1 = c0 + 1;
+          if (f.y > best_val || (f.y == best_val && c1 < best_col)) {
+            best_val = f.y;
+            best_col = c1;
+          }
+        }
+      }
+      const int tail_start = valid_u4 << 3;
+      for (int c = tail_start + tid; c < valid_cols; c += 256) {
+        const float f = __half2float(__ldg(row + c));
+        if (f > best_val || (f == best_val && c < best_col)) {
+          best_val = f;
+          best_col = c;
+        }
+      }
+    } else {
+      for (int c = tid; c < valid_cols; c += 256) {
+        const float f = __half2float(__ldg(row + c));
+        if (f > best_val || (f == best_val && c < best_col)) {
+          best_val = f;
+          best_col = c;
+        }
+      }
+    }
+
+    // Warp reduction (prefer lower col on tie)
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffff, best_val, off);
+      const int oc = __shfl_xor_sync(0xffffffff, best_col, off);
+      if (ov > best_val || (ov == best_val && oc < best_col)) {
+        best_val = ov;
+        best_col = oc;
+      }
+    }
+    if (lane == 0) {
+      s_val[warp] = best_val;
+      s_col[warp] = best_col;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      float bv = s_val[0];
+      int bc = s_col[0];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) {
+        if (s_val[w] > bv || (s_val[w] == bv && s_col[w] < bc)) {
+          bv = s_val[w];
+          bc = s_col[w];
+        }
+      }
+      uint32_t vbits = __float_as_uint(bv);
+      if (vbits == 0u) vbits = 0x80000000u;  // -0.0f == +0.0f in IEEE-754, non-zero sentinel
+      const uint32_t gid_p1 = static_cast<uint32_t>(shard_start + bc) + 1u;
+      const uint4 pkt = make_uint4(vbits, gid_p1, 1u, 1u);
+#pragma unroll
+      for (int p = 0; p < kNumGPU; ++p) {
+        st_vol_u4(push_p[p] + m, pkt);
+      }
+    }
+    __syncthreads();
+  }
+
+  // Stage 2: poll 4 peer winners for each row assigned to this CTA, pick global argmax
+  if (tid == 0) {
+    for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+      uint4 v0, v1, v2, v3;
+      do {
+        v0 = ld_vol_u4(poll_p[0] + m);
+        v1 = ld_vol_u4(poll_p[1] + m);
+        v2 = ld_vol_u4(poll_p[2] + m);
+        v3 = ld_vol_u4(poll_p[3] + m);
+      } while (v0.x == 0u || v0.y == 0u || v0.z == 0u || v0.w == 0u ||
+               v1.x == 0u || v1.y == 0u || v1.z == 0u || v1.w == 0u ||
+               v2.x == 0u || v2.y == 0u || v2.z == 0u || v2.w == 0u ||
+               v3.x == 0u || v3.y == 0u || v3.z == 0u || v3.w == 0u);
+      st_vol_u4(poll_p[0] + m, z4);
+      st_vol_u4(poll_p[1] + m, z4);
+      st_vol_u4(poll_p[2] + m, z4);
+      st_vol_u4(poll_p[3] + m, z4);
+
+      const float f0 = __uint_as_float(v0.x);
+      const float f1 = __uint_as_float(v1.x);
+      const float f2 = __uint_as_float(v2.x);
+      const float f3 = __uint_as_float(v3.x);
+      float wv = f0;
+      uint32_t wi = v0.y;
+      if (f1 > wv) { wv = f1; wi = v1.y; }
+      if (f2 > wv) { wv = f2; wi = v2.y; }
+      if (f3 > wv) { wv = f3; wi = v3.y; }
+      out_ids[m] = static_cast<int64_t>(wi - 1u);
+    }
+    d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
+void nv2_local_top1_f16(
+    torch::Tensor local_logits,
+    int64_t valid_cols,
+    int64_t shard_start,
+    torch::Tensor out_ids) {
+  c10::cuda::CUDAGuard guard(local_logits.device());
+  const int M = static_cast<int>(local_logits.size(0));
+  const int V_stride = static_cast<int>(local_logits.stride(0));
+  TORCH_CHECK(M > 0 && static_cast<size_t>(M) * sizeof(uint4) <= kPushRankBytes,
+              "nv2_local_top1_f16 M out of range");
+  TORCH_CHECK(valid_cols > 0 && valid_cols <= local_logits.size(1),
+              "nv2_local_top1_f16 valid_cols out of range");
+  const uintptr_t ptr_val = reinterpret_cast<uintptr_t>(local_logits.data_ptr());
+  const bool vec_aligned = ((ptr_val & 15u) == 0u) && ((V_stride & 7) == 0);
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  nv2_local_top1_f16_kernel<<<kPushCTAs, 256, 0, stream>>>(
+      reinterpret_cast<const __half*>(local_logits.data_ptr()),
+      out_ids.data_ptr<int64_t>(),
+      make_push_ptrs(), g_ctx.d_push_epoch, g_ctx.rank,
+      M, V_stride, static_cast<int>(valid_cols), static_cast<int>(shard_start),
+      vec_aligned);
+}
+
 }  // namespace sglang::sm70_nv2_p2p
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2019,6 +2403,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nv2_branch_hc_up_mul_push_ar_gemv_f16", &sglang::sm70_nv2_p2p::nv2_branch_hc_up_mul_push_ar_gemv_f16);
   m.def("nv2_branch_hc_sig_mul_push_ar_f16", &sglang::sm70_nv2_p2p::nv2_branch_hc_sig_mul_push_ar_f16);
   m.def("nv2_branch_gather_f16", &sglang::sm70_nv2_p2p::nv2_branch_gather_f16);
+  m.def("nv2_branch_mean_f16", &sglang::sm70_nv2_p2p::nv2_branch_mean_f16);
   m.def("nv2_all_gather_hc_weights_f16", &sglang::sm70_nv2_p2p::nv2_all_gather_hc_weights_f16);
   m.def("alloc_and_export_weight_arena", &sglang::sm70_nv2_p2p::alloc_and_export_weight_arena,
         py::arg("dev_id"), py::arg("num_blocks"),
@@ -2027,4 +2412,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nv2_direct_gather_hc_weights_f16", &sglang::sm70_nv2_p2p::nv2_direct_gather_hc_weights_f16);
   m.def("nv2_moe_sum_add_reduce_scatter_f16", &sglang::sm70_nv2_p2p::nv2_moe_sum_add_reduce_scatter_f16);
   m.def("nv2_moe_unpermute_add_reduce_scatter_f16", &sglang::sm70_nv2_p2p::nv2_moe_unpermute_add_reduce_scatter_f16);
+  m.def("nv2_local_top1_f16", &sglang::sm70_nv2_p2p::nv2_local_top1_f16);
 }
