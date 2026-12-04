@@ -16,7 +16,9 @@ def _module():
 
 def combine(partial, lse, lengths, selected_tokens, tokens_per_split=32):
     output = torch.empty(
-        (partial.shape[0], 6, 256), dtype=partial.dtype, device=partial.device
+        (partial.shape[0], partial.shape[2], 256),
+        dtype=partial.dtype,
+        device=partial.device,
     )
     _module().combine(partial, lse, lengths, output, selected_tokens, tokens_per_split)
     return output

@@ -597,6 +597,84 @@ class _PoolsideV1Detector(Qwen3Detector):
         self.reasoning_default = "explicit_enable_thinking"
 
 
+class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
+    """Reasoning of Qwen4: the prompt opens the think block and </think> closes it."""
+
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = True,
+        continue_final_message: bool = False,
+        previous_content: str = "",
+        force_nonempty_content: bool = False,
+    ):
+        super().__init__(
+            "<think>",
+            "</think>",
+            think_excluded_tokens=[
+                "<tool_call>",
+                "</tool_call>",
+                "<|im_end|>",
+                "<|endoftext|>",
+            ],
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            continue_final_message=continue_final_message,
+            previous_content=previous_content,
+            thinks_internally=True,
+            reasoning_default="enable_thinking",
+        )
+        self._force_nonempty_content = force_nonempty_content
+        self._in_reasoning = force_reasoning and (
+            self.think_end_token not in self.previous_content
+        )
+        self._at_output_start = not self.previous_content
+
+    @staticmethod
+    def _ends_with_partial_token(text: str, token: str) -> int:
+        max_len = min(len(text), len(token) - 1)
+        for length in range(max_len, 0, -1):
+            if text.endswith(token[:length]):
+                return length
+        return 0
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=text)
+        if self._at_output_start:
+            text = text.removeprefix(self.think_start_token)
+        reasoning_text, _, normal_text = text.partition(self.think_end_token)
+        return StreamingParseResult(
+            reasoning_text=reasoning_text, normal_text=normal_text
+        )
+
+    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=new_text)
+        current_text = self._buffer + new_text
+        self._buffer = ""
+        if self._at_output_start:
+            if len(current_text) < len(self.think_start_token) and self.think_start_token.startswith(current_text):
+                self._buffer = current_text
+                return StreamingParseResult()
+            self._at_output_start = False
+            current_text = current_text.removeprefix(self.think_start_token)
+        if self.think_end_token in current_text:
+            reasoning_text, _, normal_text = current_text.partition(self.think_end_token)
+            self._in_reasoning = False
+            return StreamingParseResult(
+                reasoning_text=reasoning_text, normal_text=normal_text
+            )
+        if not self.stream_reasoning:
+            self._buffer = current_text
+            return StreamingParseResult()
+        holdback = self._ends_with_partial_token(current_text, self.think_end_token)
+        if holdback:
+            self._buffer = current_text[-holdback:]
+            current_text = current_text[:-holdback]
+        return StreamingParseResult(reasoning_text=current_text)
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -620,6 +698,7 @@ class ReasoningParser:
         "mimo": _MimoDetector,
         "poolside_v1": _PoolsideV1Detector,
         "qwen3": Qwen3Detector,
+        "qwen4": Qwen4ReasoningDetector,
         "qwen3-thinking": Qwen3Detector,
         "minimax": Qwen3Detector,
         "minimax-append-think": MiniMaxAppendThinkDetector,

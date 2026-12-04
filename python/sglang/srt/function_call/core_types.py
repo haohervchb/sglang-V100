@@ -1,7 +1,15 @@
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class ToolCallParseError(ValueError):
+    """Model output that opens a tool call and cannot be parsed into one."""
+
+    def __init__(self, message: str, *, error_type: str):
+        super().__init__(message)
+        self.error_type = error_type
 
 
 class ToolCallItem(BaseModel):
@@ -10,6 +18,7 @@ class ToolCallItem(BaseModel):
     tool_index: int
     name: Optional[str] = None
     parameters: str  # JSON string
+    source_text: Optional[str] = Field(default=None, exclude=True)
 
 
 class StreamingParseResult(BaseModel):

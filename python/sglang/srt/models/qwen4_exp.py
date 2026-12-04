@@ -3,7 +3,7 @@
 import math
 import os
 from contextlib import nullcontext
-from typing import Any, Iterable, Optional, Set, Tuple
+from typing import Any, Iterable, List, Optional, Set, Tuple
 
 import msgspec
 import sympy
@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+from sglang.srt.configs.qwen4_exp import QWEN4_MODEL_TYPES, Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -1707,6 +1707,28 @@ class Qwen4ExpLinearDecoderLayer(
         )
 
 
+def _round_to_e4m3fn_f32(x: torch.Tensor) -> torch.Tensor:
+    """Round positive float32 values in [2^-9, 448] to IEEE E4M3FN representable values (SM70-safe)."""
+    x = x.clamp(min=2.0 ** -9, max=448.0)
+    exp = torch.floor(torch.log2(x)).clamp(min=-6.0)
+    step = torch.pow(2.0, exp - 3.0)
+    return torch.round(x / step) * step
+
+
+def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """Block-16 NVFP4 compressed-KV fake quantization matching Qwen4 training (SM70-safe)."""
+    orig_shape = x.shape
+    orig_dtype = x.dtype
+    v = x.float().reshape(-1, 16)
+    amax = v.abs().amax(dim=-1, keepdim=True)
+    scale = _round_to_e4m3fn_f32(amax * (1.0 / 6.0))
+    s = (v / scale).clamp(-6.0, 6.0)
+    mag = s.abs()
+    step = torch.where(mag < 2.0, 0.5, torch.where(mag < 4.0, 1.0, 2.0))
+    q = torch.round(mag / step) * step * torch.sign(s)
+    return (q * scale).to(orig_dtype).reshape(orig_shape)
+
+
 class Qwen4ExpAttentionDecoderLayer(
     Qwen4ExpLayerExtensionMixin, Qwen3_5AttentionDecoderLayer
 ):
@@ -1726,6 +1748,10 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self.kv_fp4_quant = (
+            getattr(config, 'source_model_type', None) in QWEN4_MODEL_TYPES
+            and os.environ.get('SGLANG_QWEN4_KV_FP4_FAKE_QUANT', '1') != '0'
+        )
         if self.is_qsa:
             self.indexer = build_qsa_indexer(
                 config=config,
@@ -1924,6 +1950,24 @@ class Qwen4ExpAttentionDecoderLayer(
         finally:
             self._qk_norm_on_current_stream = False
 
+        if self.kv_fp4_quant:
+            if (
+                k.is_cuda
+                and v.is_cuda
+                and k.dtype == torch.float16
+                and v.dtype == torch.float16
+                and k.shape == v.shape
+                and (k.shape[-1] % 16) == 0
+            ):
+                from sglang.jit_kernel.sm70_qwen_fusions import (
+                    kv_fp4_round_trip_pair,
+                )
+
+                k, v = kv_fp4_round_trip_pair(k, v)
+            else:
+                k = _kv_fp4_round_trip(k, self.head_dim)
+                v = _kv_fp4_round_trip(v, self.head_dim)
+
         if overlap_indexer:
             current_stream.wait_stream(self.alt_stream)
             # Allocated on alt_stream, consumed by attention on the current
@@ -2055,6 +2099,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self.dflash_layer_ids: Tuple[int, ...] = ()
         self.has_ple = bool(config.ple_layer_ids)
         self.ple_ngram_size = int(config.ngram_size) if self.has_ple else None
         self.ple_ngram_eos_token_id = (
@@ -2084,7 +2129,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             getattr(self.layers[idx], "_is_layer_to_capture", False)
             for idx in range(self.start_layer, self.end_layer)
         )
-        # Mark post-PLE HC blocks (layers 2..47 + mixer) eligible for SM70 Branch-Sharded HC
+        # Mark post-PLE HC blocks eligible for SM70 Branch-Sharded HC
         if (
             not self._is_nextn
             and get_tp_group().world_size == 4
@@ -2093,14 +2138,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and get_moe_a2a_backend().is_none()
             and not self._has_captured_layers
             and self.hc_count == 4
-            and self.hidden_size == 2560
-            and config.hc_lowrank == 320
+            and (self.hidden_size, config.hc_lowrank) in ((2560, 320), (2048, 256))
             and os.environ.get("SGLANG_SM70_BRANCH_HC", "1") == "1"
         ):
             for idx in range(self._sp_hc_enter_layer, self.end_layer):
                 self.layers[idx].attn_hyper_connection._sm70_branch_hc_eligible = True
                 self.layers[idx].mlp_hyper_connection._sm70_branch_hc_eligible = True
             self.hyper_connection_mixer._sm70_branch_hc_eligible = True
+
+    def set_dflash_completed_layers_to_capture(self, layer_ids: List[int]) -> None:
+        outside = [i for i in layer_ids if not self.start_layer <= i < self.end_layer]
+        if outside:
+            raise ValueError(
+                f"DFLASH target layers {outside} are outside the layers "
+                f"[{self.start_layer}, {self.end_layer}) of this pipeline stage."
+            )
+        self.dflash_layer_ids = tuple(int(i) for i in layer_ids)
 
     def forward(
         self,
@@ -2154,49 +2207,77 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
         residual = None
         aux_hidden_states = []
-        for i in range(self.start_layer, self.end_layer):
-            layer = self.layers[i]
-            if i + 1 < self.end_layer:
-                next_ple = getattr(self.layers[i + 1], "ple", None)
-                if next_ple is not None:
-                    next_ple.start_prefetch(ple_batch, forward_batch)
-            b_active = use_branch_hc and i >= sp_enter
-            b_next_gamma = None
-            if b_active:
+        aux_is_sharded = []
+        try:
+            for i in range(self.start_layer, self.end_layer):
+                layer = self.layers[i]
                 if i + 1 < self.end_layer:
-                    b_next_gamma = self.layers[i + 1].attn_hyper_connection._branch_gamma_r
-                else:
-                    b_next_gamma = self.hyper_connection_mixer._branch_gamma_r
-            sp_next_idx = -1
-            if use_sp_hc and i >= sp_enter - 1:
-                if i + 1 < self.end_layer:
-                    sp_next_idx = getattr(
-                        self.layers[i + 1].attn_hyper_connection, "_sm70_branch_arena_idx", -1
+                    next_ple = getattr(self.layers[i + 1], "ple", None)
+                    if next_ple is not None:
+                        next_ple.start_prefetch(ple_batch, forward_batch)
+                b_active = use_branch_hc and i >= sp_enter
+                b_next_gamma = None
+                if b_active:
+                    if i + 1 < self.end_layer:
+                        b_next_gamma = self.layers[i + 1].attn_hyper_connection._branch_gamma_r
+                    else:
+                        b_next_gamma = self.hyper_connection_mixer._branch_gamma_r
+                sp_next_idx = -1
+                if use_sp_hc and i >= sp_enter - 1:
+                    if i + 1 < self.end_layer:
+                        sp_next_idx = getattr(
+                            self.layers[i + 1].attn_hyper_connection, "_sm70_branch_arena_idx", -1
+                        )
+                    else:
+                        sp_next_idx = getattr(
+                            self.hyper_connection_mixer, "_sm70_branch_arena_idx", -1
+                        )
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    hidden_states, residual = layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        residual=residual,
+                        forward_batch=forward_batch,
+                        ple_batch=ple_batch,
+                        sp_hc_enter=(use_sp_hc and i == sp_enter),
+                        sp_hc_active=(use_sp_hc and i >= sp_enter),
+                        sp_hc_next_arena_idx=sp_next_idx,
+                        branch_hc_enter=(use_branch_hc and i == sp_enter),
+                        branch_hc_active=b_active,
+                        branch_hc_next_gamma_r=b_next_gamma,
+                        captured_last_layer_outputs=(
+                            aux_hidden_states
+                            if getattr(layer, "_is_layer_to_capture", False)
+                            else None
+                        ),
                     )
-                else:
-                    sp_next_idx = getattr(
-                        self.hyper_connection_mixer, "_sm70_branch_arena_idx", -1
-                    )
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states, residual = layer(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    residual=residual,
-                    forward_batch=forward_batch,
-                    ple_batch=ple_batch,
-                    sp_hc_enter=(use_sp_hc and i == sp_enter),
-                    sp_hc_active=(use_sp_hc and i >= sp_enter),
-                    sp_hc_next_arena_idx=sp_next_idx,
-                    branch_hc_enter=(use_branch_hc and i == sp_enter),
-                    branch_hc_active=b_active,
-                    branch_hc_next_gamma_r=b_next_gamma,
-                    captured_last_layer_outputs=(
-                        aux_hidden_states
-                        if getattr(layer, "_is_layer_to_capture", False)
-                        else None
-                    ),
-                )
+                if i in self.dflash_layer_ids:
+                    # DFlash2 drafters for Qwen4 are trained on layer i's completed
+                    # hyper-connection streams averaged across hc_count branches.
+                    if b_active:
+                        from sglang.jit_kernel import sm70_nv2_p2p as _nv2
 
+                        _full_hc = _nv2.branch_gather_f16(hidden_states)
+                        aux_hidden_states.append(
+                            _full_hc.unflatten(-1, (self.hc_count, self.hidden_size)).mean(
+                                dim=-2
+                            )
+                        )
+                        aux_is_sharded.append(False)
+                    else:
+                        aux_hidden_states.append(
+                            hidden_states.unflatten(
+                                -1, (self.hc_count, self.hidden_size)
+                            ).mean(dim=-2)
+                        )
+                        aux_is_sharded.append(use_sp_hc and i >= sp_enter)
+
+        except Exception:
+            for _l in self.layers[self.start_layer : self.end_layer]:
+                _p = getattr(_l, 'ple', None)
+                if _p is not None and getattr(_p, '_prefetch_state', None) is not None:
+                    _p._prefetch_state = None
+            raise
         _commit_ple_batch(ple_batch, forward_batch)
 
         if use_branch_hc:
@@ -2204,6 +2285,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
             res_r, normed_r = hidden_states, residual
             hidden_states, _ = self.hyper_connection_mixer.mix_branch(res_r, normed_r)
+            if self.dflash_layer_ids:
+                return hidden_states, aux_hidden_states
             hc_hidden_states = nv2.branch_gather_f16(res_r)
             return hidden_states, hc_hidden_states
 
@@ -2217,6 +2300,20 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 device=final_local.device,
             )
             tp_group.all_gather_into_tensor(hidden_states, final_local.contiguous())
+            if self.dflash_layer_ids:
+                gathered_aux = []
+                for aux_t, is_sharded in zip(aux_hidden_states, aux_is_sharded):
+                    if is_sharded:
+                        full_aux = torch.empty(
+                            (full_tokens, aux_t.shape[-1]),
+                            dtype=aux_t.dtype,
+                            device=aux_t.device,
+                        )
+                        tp_group.all_gather_into_tensor(full_aux, aux_t.contiguous())
+                        gathered_aux.append(full_aux)
+                    else:
+                        gathered_aux.append(aux_t)
+                return hidden_states, gathered_aux
             hc_hidden_states = torch.empty(
                 (full_tokens, hc_local.shape[-1]),
                 dtype=hc_local.dtype,
@@ -2227,6 +2324,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
         hc_hidden_states = hidden_states
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+        if self.dflash_layer_ids:
+            return hidden_states, aux_hidden_states
         if not forward_batch.forward_mode.is_idle():
             return hidden_states, hc_hidden_states
 
@@ -2269,6 +2368,8 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
             inputs_embeds=input_embeds,
         )
         if isinstance(model_output, tuple):
+            if self.dflash_layer_ids:
+                return model_output
             hidden_states, self.last_hc_hidden_states = model_output
             return hidden_states
         return model_output
@@ -2295,6 +2396,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+
+    def set_dflash_layers_to_capture(self, layer_ids: List[int]) -> None:
+        if not self.pp_group.is_last_rank:
+            return
+        if layer_ids is None:
+            raise ValueError(
+                "DFLASH requires explicit layer_ids for aux hidden capture."
+            )
+        self.capture_aux_hidden_states = True
+        # No +1 shift as in Qwen3-VL: capture runs after layer k completes.
+        self.model.set_dflash_completed_layers_to_capture(layer_ids)
 
     @torch.no_grad()
     def forward(self, *args, **kwargs):
@@ -2421,7 +2533,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     )
                 )
 
+        ple_warned_downcast = False
+
         def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+            nonlocal ple_warned_downcast
             if ".ngram_embedding.shard_" not in name:
                 return False
             import re
@@ -2468,8 +2583,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 emb.weight.dtype == torch.float8_e4m3fn
                 and loaded_weight.dtype != torch.float8_e4m3fn
             ):
-                if not getattr(load_qwen4_exp_ple_shard, "_warned_downcast", False):
-                    load_qwen4_exp_ple_shard._warned_downcast = True
+                if not ple_warned_downcast:
+                    ple_warned_downcast = True
                     logger.warning(
                         "PLE checkpoint shards are %s but the embedding storage "
                         "is fp8 (ple_embedding_dtype / fp8 quant config); "

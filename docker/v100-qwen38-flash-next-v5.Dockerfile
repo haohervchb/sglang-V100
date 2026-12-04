@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Validated Flash-Next v5.6-opt profile, built atop the native SM70 stack from v4.
+# Validated V100 SM70 v5.7 profile (Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, Qwen3.8-Flash-Next), built atop the native SM70 stack from v4.
 FROM geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v4@sha256:9aa44672321e21e38e6727a218cd67710e683c195fc2fc713f482e85e2d61735
 
 ENV SGLANG_PYTHON=/opt/venv/bin/python \
@@ -24,6 +24,11 @@ ENV SGLANG_PYTHON=/opt/venv/bin/python \
     SGLANG_SM70_GDN_BUILD_DIR=/opt/sglang-v100-prebuilt/gdn \
     SGLANG_SM70_W8A16_BUILD_DIR=/opt/sglang-v100-prebuilt/w8a16 \
     SGLANG_SM70_V100W_BUILD_DIR=/opt/sglang-v100-prebuilt/v100w \
+    SGLANG_SM70_FP16_MOE_BUILD_DIR=/opt/sglang-v100-prebuilt/fp16_moe \
+    SGLANG_SM70_FP8_MOE_BUILD_DIR=/opt/sglang-v100-prebuilt/fp8_moe \
+    SGLANG_SM70_GROUPED_QSA_HMMA_BUILD_DIR=/opt/sglang-v100-prebuilt/grouped_qsa_hmma \
+    SGLANG_SM70_FP8_MOE=1 \
+    SGLANG_SM70_FP16_MOE_NATIVE=1 \
     SGLANG_SM70_INKLING2_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2 \
     SGLANG_SM70_INKLING2_MOE_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2_moe \
     SGLANG_SM70_INKLING2_W8A16=1 \
@@ -60,15 +65,6 @@ RUN git clone https://github.com/ai-bond/flash-attention-v100.git /opt/deps/qwen
 # files before installing the current source tree.
 RUN find /opt/sglang/python/sglang -type f ! -name '*.so' -delete
 COPY python/sglang /opt/sglang/python/sglang
-COPY scripts/serve_qwen38_flash_next_nvfp4_v100.sh \
-     scripts/serve_qwen38_flash_next_nvfp4_v100_mtp.sh \
-     scripts/serve_qwen38_flash_next_nvfp4_v100_throughput.sh \
-     scripts/serve_qwen38_flash_next_nvfp4_v100_high_concurrency.sh \
-     scripts/serve_qwen38_flash_next_nvfp4_v100_dp2_ep4.sh \
-     scripts/serve_qwen38.sh scripts/qwen38.sh \
-     scripts/serve_inkling2_mini_v100.sh scripts/inkling2.sh \
-     scripts/smoke_v100.sh /opt/sglang/scripts/
-COPY docker/v100-entrypoint.sh /usr/local/bin/v100-entrypoint
 
 # Pre-compile all SM70 C++/CUDA extensions (.v100w instant loader, NV2 P2P,
 # GDN decode, W8A16 dense, NVFP4 MoE decode/prefill, long-context QSA decode)
@@ -85,6 +81,9 @@ from sglang.jit_kernel import (
     sm70_nv2_p2p,
     sm70_gdn_decode,
     sm70_w8a16_dense,
+    sm70_fp16_moe_v100,
+    sm70_fp8_moe,
+    sm70_grouped_qsa_hmma,
     sm70_nvfp4_moe_decode,
     sm70_nvfp4_moe_prefill,
     sm70_inkling2_ops,
@@ -92,29 +91,49 @@ from sglang.jit_kernel import (
 )
 from sglang.srt.layers.attention.tilelang_fa_v100 import _decode_cuda
 
-assert sm70_v100w_loader._load_ext() is not None
-assert sm70_nv2_p2p._load_ext() is not None
-assert sm70_gdn_decode._load_ext() is not None
-assert sm70_w8a16_dense._load_ext() is not None
-assert sm70_nvfp4_moe_decode._load_sm70_nvfp4_moe_decode_ops() is not None
-assert sm70_nvfp4_moe_prefill._load_extension() is not None
-assert sm70_inkling2_ops._load_ext() is not None
-assert sm70_inkling2_moe.load_moe_ext() is not None
-assert _decode_cuda._load_sm70_cuda_decode_ops() is not None
-print("All 9 SM70 C++/CUDA extensions pre-compiled & verified!")
+for label, fn in [
+    ("v100w_loader", sm70_v100w_loader._load_ext),
+    ("nv2_p2p", sm70_nv2_p2p._load_ext),
+    ("gdn_decode", sm70_gdn_decode._load_ext),
+    ("w8a16_dense", sm70_w8a16_dense._load_ext),
+    ("fp16_moe_v100", sm70_fp16_moe_v100._load_ext),
+    ("fp8_moe", sm70_fp8_moe.load_fp8_moe_ext),
+    ("grouped_qsa_hmma", sm70_grouped_qsa_hmma.load_ext),
+    ("nvfp4_moe_decode", sm70_nvfp4_moe_decode._load_sm70_nvfp4_moe_decode_ops),
+    ("nvfp4_moe_prefill", sm70_nvfp4_moe_prefill._load_extension),
+    ("inkling2_ops", sm70_inkling2_ops._load_ext),
+    ("inkling2_moe", sm70_inkling2_moe.load_moe_ext),
+    ("longctx_decode", _decode_cuda._load_sm70_cuda_decode_ops),
+]:
+    print(f"Prebuilding {label}...", flush=True)
+    assert fn() is not None, f"Failed to prebuild {label}"
+print("All 12 SM70 C++/CUDA extensions pre-compiled & verified!", flush=True)
 PY
+COPY scripts/serve_qwen38_flash_next_nvfp4_v100.sh \
+     scripts/serve_qwen38_flash_next_nvfp4_v100_mtp.sh \
+     scripts/serve_qwen38_flash_next_nvfp4_v100_throughput.sh \
+     scripts/serve_qwen38_flash_next_nvfp4_v100_high_concurrency.sh \
+     scripts/serve_qwen38_flash_next_nvfp4_v100_dp2_ep4.sh \
+     scripts/serve_qwen38.sh scripts/qwen38.sh \
+     scripts/serve_qwen4_35b_a3b_v100.sh scripts/qwen4_35b.sh \
+     scripts/serve_inkling2_mini_v100.sh scripts/inkling2.sh \
+     scripts/smoke_v100.sh /opt/sglang/scripts/
+COPY docker/v100-entrypoint.sh /usr/local/bin/v100-entrypoint
+
 RUN chmod -R a+rwX /opt/sglang-v100-prebuilt \
-    && for v100_script in /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/*inkling2*.sh; do bash -n "$v100_script" || exit; done \
-    && chmod +x /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/*inkling2*.sh /opt/sglang/scripts/smoke_v100.sh \
+    && for v100_script in /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/*qwen4*.sh /opt/sglang/scripts/*inkling2*.sh; do bash -n "$v100_script" || exit; done \
+    && chmod +x /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/*qwen4*.sh /opt/sglang/scripts/*inkling2*.sh /opt/sglang/scripts/smoke_v100.sh \
     && ln -sf /opt/sglang/scripts/serve_qwen38.sh /usr/local/bin/serve-qwen38 \
     && ln -sf /opt/sglang/scripts/qwen38.sh /usr/local/bin/qwen38.sh \
+    && ln -sf /opt/sglang/scripts/serve_qwen4_35b_a3b_v100.sh /usr/local/bin/serve-qwen4 \
+    && ln -sf /opt/sglang/scripts/qwen4_35b.sh /usr/local/bin/qwen4_35b.sh \
     && ln -sf /opt/sglang/scripts/serve_inkling2_mini_v100.sh /usr/local/bin/serve-inkling2 \
     && ln -sf /opt/sglang/scripts/inkling2.sh /usr/local/bin/inkling2.sh
 
 # Revision metadata comes last so it does not invalidate native build layers.
 ARG SGLANG_SOURCE_REVISION=unknown
 LABEL org.opencontainers.image.title="SGLang Qwen3.8 Flash Next on V100" \
-      org.opencontainers.image.version="v100-qwen38-flash-next-v5.6" \
+      org.opencontainers.image.version="v100-qwen38-flash-next-v5.7" \
       org.opencontainers.image.revision="${SGLANG_SOURCE_REVISION}"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60m --retries=3 \

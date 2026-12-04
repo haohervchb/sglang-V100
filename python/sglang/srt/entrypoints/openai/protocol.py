@@ -675,7 +675,7 @@ class ChatCompletionRequest(BaseModel):
     return_routed_experts: bool = False
     routed_experts_start_len: int = 0
     return_cached_tokens_details: bool = False
-    reasoning_effort: Optional[Literal["none", "low", "medium", "high", "max"]] = Field(
+    reasoning_effort: Optional[Literal["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"]] = Field(
         default=None,
         description="Constrains effort on reasoning for reasoning models. "
         "'none' disables reasoning entirely, 'low' is the least effort, 'high' is the most effort. "
@@ -797,7 +797,7 @@ class ChatCompletionRequest(BaseModel):
                 ctk.setdefault("enable_thinking", True)
                 values["chat_template_kwargs"] = ctk
 
-        if values.get("reasoning_effort") == "none":
+        if values.get("reasoning_effort") in ("none", "off"):
             ctk = values.get("chat_template_kwargs")
             if not isinstance(ctk, dict):
                 ctk = {}

@@ -75,8 +75,10 @@ def sm70_hc_down_gemv_silu(
         hc_count == 4
         and x.ndim == 2
         and x.shape[0] in (1, 2, 4)
-        and x.shape[1] == 10240
-        and w_down.shape == (320, 10240)
+        and (
+            (x.shape[1] == 10240 and w_down.shape == (320, 10240))
+            or (x.shape[1] == 8192 and w_down.shape == (256, 8192))
+        )
         and x.data_ptr() % 16 == 0
         and w_down.data_ptr() % 16 == 0
         and os.environ.get("SGLANG_SM70_HC_NATIVE", "1") == "1"
@@ -109,7 +111,18 @@ def sm70_hc_down_gemv_silu_supported(
         and w_down.device == x.device
         and w_up.device == x.device
         and x.ndim == 2
-        and x.shape[1] == 10240
+        and (
+            (
+                x.shape[1] == 10240
+                and w_down.shape == (320, 10240)
+                and w_up.shape == (10240, 320)
+            )
+            or (
+                x.shape[1] == 8192
+                and w_down.shape == (256, 8192)
+                and w_up.shape == (8192, 256)
+            )
+        )
         and (
             x.shape[0] == 1
             or (
@@ -121,8 +134,6 @@ def sm70_hc_down_gemv_silu_supported(
                 and w_up.data_ptr() % 16 == 0
             )
         )
-        and w_down.shape == (320, 10240)
-        and w_up.shape == (10240, 320)
         and x.is_contiguous()
         and w_down.is_contiguous()
         and w_up.is_contiguous()
@@ -167,12 +178,22 @@ def sm70_hc_up_gemv_reduce(
 ) -> torch.Tensor:
     if (
         hc_count == 4
-        and hidden_size == 2560
         and x.ndim == 2
         and x.shape[0] in (1, 2, 4)
-        and x.shape[1] == 10240
-        and activated_down.shape == (x.shape[0], 320)
-        and w_up.shape == (10240, 320)
+        and (
+            (
+                hidden_size == 2560
+                and x.shape[1] == 10240
+                and activated_down.shape == (x.shape[0], 320)
+                and w_up.shape == (10240, 320)
+            )
+            or (
+                hidden_size == 2048
+                and x.shape[1] == 8192
+                and activated_down.shape == (x.shape[0], 256)
+                and w_up.shape == (8192, 256)
+            )
+        )
         and os.environ.get("SGLANG_SM70_HC_NATIVE", "1") == "1"
         and activated_down.data_ptr() % 16 == 0
         and w_up.data_ptr() % 16 == 0

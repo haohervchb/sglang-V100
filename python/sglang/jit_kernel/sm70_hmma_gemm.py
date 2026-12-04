@@ -84,6 +84,23 @@ _GEMM_CONFIGS: dict[tuple[int, int], tuple[tuple[int, int, int, int, int], tuple
     (7168, 2560):  ((2, 2, 2, 64,  2), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # QSA_qkv TP2
     (2560, 3072):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  2)),  # GDN/QSA out TP2
     (2560,  320):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # Shared down TP2
+    # Qwen4-35B-A3B (H=2048, HC_lowrank=256, I=512, E=256) TP4 & TP2 shapes
+    (256,  8192):  ((2, 1, 4, 64, 16), (2, 1, 4, 64, 16), (4, 1, 4, 64, 16)),  # HC_down
+    (8192,  256):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # HC_up
+    (3088, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  4), (4, 2, 2, 64,  1)),  # GDN_qkvzba TP4
+    (3072, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  4), (4, 2, 2, 64,  1)),  # GDN_qkvz TP4
+    (2048, 1024):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  4)),  # GDN/QSA out_proj TP4
+    (2560, 2048):  ((2, 2, 2, 64,  4), (4, 2, 2, 64,  4), (4, 2, 2, 64,  1)),  # QSA qkv_proj TP4
+    (640,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # QSA idx_qk
+    (256,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # MoE router / Shared gate_up / Branch-HC down
+    (264,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # Branch-HC down+gate
+    (2048,  128):  ((2, 1, 2, 32,  1), (4, 1, 2, 32,  1), (2, 1, 2, 32,  1)),  # Shared down TP4
+    (2048,  256):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # Branch-HC up / Shared down TP2
+    (2048, 2048):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  4)),  # MTP fc / dense 2048
+    (6144, 2048):  ((2, 2, 2, 64,  2), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # GDN_qkvz TP2
+    (5120, 2048):  ((2, 2, 2, 64,  2), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # QSA_qkv TP2
+    (1024, 2048):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  4)),  # Shared gate_up EP4
+    (2048,  512):  ((2, 1, 4, 64,  2), (2, 2, 2, 64,  2), (4, 2, 2, 64,  2)),  # Shared down EP4
 }
 
 
@@ -169,19 +186,20 @@ def hc_mix_supported(
     hc_count: int,
     hidden_size: int,
 ) -> bool:
+    lowrank = w_down.shape[0] if w_down.ndim == 2 else -1
     return (
         enabled()
         and hc_count == 4
-        and hidden_size == 2560
+        and (hidden_size, lowrank) in ((2560, 320), (2048, 256))
         and x_norm.is_cuda
         and x_norm.dtype == torch.float16
         and w_down.dtype == torch.float16
         and w_up.dtype == torch.float16
         and x_norm.ndim == 2
         and 5 <= x_norm.shape[0] <= 64
-        and x_norm.shape[1] == 10240
-        and tuple(w_down.shape) == (320, 10240)
-        and tuple(w_up.shape) == (10240, 320)
+        and x_norm.shape[1] == 4 * hidden_size
+        and tuple(w_down.shape) == (lowrank, 4 * hidden_size)
+        and tuple(w_up.shape) == (4 * hidden_size, lowrank)
         and x_norm.is_contiguous()
         and w_down.is_contiguous()
         and w_up.is_contiguous()
@@ -198,57 +216,70 @@ def hc_mix(
     w_up: torch.Tensor,
 ) -> torch.Tensor:
     """Fused HC mix for M in [5, 64]: (HC_down + /4 + SiLU) -> (HC_up + sigmoid*x_norm + mean)."""
-    m = x_norm.shape[0]
-    cfg = _select_cfg(m, 320, 10240)
+    m, hc_h = x_norm.shape
+    lowrank = w_down.shape[0]
+    hidden_size = hc_h // 4
+    cfg = _select_cfg(m, lowrank, hc_h)
     assert cfg is not None
     mb, wn, wk, kt, sk = cfg
-    down_act = torch.empty((m, 320), dtype=torch.float16, device=x_norm.device)
+    down_act = torch.empty((m, lowrank), dtype=torch.float16, device=x_norm.device)
     partials, counters = _get_workspace(x_norm.device)
     _gemm_module(mb, wn, wk, kt, sk, 1).run(
         x_norm, w_down, down_act, partials, counters
     )
-    out = torch.empty((m, 2560), dtype=torch.float16, device=x_norm.device)
+    out = torch.empty((m, hidden_size), dtype=torch.float16, device=x_norm.device)
     up_mb = 2 if m <= 32 else 4
     _hc_up_module(up_mb).run(down_act, x_norm, w_up, out)
     return out
 
 
+_GDN_LAYOUTS = {
+    (4120, 2560): (2560, 2560, 1536, 12),
+    (3088, 2048): (2048, 2048, 1024, 8),
+}
+
+
 @cache_once
-def _gdn_qkvzba_module(mb: int, wn: int, wk: int, kt: int, sk: int):
+def _gdn_qkvzba_module(
+    mb: int, wn: int, wk: int, kt: int, sk: int,
+    k_dim: int = 2560, n_qkv: int = 2560, n_z: int = 1536, n_ba: int = 12,
+):
     return load_jit(
         "sm70_hmma_gdn_qkvzba",
-        mb, wn, wk, kt, sk,
+        mb, wn, wk, kt, sk, k_dim, n_qkv, n_z, n_ba,
         cuda_files=["elementwise/sm70_hmma_gemm.cuh"],
         cuda_wrappers=[
             (
                 "run",
-                f"sglang::sm70_hmma_gemm::run_gdn_qkvzba<{mb},{wn},{wk},{kt},{sk}>",
+                f"sglang::sm70_hmma_gemm::run_gdn_qkvzba<{mb},{wn},{wk},{kt},{sk},{k_dim},{n_qkv},{n_z},{n_ba}>",
             )
         ],
     )
 
 
 @cache_once
-def _split_gdn_qkvzba_module():
+def _split_gdn_qkvzba_module(n_qkv: int = 2560, n_z: int = 1536, n_ba: int = 12):
     return load_jit(
         "sm70_hmma_split_gdn_qkvzba",
+        n_qkv, n_z, n_ba,
         cuda_files=["elementwise/sm70_hmma_gemm.cuh"],
         cuda_wrappers=[
-            ("run", "sglang::sm70_hmma_gemm::run_split_gdn_qkvzba"),
+            ("run", f"sglang::sm70_hmma_gemm::run_split_gdn_qkvzba<{n_qkv},{n_z},{n_ba}>"),
         ],
     )
 
 
 def gdn_qkvzba_supported(x: torch.Tensor, merged_w: torch.Tensor) -> bool:
+    layout = _GDN_LAYOUTS.get(tuple(merged_w.shape)) if merged_w.ndim == 2 else None
     return (
         enabled()
+        and layout is not None
         and x.is_cuda
         and x.dtype == torch.float16
         and merged_w.dtype == torch.float16
         and x.ndim == 2
         and 5 <= x.shape[0] <= 64
-        and x.shape[1] == 2560
-        and tuple(merged_w.shape) == (4120, 2560)
+        and x.shape[1] == layout[0]
         and x.is_contiguous()
         and merged_w.is_contiguous()
         and x.data_ptr() % 16 == 0
@@ -261,26 +292,34 @@ def gdn_qkvzba_supported(x: torch.Tensor, merged_w: torch.Tensor) -> bool:
 def gdn_qkvzba(x: torch.Tensor, merged_w: torch.Tensor):
     """Fused GDN projection + direct split to (qkv, z, b, a) for M in [5, 64]."""
     m = x.shape[0]
-    cfg = _select_cfg(m, 4120, 2560)
+    n_tot, k_dim = merged_w.shape
+    _, n_qkv, n_z, n_ba = _GDN_LAYOUTS[(n_tot, k_dim)]
+    cfg = _select_cfg(m, n_tot, k_dim)
     assert cfg is not None
     mb, wn, wk, kt, sk = cfg
-    qkv = torch.empty((m, 2560), dtype=torch.float16, device=x.device)
-    z = torch.empty((m, 1536), dtype=torch.float16, device=x.device)
-    b = torch.empty((m, 12), dtype=torch.float16, device=x.device)
-    a = torch.empty((m, 12), dtype=torch.float16, device=x.device)
+    qkv = torch.empty((m, n_qkv), dtype=torch.float16, device=x.device)
+    z = torch.empty((m, n_z), dtype=torch.float16, device=x.device)
+    b = torch.empty((m, n_ba), dtype=torch.float16, device=x.device)
+    a = torch.empty((m, n_ba), dtype=torch.float16, device=x.device)
     partials, counters = _get_workspace(x.device)
-    _gdn_qkvzba_module(mb, wn, wk, kt, sk).run(
+    _gdn_qkvzba_module(mb, wn, wk, kt, sk, k_dim, n_qkv, n_z, n_ba).run(
         x, merged_w, qkv, z, b, a, partials, counters
     )
-    return qkv, z.view(m, 12, 128), b, a
+    return qkv, z.view(m, n_ba, 128), b, a
 
 
 def split_gdn_qkvzba(merged_out: torch.Tensor):
-    """Single-launch vectorized split of [M, 4120] -> (qkv, z, b, a) for M > 64."""
-    m = merged_out.shape[0]
-    qkv = torch.empty((m, 2560), dtype=torch.float16, device=merged_out.device)
-    z = torch.empty((m, 1536), dtype=torch.float16, device=merged_out.device)
-    b = torch.empty((m, 12), dtype=torch.float16, device=merged_out.device)
-    a = torch.empty((m, 12), dtype=torch.float16, device=merged_out.device)
-    _split_gdn_qkvzba_module().run(merged_out, qkv, z, b, a)
-    return qkv, z.view(m, 12, 128), b, a
+    """Single-launch vectorized split of [M, N_tot] -> (qkv, z, b, a) for M > 64."""
+    m, n_tot = merged_out.shape
+    if n_tot == 4120:
+        n_qkv, n_z, n_ba = 2560, 1536, 12
+    elif n_tot == 3088:
+        n_qkv, n_z, n_ba = 2048, 1024, 8
+    else:
+        raise ValueError(f"Unsupported GDN merged width: {n_tot}")
+    qkv = torch.empty((m, n_qkv), dtype=torch.float16, device=merged_out.device)
+    z = torch.empty((m, n_z), dtype=torch.float16, device=merged_out.device)
+    b = torch.empty((m, n_ba), dtype=torch.float16, device=merged_out.device)
+    a = torch.empty((m, n_ba), dtype=torch.float16, device=merged_out.device)
+    _split_gdn_qkvzba_module(n_qkv, n_z, n_ba).run(merged_out, qkv, z, b, a)
+    return qkv, z.view(m, n_ba, 128), b, a

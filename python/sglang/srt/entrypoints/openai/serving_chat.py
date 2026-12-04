@@ -181,6 +181,10 @@ class OpenAIServingChat(OpenAIServingBase):
             and getattr(self.tokenizer_manager.model_config.hf_config, "model_type", None)
             in ("inkling2", "inkling2_loop")
         )
+        self.is_qwen4_tokenizer = any(
+            cls.__name__.startswith("Qwen4Tokenizer")
+            for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
+        )
 
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
@@ -507,7 +511,11 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
         # Handle single vs multiple requests
-        if is_multimodal:
+        if is_multimodal and not (
+            self.is_qwen4_tokenizer
+            and isinstance(processed_messages.prompt_ids, list)
+            and processed_messages.prompt_ids
+        ):
             prompt_kwargs = {"text": processed_messages.prompt}
         else:
             if isinstance(processed_messages.prompt_ids, str):
@@ -575,6 +583,8 @@ class OpenAIServingChat(OpenAIServingBase):
             request.skip_special_tokens = False
 
         self._patch_mistral_skip_special_tokens(request)
+        if self.is_qwen4_tokenizer or self.reasoning_parser == "qwen4":
+            request.skip_special_tokens = False
 
         thinking_mode = self._get_reasoning_from_request(request)
         # SGLang's ReasonerGrammarBackend owns the reasoning prefix
@@ -789,18 +799,42 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials
                 else {}
             )
+            if self.is_qwen4_tokenizer or self.reasoning_parser == "qwen4":
+                _q4_map = {
+                    "none": "off", "off": "off", "minimal": "low", "low": "low",
+                    "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh",
+                }
+                if "reasoning_effort" in extra_template_kwargs:
+                    eff = extra_template_kwargs["reasoning_effort"]
+                    if isinstance(eff, str) and eff.lower() in _q4_map:
+                        eff = _q4_map[eff.lower()]
+                        extra_template_kwargs["reasoning_effort"] = eff
+                        extra_template_kwargs.setdefault("enable_thinking", eff != "off")
+                elif extra_template_kwargs.get("enable_thinking") is False:
+                    extra_template_kwargs["reasoning_effort"] = "off"
+
             try:
-                rendered_prompt = self.tokenizer_manager.tokenizer.apply_chat_template(
-                    openai_compatible_messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    tools=tools,
-                    return_dict=False,
-                    **extra_template_kwargs,
-                )
-                prompt_ids = self.tokenizer_manager.tokenizer.encode(
-                    rendered_prompt, **encode_kwargs
-                )
+                if self.is_qwen4_tokenizer:
+                    prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+                        openai_compatible_messages,
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        tools=tools,
+                        return_dict=False,
+                        **extra_template_kwargs,
+                    )
+                else:
+                    rendered_prompt = self.tokenizer_manager.tokenizer.apply_chat_template(
+                        openai_compatible_messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        tools=tools,
+                        return_dict=False,
+                        **extra_template_kwargs,
+                    )
+                    prompt_ids = self.tokenizer_manager.tokenizer.encode(
+                        rendered_prompt, **encode_kwargs
+                    )
             except Exception as e:
                 # If the first attempt fails, try with flat function-only format.
                 # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
@@ -1551,6 +1585,19 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         if not self.reasoning_parser:
             return False
+
+        if self.reasoning_parser == "qwen4":
+            eff = request.reasoning_effort
+            if eff is None and request.chat_template_kwargs:
+                eff = request.chat_template_kwargs.get("reasoning_effort")
+            if isinstance(eff, str) and eff.lower() in ("off", "none"):
+                return False
+            if (
+                request.chat_template_kwargs
+                and request.chat_template_kwargs.get("enable_thinking") is False
+            ):
+                return False
+            return True
 
         if self.reasoning_parser == "hunyuan":
             # Hy3-preview template emits no <think> when reasoning_effort is

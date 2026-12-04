@@ -578,15 +578,20 @@ class DFlashDraftModel(nn.Module):
         # Project per-token target context features:
         # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
         # feature tensors concatenated per token (not necessarily equal to num_layers).
-        target_num_layers = (
-            int(draft_config.num_target_layers)
-            if draft_config.num_target_layers is not None
-            else num_layers
-        )
-        target_layer_ids = draft_config.resolve_target_layer_ids(
-            target_num_layers=target_num_layers, draft_num_layers=num_layers
-        )
-        num_context_features = len(target_layer_ids)
+        if draft_config.target_layer_ids is not None:
+            if len(draft_config.target_layer_ids) <= 0:
+                raise ValueError("DFLASH dflash_config.target_layer_ids must be non-empty.")
+            num_context_features = len(draft_config.target_layer_ids)
+        else:
+            target_num_layers = (
+                int(draft_config.num_target_layers)
+                if draft_config.num_target_layers is not None
+                else num_layers
+            )
+            target_layer_ids = draft_config.resolve_target_layer_ids(
+                target_num_layers=target_num_layers, draft_num_layers=num_layers
+            )
+            num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
         self.fc = nn.Linear(

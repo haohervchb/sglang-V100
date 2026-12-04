@@ -58,6 +58,10 @@ def can_use_sm70_fp16_moe(params_dtype: torch.dtype) -> bool:
         return False
     if torch.cuda.get_device_capability()[0] != 7:
         return False
+    from sglang.jit_kernel import sm70_fp16_moe_v100 as _native_moe
+
+    if _native_moe.enabled() and _native_moe._load_ext() is not None:
+        return True
     return _load_sm70_ops()
 
 
@@ -65,7 +69,10 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
     """Batched FP16 expert GEMMs specialized for V100."""
 
     def __init__(self):
-        if not _load_sm70_ops():
+        from sglang.jit_kernel import sm70_fp16_moe_v100 as _native_moe
+
+        self._native_ok = _native_moe.enabled() and _native_moe._load_ext() is not None
+        if not self._native_ok and not _load_sm70_ops():
             raise RuntimeError("SM70 FP16 MoE operators are unavailable")
         super().__init__(use_triton_kernels=False)
 
@@ -75,6 +82,39 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         num_experts, w13_n, hidden_size = layer.w13_weight.shape
         intermediate_size = w13_n // 2
+        top_k = self.moe_runner_config.top_k
+
+        from sglang.jit_kernel import sm70_fp16_moe_v100 as _native_moe
+
+        if _native_moe.can_use_native_fp16_moe(
+            num_experts, hidden_size, intermediate_size, top_k
+        ):
+            layer.w13_weight = Parameter(
+                layer.w13_weight.data.contiguous(), requires_grad=False
+            )
+            layer.w2_weight = Parameter(
+                layer.w2_weight.data.contiguous(), requires_grad=False
+            )
+            layer.sm70_native_fp16_moe = True
+            self.preserves_input = True
+            layer.sm70_num_experts = num_experts
+            layer.sm70_hidden_size = hidden_size
+            layer.sm70_intermediate_size = intermediate_size
+            layer.sm70_top_k = top_k
+            self._allocate_native_buffers(layer, 64)
+            config = (num_experts, hidden_size, intermediate_size, top_k)
+            if config not in _LOGGED_CONFIGS:
+                _LOGGED_CONFIGS.add(config)
+                logger.info(
+                    "SM70 FP16 MoE: using native Volta direct/paired-2 decode + "
+                    "hmma.884 grouped prefill (experts=%d hidden=%d intermediate=%d topk=%d)",
+                    *config,
+                )
+            return
+
+        if not _load_sm70_ops():
+            raise RuntimeError("SM70 FP16 MoE TurboMind operators are unavailable")
+        layer.sm70_native_fp16_moe = False
         # TurboMind's gated epilogue expects gate/up rows interleaved.
         gate, up = (
             layer.w13_weight[:, :intermediate_size],
@@ -134,6 +174,24 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
             )
 
     @staticmethod
+    def _allocate_native_buffers(layer: torch.nn.Module, max_m: int) -> None:
+        h, i, k = (
+            layer.sm70_hidden_size,
+            layer.sm70_intermediate_size,
+            layer.sm70_top_k,
+        )
+        slots = max_m * k
+        device = layer.w13_weight.device
+        layer.sm70_native_scratch = {
+            "max_m": max_m,
+            "activated": torch.empty((slots, i), dtype=torch.float16, device=device),
+            "output": torch.empty((max_m, h), dtype=torch.float16, device=device),
+            "pairs": torch.empty((slots, 3), dtype=torch.int32, device=device),
+            "pair_count": torch.empty((1,), dtype=torch.int32, device=device),
+            "down_out": torch.empty((slots, h), dtype=torch.float16, device=device),
+        }
+
+    @staticmethod
     def _allocate_buffers(layer: torch.nn.Module, max_tokens: int) -> None:
         e, h, i, k = (
             layer.sm70_num_experts,
@@ -187,6 +245,23 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
     def apply(self, layer, dispatch_output):
         x = dispatch_output.hidden_states
         topk = dispatch_output.topk_output
+        if getattr(layer, "sm70_native_fp16_moe", False):
+            from sglang.jit_kernel import sm70_fp16_moe_v100 as _native_moe
+
+            is_ep = getattr(layer, "moe_ep_size", 1) > 1 or (
+                self.moe_runner_config.num_experts != layer.sm70_num_experts
+            )
+            out = _native_moe.run_fp16_moe(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                topk.topk_ids,
+                topk.topk_weights,
+                is_ep=is_ep,
+                scratch=getattr(layer, "sm70_native_scratch", None),
+            )
+            return StandardCombineInput(hidden_states=out)
+
         tokens = x.shape[0]
         k = layer.sm70_top_k
         slots = tokens * k
@@ -292,6 +367,17 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
             layer.sm70_hidden_size,
             False,
         )
+        from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+        rs_active, rs_shared = _nv2.pop_pending_moe_rs()
+        if rs_active and _nv2.can_moe_sum_add_rs(
+            tokens, layer.sm70_hidden_size, sorted_output.dtype, x.device
+        ):
+            out_local = _nv2.moe_unpermute_add_reduce_scatter_f16(
+                sorted_output, topk_weights, inverse, rs_shared
+            )
+            return StandardCombineInput(hidden_states=out_local)
+
         ops.moe_unpermute(
             sorted_output,
             topk_weights,

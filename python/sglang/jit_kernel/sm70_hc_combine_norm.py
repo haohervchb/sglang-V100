@@ -10,13 +10,14 @@ from sglang.jit_kernel.utils import cache_once, load_jit
 def supported(layer, y, residuals, norm):
     if os.environ.get("SGLANG_SM70_HC_COMBINE_NORM", "0") != "1":
         return False
+    h = layer.hidden_size
     if (
         layer.hc_count != 4
-        or layer.hidden_size != 2560
-        or getattr(norm, "group_size", None) != 2560
+        or h not in (2560, 2048)
+        or getattr(norm, "group_size", None) != h
         or y.ndim != 2
         or not (1 <= y.shape[0] <= 128)
-        or y.shape[1] != 2560
+        or y.shape[1] != h
         or len(residuals) not in (2, 3)
         or not y.is_cuda
         or y.dtype != torch.float16
@@ -26,10 +27,10 @@ def supported(layer, y, residuals, norm):
     r, n = residuals[:2]
     w, gamma = layer.block_inject_weight.weight, norm.weight
     if (
-        r.shape != (y.shape[0], 10240)
+        r.shape != (y.shape[0], 4 * h)
         or n.shape != r.shape
-        or w.shape != (4, 10240)
-        or gamma.shape != (10240,)
+        or w.shape != (4, 4 * h)
+        or gamma.shape != (4 * h,)
     ):
         return False
     if any(

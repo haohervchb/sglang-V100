@@ -1,16 +1,17 @@
 // Native Volta (SM70) PTX hmma.884 grouped Page4 sparse prefill attention.
 //
-// Targets Qwen3.8-Flash-Next QSA grouped Page4 prefill:
-//   Q: (num_groups * 8, 6, 256) FP16  -> 48 query rows per group
+// Targets Qwen3.8-Flash-Next (HQ=6) and Qwen4-35B-A3B (HQ=4) QSA grouped Page4 prefill:
+//   Q: (num_groups * 8, HQ, 256) FP16 -> 48 (HQ=6) or 32 (HQ=4) query rows per group
 //   K/V: (num_blocks, 4, 1, 256) FP16 -> Page4 paged KV cache
 //   block_table: (num_groups, max_num_blocks) int32
 //   token_masks: (num_groups, max_num_blocks) uint32
 //   seq_lens: (num_groups,) int32
 //
 // Design:
-//   - 192 threads (6 warps) per CTA, 2 CTAs/SM via 96 KB SMEM carveout (47,872 B/CTA).
-//   - 3 x 16-row M-tiles x 2 x 128-col D-halves: 2x K SMEM reuse in QK, 2x V SMEM
-//     reuse in PV, 4x P reuse, XOR-swizzled KV tile (1-way K, optimal 2-way V).
+//   - HQ=6: 192 threads (6 warps), 3 x 16-row M-tiles, 47,872 B/CTA (2 CTAs/SM).
+//   - HQ=4: 128 threads (4 warps), 2 x 16-row M-tiles, 37,376 B/CTA (2 CTAs/SM).
+//   - 2 x 128-col D-halves: 2x K SMEM reuse in QK, 2x V SMEM reuse in PV,
+//     4x P reuse, XOR-swizzled KV tile (1-way K, optimal 2-way V).
 //   - Uses mma.sync.aligned.m8n8k4.row.col for QK^T and .row.row for P*V (no V transpose).
 //   - Masks inactive KV tokens before global loads (NaN-safe for poisoned/reserved pages).
 
@@ -25,10 +26,8 @@
 
 namespace sglang::sm70_grouped_qsa_hmma {
 
-constexpr int kRows = 48;
 constexpr int kHeadDim = 256;
 constexpr int kBlockN = 32;
-constexpr int kThreads = 192;
 constexpr int kQStride = 264;
 constexpr int kPStride = 40;
 constexpr float kNegInf = -1.0e30f;
@@ -74,8 +73,9 @@ __device__ __forceinline__ int kv_swz_u4(int row, int u4_col) {
   return u4_col ^ sw;
 }
 
-__device__ __forceinline__ void prefetch_kv6(
-    uint4 (&regs)[6],
+template <int kWarps, int kKvIters>
+__device__ __forceinline__ void prefetch_kv(
+    uint4 (&regs)[kKvIters],
     const __half* __restrict__ cache,
     const int* __restrict__ pids,
     const uint32_t* __restrict__ masks,
@@ -86,8 +86,8 @@ __device__ __forceinline__ void prefetch_kv6(
     int warp,
     int lane) {
 #pragma unroll
-  for (int it = 0; it < 6; ++it) {
-    const int row = warp + it * 6;
+  for (int it = 0; it < kKvIters; ++it) {
+    const int row = warp + it * kWarps;
     if (row < vk) {
       const int kv = t0 + row;
       const int pi = kv >> 2;
@@ -108,14 +108,15 @@ __device__ __forceinline__ void prefetch_kv6(
   }
 }
 
-__device__ __forceinline__ void store_kv6_swz(
+template <int kWarps, int kKvIters>
+__device__ __forceinline__ void store_kv_swz(
     uint4* __restrict__ skv_u4,
-    const uint4 (&regs)[6],
+    const uint4 (&regs)[kKvIters],
     int warp,
     int lane) {
 #pragma unroll
-  for (int it = 0; it < 6; ++it) {
-    const int row = warp + it * 6;
+  for (int it = 0; it < kKvIters; ++it) {
+    const int row = warp + it * kWarps;
     if (row < kBlockN) {
       skv_u4[row * 32 + kv_swz_u4(row, lane)] = regs[it];
     }
@@ -131,14 +132,19 @@ union alignas(16) M16Scratch {
   } pf;
 };
 
+template <int kHeadQ>
 struct alignas(256) Smem {
+  static constexpr int kRows = 8 * kHeadQ;
+  static constexpr int kMTiles = kRows / 16;
   alignas(16) __half q[kRows * kQStride];
   alignas(16) uint4 kv[kBlockN * 32];
-  M16Scratch mt[3];
+  M16Scratch mt[kMTiles];
 };
-static_assert(sizeof(Smem) <= 49152, "Must fit 2 CTAs/SM in Volta 96 KB SMEM");
+static_assert(sizeof(Smem<6>) <= 49152, "Smem<6> must fit 2 CTAs/SM in Volta 96 KB SMEM");
+static_assert(sizeof(Smem<4>) <= 49152, "Smem<4> must fit 2 CTAs/SM in Volta 96 KB SMEM");
 
-__global__ void __launch_bounds__(kThreads, 2)
+template <int kHeadQ>
+__global__ void __launch_bounds__(((8 * kHeadQ) / 16) * 64, 2)
 grouped_sparse_page4_hmma_kernel(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -155,6 +161,12 @@ grouped_sparse_page4_hmma_kernel(
     int64_t vts,
     float qk_scale,
     int num_groups) {
+  constexpr int kRows = 8 * kHeadQ;
+  constexpr int kMTiles = kRows / 16;
+  constexpr int kWarps = kMTiles * 2;
+  constexpr int kThreads = kWarps * 32;
+  constexpr int kKvIters = (kBlockN + kWarps - 1) / kWarps;
+
   const int g = blockIdx.x;
   if (g >= num_groups) return;
   const int tid = threadIdx.x;
@@ -177,7 +189,7 @@ grouped_sparse_page4_hmma_kernel(
   }
 
   extern __shared__ char raw[];
-  auto& sm = *reinterpret_cast<Smem*>(raw);
+  auto& sm = *reinterpret_cast<Smem<kHeadQ>*>(raw);
   const int* pids = block_table + static_cast<int64_t>(g) * max_num_blocks;
   const uint32_t* masks = token_masks + static_cast<int64_t>(g) * max_num_blocks;
   const __half* qg = q + static_cast<int64_t>(g) * kRows * kHeadDim;
@@ -191,7 +203,7 @@ grouped_sparse_page4_hmma_kernel(
   const int lr1 = lr0 + 2;
   uint32_t m_tok_mask = 0u;
   for (int rr = m_tile * 16; rr < m_tile * 16 + 16; ++rr) {
-    m_tok_mask |= (0xFu << ((rr / 6) * 4));
+    m_tok_mask |= (0xFu << ((rr / kHeadQ) * 4));
   }
 
   float rmax[4] = {kNegInf, kNegInf, kNegInf, kNegInf};
@@ -206,9 +218,9 @@ grouped_sparse_page4_hmma_kernel(
     }
   }
 
-  uint4 kvr[6];
-  prefetch_kv6(kvr, k_cache, pids, masks, 0, min(kBlockN, total_kv), kbs, kts, warp, lane);
-  store_kv6_swz(sm.kv, kvr, warp, lane);
+  uint4 kvr[kKvIters];
+  prefetch_kv<kWarps, kKvIters>(kvr, k_cache, pids, masks, 0, min(kBlockN, total_kv), kbs, kts, warp, lane);
+  store_kv_swz<kWarps, kKvIters>(sm.kv, kvr, warp, lane);
   __syncthreads();
 
   auto& scratch = sm.mt[m_tile];
@@ -232,7 +244,7 @@ grouped_sparse_page4_hmma_kernel(
     const bool m_act = ((any_mask & m_tok_mask) != 0u);
 
     if (cta_act) {
-      prefetch_kv6(kvr, v_cache, pids, masks, t0, vk, vbs, vts, warp, lane);
+      prefetch_kv<kWarps, kKvIters>(kvr, v_cache, pids, masks, t0, vk, vbs, vts, warp, lane);
     }
 
     if (m_act) {
@@ -300,8 +312,8 @@ grouped_sparse_page4_hmma_kernel(
         __half* my_p = scratch.pf.p;
 #pragma unroll
         for (int mb = 0; mb < 2; ++mb) {
-          const int t0_i = (m_tile * 16 + mb * 8 + lr0) / 6;
-          const int t1_i = (m_tile * 16 + mb * 8 + lr1) / 6;
+          const int t0_i = (m_tile * 16 + mb * 8 + lr0) / kHeadQ;
+          const int t1_i = (m_tile * 16 + mb * 8 + lr1) / kHeadQ;
           const float s00 = ((c0 < vk) && (m_lo & (1u << (t0_i * 4 + b_lo)))) ? sc[mb][0] * qk_scale : kNegInf;
           const float s01 = ((c0 + 1 < vk) && (m_lo & (1u << (t0_i * 4 + b_lo + 1)))) ? sc[mb][1] * qk_scale : kNegInf;
           const float s04 = ((c4 < vk) && (m_hi & (1u << (t0_i * 4 + b_hi)))) ? sc[mb][4] * qk_scale : kNegInf;
@@ -368,10 +380,10 @@ grouped_sparse_page4_hmma_kernel(
     const bool hn = (nxt < total_kv);
     if (cta_act) {
       __syncthreads();
-      store_kv6_swz(sm.kv, kvr, warp, lane);
+      store_kv_swz<kWarps, kKvIters>(sm.kv, kvr, warp, lane);
       __syncthreads();
       if (hn) {
-        prefetch_kv6(
+        prefetch_kv<kWarps, kKvIters>(
             kvr, k_cache, pids, masks, nxt, min(kBlockN, total_kv - nxt),
             kbs, kts, warp, lane);
       }
@@ -418,15 +430,15 @@ grouped_sparse_page4_hmma_kernel(
       }
       if (hn) {
         __syncthreads();
-        store_kv6_swz(sm.kv, kvr, warp, lane);
+        store_kv_swz<kWarps, kKvIters>(sm.kv, kvr, warp, lane);
         __syncthreads();
       }
     } else if (hn) {
-      prefetch_kv6(
+      prefetch_kv<kWarps, kKvIters>(
           kvr, k_cache, pids, masks, nxt, min(kBlockN, total_kv - nxt),
           kbs, kts, warp, lane);
       __syncthreads();
-      store_kv6_swz(sm.kv, kvr, warp, lane);
+      store_kv_swz<kWarps, kKvIters>(sm.kv, kvr, warp, lane);
       __syncthreads();
     }
   }
@@ -508,7 +520,8 @@ bool sm70_grouped_sparse_page4_hmma_supported(
       k_cache.scalar_type() != at::kHalf || v_cache.scalar_type() != at::kHalf) {
     return false;
   }
-  if (q.dim() != 3 || q.size(1) != 6 || q.size(2) != 256 || (q.size(0) % 8) != 0) {
+  if (q.dim() != 3 || (q.size(1) != 6 && q.size(1) != 4) || q.size(2) != 256 ||
+      (q.size(0) % 8) != 0) {
     return false;
   }
   if (k_cache.dim() != 4 || v_cache.dim() != 4 || k_cache.size(1) != 4 ||
@@ -538,7 +551,7 @@ bool sm70_grouped_sparse_page4_hmma_supported(
     return false;
   }
   if (block_table.scalar_type() != at::kInt || seq_lens.scalar_type() != at::kInt ||
-      lse.scalar_type() != at::kFloat || lse.numel() < q.size(0) * 6) {
+      lse.scalar_type() != at::kFloat || lse.numel() < q.size(0) * q.size(1)) {
     return false;
   }
   if (token_masks.element_size() != 4) {
@@ -555,44 +568,42 @@ bool sm70_grouped_sparse_page4_hmma_supported(
   return true;
 }
 
-at::Tensor sm70_grouped_sparse_page4_hmma_fwd(
+namespace {
+template <int kHeadQ>
+at::Tensor launch_grouped_sparse_page4_hmma(
     const at::Tensor& q,
     const at::Tensor& k_cache,
     const at::Tensor& v_cache,
-    std::optional<at::Tensor>& out_,
+    at::Tensor& out,
     const at::Tensor& block_table,
     const at::Tensor& token_masks,
     const at::Tensor& seq_lens,
     at::Tensor& lse,
-    float softmax_scale) {
-  c10::cuda::CUDAGuard device_guard(q.device());
-  at::Tensor out = out_.has_value() ? *out_ : at::empty_like(q);
-  const int num_groups = static_cast<int>(seq_lens.size(0));
-  if (num_groups <= 0) {
-    return out;
-  }
+    float softmax_scale,
+    int num_groups) {
   const int dev = q.get_device();
   auto stream = at::cuda::getCurrentCUDAStream(dev).stream();
-  constexpr size_t kSmemBytes = sizeof(sglang::sm70_grouped_qsa_hmma::Smem);
+  constexpr size_t kSmemBytes = sizeof(sglang::sm70_grouped_qsa_hmma::Smem<kHeadQ>);
+  constexpr int kThreads = ((8 * kHeadQ) / 16) * 64;
   static bool configured[16] = {false};
   if (dev >= 0 && dev < 16 && !configured[dev]) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &status);
     if (status == cudaStreamCaptureStatusNone) {
       cudaFuncSetAttribute(
-          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel,
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ>,
           cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(kSmemBytes));
       cudaFuncSetAttribute(
-          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel,
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           100);
       configured[dev] = true;
     }
   }
-  sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<<<
+  sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ><<<
       num_groups,
-      sglang::sm70_grouped_qsa_hmma::kThreads,
+      kThreads,
       kSmemBytes,
       stream>>>(
       reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
@@ -613,3 +624,40 @@ at::Tensor sm70_grouped_sparse_page4_hmma_fwd(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
+}  // namespace
+
+at::Tensor sm70_grouped_sparse_page4_hmma_fwd(
+    const at::Tensor& q,
+    const at::Tensor& k_cache,
+    const at::Tensor& v_cache,
+    std::optional<at::Tensor>& out_,
+    const at::Tensor& block_table,
+    const at::Tensor& token_masks,
+    const at::Tensor& seq_lens,
+    at::Tensor& lse,
+    float softmax_scale) {
+  c10::cuda::CUDAGuard device_guard(q.device());
+  at::Tensor out = out_.has_value() ? *out_ : at::empty_like(q);
+  const int num_groups = static_cast<int>(seq_lens.size(0));
+  if (num_groups <= 0) {
+    return out;
+  }
+  if (q.size(1) == 6) {
+    return launch_grouped_sparse_page4_hmma<6>(
+        q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
+        softmax_scale, num_groups);
+  }
+  return launch_grouped_sparse_page4_hmma<4>(
+      q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
+      softmax_scale, num_groups);
+}
+
+
+#ifdef SM70_GROUPED_QSA_HMMA_STANDALONE
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("supported", &sm70_grouped_sparse_page4_hmma_supported,
+        "Check if Volta SM70 hmma.884 grouped Page4 QSA supports these shapes");
+  m.def("fwd", &sm70_grouped_sparse_page4_hmma_fwd,
+        "Volta SM70 hmma.884 grouped Page4 sparse prefill attention (HQ=4 or HQ=6)");
+}
+#endif

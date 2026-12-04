@@ -485,27 +485,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         from sglang.jit_kernel.sm70_qwen_fusions import qkvzba, qkvzba_supported
 
         qkv_weight, ba_weight = self._sm70_input_proj_weights()
-        if (
+        _gdn_geom = (
             self.key_dim // self.attn_tp_size,
             self.value_dim // self.attn_tp_size,
             self.num_v_heads // self.attn_tp_size,
             self.head_k_dim,
             self.head_v_dim,
-        ) == (512, 1536, 12, 128, 128) and hidden_states.shape[0] <= 4 and qkvzba_supported(
+        )
+        if _gdn_geom in ((512, 1536, 12, 128, 128), (512, 1024, 8, 128, 128)) and hidden_states.shape[0] <= 4 and qkvzba_supported(
             hidden_states, qkv_weight, ba_weight
         ):
-            # Write the QKV, Z, B and A layouts directly. This avoids the four
-            # copies needed by the ratio-three GDN verification path.
+            # Write the QKV, Z, B and A layouts directly without intermediate copies.
             return qkvzba(hidden_states, qkv_weight, ba_weight)
 
         if (
-            (
-                self.key_dim // self.attn_tp_size,
-                self.value_dim // self.attn_tp_size,
-                self.num_v_heads // self.attn_tp_size,
-                self.head_k_dim,
-                self.head_v_dim,
-            ) == (512, 1536, 12, 128, 128)
+            _gdn_geom in ((512, 1536, 12, 128, 128), (512, 1024, 8, 128, 128))
             and qkv_weight is not None
             and ba_weight is not None
             and hidden_states.is_cuda
@@ -514,18 +508,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and hidden_states.dtype == torch.float16
             and qkv_weight.dtype == torch.float16
             and ba_weight.dtype == torch.float16
-            and qkv_weight.shape == (4096, 2560)
-            and ba_weight.shape == (24, 2560)
+            and (
+                (qkv_weight.shape == (4096, 2560) and ba_weight.shape == (24, 2560))
+                or (qkv_weight.shape == (3072, 2048) and ba_weight.shape == (16, 2048))
+            )
             and os.environ.get("SGLANG_SM70_MERGE_GDN_QKVZBA", "1") == "1"
             and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
         ):
+            n_qkvz = qkv_weight.shape[0]
             merged_w = getattr(self, "_sm70_merged_qkvzba_w", None)
             if merged_w is None or merged_w.device != qkv_weight.device:
-                # Share a single contiguous [4120, 2560] storage across both
-                # parameters (zero extra VRAM) so qkvz and ba run in one GEMM.
+                # Share a single contiguous storage across both parameters (zero extra VRAM)
+                # so qkvz and ba run in one GEMM.
                 merged_w = torch.cat((qkv_weight.data, ba_weight.data), dim=0).contiguous()
-                self.in_proj_qkvz.weight.data = merged_w[:4096]
-                self.in_proj_ba.weight.data = merged_w[4096:]
+                self.in_proj_qkvz.weight.data = merged_w[:n_qkvz]
+                self.in_proj_ba.weight.data = merged_w[n_qkvz:]
                 self._sm70_merged_qkvzba_w = merged_w
             from sglang.jit_kernel.sm70_hmma_gemm import (
                 gdn_qkvzba,

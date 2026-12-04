@@ -280,6 +280,52 @@ class QwenVLImageProcessor(SGLangBaseProcessor):
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
+        self._hf_processor_takes_input_ids = (
+            type(_processor).__name__ == "Qwen4VLProcessor"
+        )
+        if self._hf_processor_takes_input_ids:
+            import types
+
+            if not hasattr(_processor, "_process_images"):
+                def _qwen4_process_images(proc, images, **img_kwargs):
+                    image_inputs = proc.image_processor(images=images, **img_kwargs)
+                    image_repls = [
+                        proc.replace_image_token(image_inputs, idx, **img_kwargs)
+                        for idx in range(len(images))
+                    ]
+                    return image_inputs, image_repls
+
+                _processor._process_images = types.MethodType(
+                    _qwen4_process_images, _processor
+                )
+            if not hasattr(_processor, "_process_videos"):
+                def _qwen4_process_videos(proc, videos, **vid_kwargs):
+                    video_inputs = proc.video_processor(videos=videos, **vid_kwargs)
+                    video_repls = [
+                        proc.replace_video_token(video_inputs, idx, **vid_kwargs)
+                        for idx in range(len(videos))
+                    ]
+                    return video_inputs, video_repls
+
+                _processor._process_videos = types.MethodType(
+                    _qwen4_process_videos, _processor
+                )
+            if not hasattr(_processor, "create_mm_token_type_ids"):
+                def _qwen4_create_mm_token_type_ids(proc, input_ids):
+                    img_id = proc.image_token_id
+                    vid_id = proc.video_token_id
+                    return [
+                        [1 if t == img_id else (2 if t == vid_id else 0) for t in seq]
+                        for seq in input_ids
+                    ]
+
+                _processor.create_mm_token_type_ids = types.MethodType(
+                    _qwen4_create_mm_token_type_ids, _processor
+                )
+            if not hasattr(_processor, "unused_input_names"):
+                _processor.unused_input_names = ()
+            if not hasattr(_processor, "skip_tensor_conversion"):
+                _processor.skip_tensor_conversion = ()
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
         self.IM_TOKEN_ID = hf_config.image_token_id
@@ -706,13 +752,21 @@ class QwenVLImageProcessor(SGLangBaseProcessor):
             "qwen3_vl_moe",
             "qwen3_5",
             "qwen3_5_moe",
+            "qwen4_exp",
             "intern_s2_preview",
         ):
+            extra_proc_kwargs = {
+                "video_metadata": video_metadata,
+                "do_sample_frames": False,
+            }
+            if self._hf_processor_takes_input_ids and isinstance(
+                base_output.input_ids, list
+            ):
+                extra_proc_kwargs["input_ids"] = base_output.input_ids
             mm_items, input_ids, ret = self.process_and_combine_mm_data(
                 base_output,
                 self.mm_tokens,
-                video_metadata=video_metadata,
-                do_sample_frames=False,
+                **extra_proc_kwargs,
             )
         else:
             mm_items, input_ids, ret = self.process_and_combine_mm_data(

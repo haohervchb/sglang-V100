@@ -222,7 +222,7 @@ def sm70_cuda_qsa_decode(
     )
     if (
         1 <= batch <= 256
-        and heads == 6
+        and heads in (4, 6)
         and dim == 256
         and max_splits <= 160
         and torch.cuda.get_device_capability(q.device) == (7, 0)

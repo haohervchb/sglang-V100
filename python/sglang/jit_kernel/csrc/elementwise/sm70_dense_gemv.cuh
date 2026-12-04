@@ -10,7 +10,7 @@ namespace sglang::sm70_dense_gemv {
 template <int THREADS, int LANES, int VEC, bool DUAL = false>
 __global__ void gemv_kernel(const half* __restrict__ x,
                             const half* __restrict__ w, half* __restrict__ out,
-                            int N, int K, const half* tail) {
+                            int N, int K, const half* tail, int split_n = 4096) {
   // A warp (or fixed subgroup) owns each output row; contiguous vector
   // loads amortize address/FP16-conversion work across independent
   // accumulators.
@@ -20,7 +20,7 @@ __global__ void gemv_kernel(const half* __restrict__ x,
   if (row < N) {
     const half* row_weight = w + row * K;
     if constexpr (DUAL) {
-      if (row >= 4096) row_weight = tail + (row - 4096) * K;
+      if (row >= split_n) row_weight = tail + (row - split_n) * K;
     }
     for (int k = lane * VEC; k < K; k += LANES * VEC) {
       if constexpr (VEC == 8) {
@@ -79,7 +79,7 @@ void gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w,
       gemv_kernel<THREADS, LANES, VEC>, static_cast<const half*>(x.data_ptr()),
       static_cast<const half*>(w.data_ptr()),
       static_cast<half*>(out.data_ptr()), int(N.unwrap()), int(K.unwrap()),
-      static_cast<const half*>(nullptr));
+      static_cast<const half*>(nullptr), 0);
 }
 
 inline void qkv_ba(tvm::ffi::TensorView x, tvm::ffi::TensorView weight,
@@ -87,21 +87,29 @@ inline void qkv_ba(tvm::ffi::TensorView x, tvm::ffi::TensorView weight,
   using namespace host;
   auto dev = SymbolicDevice{};
   dev.set_options<kDLCUDA>();
-  TensorMatcher({1, 2560}).with_dtype<half>().with_device(dev).verify(x);
-  TensorMatcher({4096, 2560})
+  auto K = SymbolicSize{};
+  auto N0 = SymbolicSize{};
+  auto N1 = SymbolicSize{};
+  TensorMatcher({1, K}).with_dtype<half>().with_device(dev).verify(x);
+  TensorMatcher({N0, K})
       .with_dtype<half>()
       .with_device(dev)
       .verify(weight);
-  TensorMatcher({24, 2560}).with_dtype<half>().with_device(dev).verify(tail);
-  TensorMatcher({1, 4120}).with_dtype<half>().with_device(dev).verify(out);
+  TensorMatcher({N1, K}).with_dtype<half>().with_device(dev).verify(tail);
+  const int k = int(K.unwrap());
+  const int n0 = int(N0.unwrap());
+  const int n1 = int(N1.unwrap());
+  const int n_tot = n0 + n1;
+  TensorMatcher({1, n_tot}).with_dtype<half>().with_device(dev).verify(out);
+  RuntimeCheck(k > 0 && k % 8 == 0, "Invalid GEMV K dimension");
   RuntimeCheck(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
                    reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0 &&
                    reinterpret_cast<uintptr_t>(tail.data_ptr()) % 16 == 0,
                "GEMV operands must be 16-byte aligned");
-  LaunchKernel(1030, 64, dev.unwrap())(
+  LaunchKernel((n_tot + 3) / 4, 64, dev.unwrap())(
       gemv_kernel<64, 16, 8, true>, static_cast<const half*>(x.data_ptr()),
       static_cast<const half*>(weight.data_ptr()),
-      static_cast<half*>(out.data_ptr()), 4120, 2560,
-      static_cast<const half*>(tail.data_ptr()));
+      static_cast<half*>(out.data_ptr()), n_tot, k,
+      static_cast<const half*>(tail.data_ptr()), n0);
 }
 }  // namespace sglang::sm70_dense_gemv

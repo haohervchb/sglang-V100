@@ -20,6 +20,7 @@
 #include <torch/extension.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace sm70_longctx {
 
@@ -28,7 +29,6 @@ constexpr int kBlockN = 32;          // tokens per tile (smem-bounded)
 constexpr int kDim = 256;
 constexpr int kPairsPerLane = (kDim / 2) / 32;  // half2 pairs per lane (4)
 constexpr int kAccPerLane = 2 * kPairsPerLane;  // fp32 accumulators per lane
-constexpr int kGroup = 6;            // heads / kv_heads (TP4 GQA layout)
 constexpr int kPageSize = 16;        // KV cache tokens per page
 constexpr int kKVStride = 264;       // padded smem row stride (half units)
 constexpr int kSmemKV = kBlockN * kKVStride;  // halves per K or V tile
@@ -41,12 +41,6 @@ constexpr int kIndexerDim = 128;
 constexpr int kIndexerPageSize = 4;
 constexpr int kIndexerKeysPerWarp = 8;
 constexpr int kIndexerKeysPerBlock = kIndexerWarps * kIndexerKeysPerWarp;
-
-// smem (bytes): ks + vs (fp16 tiles) + qs + scores (fp32) + probs (fp16)
-constexpr int kSmemBytes = 2 * kSmemKV * sizeof(__half) +
-                           kGroup * kDim * sizeof(__half) +
-                           kGroup * kBlockN * sizeof(float) +
-                           kGroup * kBlockN * sizeof(__half);
 
 __device__ __forceinline__ void e5m2_to_fp16_16(const uint4 raw, half* dst) {
   // E5M2 shares sign/exponent bit positions with FP16: each byte shifted left
@@ -119,6 +113,7 @@ __device__ __forceinline__ void load_kv_tile(const KV* __restrict__ k_cache,
   }
 }
 
+template <int kGroup>
 __global__ void __launch_bounds__(kThreads, 1)
 decode_partial_kernel(const __half* __restrict__ q,
                       const uint8_t* __restrict__ k_cache,
@@ -342,11 +337,11 @@ decode_partial_kernel(const __half* __restrict__ q,
   }
 }
 
-// Split-KV QSA decode for the TP4 H6/Hkv1/D256 layout.  Unlike the generic
-// fallback, this resolves the selected logical positions while loading the
-// cache and keeps K/V shared by all six query heads.  No FP16 compact-KV
+// Split-KV QSA decode for the TP4 H4/H6 + Hkv1 + D256 layouts.  Unlike the
+// generic fallback, this resolves the selected logical positions while loading
+// the cache and keeps K/V shared by all query heads.  No FP16 compact-KV
 // scratch is written or read.
-template <typename KV>
+template <typename KV, int kGroup>
 __global__ void __launch_bounds__(kThreads, 1)
 qsa_decode_partial_kernel(
     const __half* __restrict__ q, const KV* __restrict__ k_cache,
@@ -613,7 +608,7 @@ qsa_indexer_decode_kernel(
 // logical QSA indices are resolved through req_to_token in the load phase;
 // this avoids materializing and converting the entire accumulated context on
 // every 8K serving chunk.
-template <typename KV>
+template <typename KV, int kGroup>
 __global__ void __launch_bounds__(kThreads, 1)
 qsa_prefill_kernel(const __half* __restrict__ q,
                    const KV* __restrict__ k_cache,
@@ -799,9 +794,10 @@ void sm70_longctx_decode(torch::Tensor q, torch::Tensor k_cache,
   const int heads_kv = k_cache.size(2);
   const int dim = q.size(2);
   const int batch = q.size(0);
-  TORCH_CHECK(heads_kv >= 1 && heads == heads_kv * kGroup && dim == kDim,
-              "sm70_longctx expects H6/D256 GQA with a full KV-head split "
-              "(TP1 Hkv4, TP2 Hkv2, TP4 Hkv1)");
+  const int group = heads_kv > 0 ? heads / heads_kv : 0;
+  TORCH_CHECK(heads_kv >= 1 && (group == 4 || group == 6) &&
+                  heads == heads_kv * group && dim == kDim,
+              "sm70_longctx expects G4 or G6 / D256 GQA with a full KV-head split");
   TORCH_CHECK(k_cache.scalar_type() == torch::kUInt8 &&
                   v_cache.scalar_type() == torch::kUInt8,
               "sm70_longctx expects E5M2 byte KV cache");
@@ -811,14 +807,25 @@ void sm70_longctx_decode(torch::Tensor q, torch::Tensor k_cache,
   const int* page_ptr = page_table.numel() > 0 ? page_table.data_ptr<int>()
                                                : nullptr;
   const int max_blocks = page_table.numel() > 0 ? (int)page_table.size(1) : 0;
-  decode_partial_kernel<<<grid, sm70_longctx::kThreads, 0, stream>>>(
-      reinterpret_cast<const __half*>(q.data_ptr()),
-      reinterpret_cast<const uint8_t*>(k_cache.data_ptr()),
-      reinterpret_cast<const uint8_t*>(v_cache.data_ptr()), page_ptr,
-      seq_lens.data_ptr<int>(), (int)max_splits, (int)min_tokens_per_split,
-      max_blocks, (float)(softmax_scale * k_scale), (float)v_scale,
-      reinterpret_cast<__half*>(partial_o.data_ptr()),
-      partial_lse.data_ptr<float>());
+  if (group == 6) {
+    decode_partial_kernel<6><<<grid, sm70_longctx::kThreads, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const uint8_t*>(k_cache.data_ptr()),
+        reinterpret_cast<const uint8_t*>(v_cache.data_ptr()), page_ptr,
+        seq_lens.data_ptr<int>(), (int)max_splits, (int)min_tokens_per_split,
+        max_blocks, (float)(softmax_scale * k_scale), (float)v_scale,
+        reinterpret_cast<__half*>(partial_o.data_ptr()),
+        partial_lse.data_ptr<float>());
+  } else {
+    decode_partial_kernel<4><<<grid, sm70_longctx::kThreads, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const uint8_t*>(k_cache.data_ptr()),
+        reinterpret_cast<const uint8_t*>(v_cache.data_ptr()), page_ptr,
+        seq_lens.data_ptr<int>(), (int)max_splits, (int)min_tokens_per_split,
+        max_blocks, (float)(softmax_scale * k_scale), (float)v_scale,
+        reinterpret_cast<__half*>(partial_o.data_ptr()),
+        partial_lse.data_ptr<float>());
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -830,9 +837,10 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
                      torch::Tensor partial_o, torch::Tensor partial_lse) {
   using namespace sm70_longctx;
   c10::cuda::CUDAGuard guard(q.device());
+  const int heads = q.dim() == 3 ? static_cast<int>(q.size(1)) : 0;
   TORCH_CHECK(q.scalar_type() == torch::kHalf && q.dim() == 3 &&
-                  q.size(1) == kGroup && q.size(2) == kDim,
-              "sm70_qsa_decode expects FP16 Q [batch,6,256]");
+                  (heads == 4 || heads == 6) && q.size(2) == kDim,
+              "sm70_qsa_decode expects FP16 Q [batch,4|6,256]");
   const bool is_e5m2 = k_cache.scalar_type() == torch::kUInt8;
   const bool is_fp16 = k_cache.scalar_type() == torch::kHalf;
   TORCH_CHECK((is_e5m2 || is_fp16) &&
@@ -855,37 +863,45 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   TORCH_CHECK(partial_o.scalar_type() == torch::kHalf &&
                   partial_o.dim() == 4 && partial_o.size(0) == q.size(0) &&
                   partial_o.size(1) == max_splits &&
-                  partial_o.size(2) == kGroup && partial_o.size(3) == kDim,
+                  partial_o.size(2) == heads && partial_o.size(3) == kDim,
               "sm70_qsa_decode partial output has the wrong shape");
   TORCH_CHECK(partial_lse.scalar_type() == torch::kFloat &&
                   partial_lse.dim() == 3 &&
                   partial_lse.size(0) == q.size(0) &&
                   partial_lse.size(1) == max_splits &&
-                  partial_lse.size(2) == kGroup,
+                  partial_lse.size(2) == heads,
               "sm70_qsa_decode partial LSE has the wrong shape");
   auto stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(1, (unsigned int)max_splits, (unsigned int)q.size(0));
-  if (is_e5m2) {
-    qsa_decode_partial_kernel<uint8_t><<<grid, kThreads, 0, stream>>>(
-        reinterpret_cast<const __half*>(q.data_ptr()),
-        k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
-        req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
-        indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-        (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
-        (int)min_tokens_per_split, (float)softmax_scale,
-        reinterpret_cast<__half*>(partial_o.data_ptr()),
-        partial_lse.data_ptr<float>());
+  auto launch = [&](auto group_tag) {
+    constexpr int kG = decltype(group_tag)::value;
+    if (is_e5m2) {
+      qsa_decode_partial_kernel<uint8_t, kG><<<grid, kThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          (int)min_tokens_per_split, (float)softmax_scale,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    } else {
+      qsa_decode_partial_kernel<__half, kG><<<grid, kThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(k_cache.data_ptr()),
+          reinterpret_cast<const __half*>(v_cache.data_ptr()),
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          (int)min_tokens_per_split, (float)softmax_scale,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    }
+  };
+  if (heads == 6) {
+    launch(std::integral_constant<int, 6>{});
   } else {
-    qsa_decode_partial_kernel<__half><<<grid, kThreads, 0, stream>>>(
-        reinterpret_cast<const __half*>(q.data_ptr()),
-        reinterpret_cast<const __half*>(k_cache.data_ptr()),
-        reinterpret_cast<const __half*>(v_cache.data_ptr()),
-        req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
-        indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-        (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
-        (int)min_tokens_per_split, (float)softmax_scale,
-        reinterpret_cast<__half*>(partial_o.data_ptr()),
-        partial_lse.data_ptr<float>());
+    launch(std::integral_constant<int, 4>{});
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -940,9 +956,10 @@ void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
                       torch::Tensor output) {
   using namespace sm70_longctx;
   c10::cuda::CUDAGuard guard(q.device());
+  const int heads = q.dim() == 3 ? static_cast<int>(q.size(1)) : 0;
   TORCH_CHECK(q.scalar_type() == torch::kHalf && q.dim() == 3 &&
-                  q.size(1) == kGroup && q.size(2) == kDim,
-              "sm70_qsa_prefill expects FP16 Q [tokens,6,256]");
+                  (heads == 4 || heads == 6) && q.size(2) == kDim,
+              "sm70_qsa_prefill expects FP16 Q [tokens,4|6,256]");
   const bool is_e5m2 = k_cache.scalar_type() == torch::kUInt8;
   TORCH_CHECK((is_e5m2 || k_cache.scalar_type() == torch::kHalf) &&
                   v_cache.scalar_type() == k_cache.scalar_type() &&
@@ -962,23 +979,31 @@ void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
                   output.sizes() == q.sizes(),
               "sm70_qsa_prefill output must match Q");
   auto stream = at::cuda::getCurrentCUDAStream();
-  if (is_e5m2) {
-    qsa_prefill_kernel<uint8_t><<<q.size(0), kThreads, 0, stream>>>(
-        reinterpret_cast<const __half*>(q.data_ptr()),
-        k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
-        req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
-        indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-        (int)req_to_token.size(1), (int)indices.size(1),
-        (float)softmax_scale, reinterpret_cast<__half*>(output.data_ptr()));
+  auto launch = [&](auto group_tag) {
+    constexpr int kG = decltype(group_tag)::value;
+    if (is_e5m2) {
+      qsa_prefill_kernel<uint8_t, kG><<<q.size(0), kThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          (int)req_to_token.size(1), (int)indices.size(1),
+          (float)softmax_scale, reinterpret_cast<__half*>(output.data_ptr()));
+    } else {
+      qsa_prefill_kernel<__half, kG><<<q.size(0), kThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(k_cache.data_ptr()),
+          reinterpret_cast<const __half*>(v_cache.data_ptr()),
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          (int)req_to_token.size(1), (int)indices.size(1),
+          (float)softmax_scale, reinterpret_cast<__half*>(output.data_ptr()));
+    }
+  };
+  if (heads == 6) {
+    launch(std::integral_constant<int, 6>{});
   } else {
-    qsa_prefill_kernel<__half><<<q.size(0), kThreads, 0, stream>>>(
-        reinterpret_cast<const __half*>(q.data_ptr()),
-        reinterpret_cast<const __half*>(k_cache.data_ptr()),
-        reinterpret_cast<const __half*>(v_cache.data_ptr()),
-        req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
-        indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-        (int)req_to_token.size(1), (int)indices.size(1),
-        (float)softmax_scale, reinterpret_cast<__half*>(output.data_ptr()));
+    launch(std::integral_constant<int, 4>{});
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

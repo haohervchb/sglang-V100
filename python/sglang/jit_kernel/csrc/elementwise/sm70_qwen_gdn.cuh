@@ -8,7 +8,7 @@
 
 #include <cuda_fp16.h>
 namespace sglang::sm70_qwen_gdn {
-template <int M, int NT, int L, int V>
+template <int M, int NT, int L, int V, int K = 2560, int N_QKV = 2560, int N_Z = 1536, int N_BA = 12>
 __global__ void kernel(
     const half* __restrict__ x,
     const half* __restrict__ w,
@@ -17,11 +17,12 @@ __global__ void kernel(
     half* __restrict__ z,
     half* __restrict__ b,
     half* __restrict__ a) {
-  constexpr int N = 4120, K = 2560;
+  constexpr int N_QKVZ = N_QKV + N_Z;
+  constexpr int N = N_QKVZ + 2 * N_BA;
   int row = blockIdx.x * (NT / L) + threadIdx.x / L, lane = threadIdx.x % L;
   float acc[M][V] = {};
   if (row < N) {
-    const half* wr = row < 4096 ? w + row * K : tail + (row - 4096) * K;
+    const half* wr = row < N_QKVZ ? w + row * K : tail + (row - N_QKVZ) * K;
     for (int k = lane * V; k < K; k += L * V) {
       int4 v = *reinterpret_cast<const int4*>(wr + k);
       const half* hw = reinterpret_cast<const half*>(&v);
@@ -46,18 +47,18 @@ __global__ void kernel(
       sum += __shfl_down_sync(0xffffffff, sum, d, L);
     if (row < N && lane == 0) {
       half value = __float2half_rn(sum);
-      if (row < 2560)
-        qkv[m * 2560 + row] = value;
-      else if (row < 4096)
-        z[m * 1536 + row - 2560] = value;
-      else if (row < 4108)
-        b[m * 12 + row - 4096] = value;
+      if (row < N_QKV)
+        qkv[m * N_QKV + row] = value;
+      else if (row < N_QKVZ)
+        z[m * N_Z + row - N_QKV] = value;
+      else if (row < N_QKVZ + N_BA)
+        b[m * N_BA + row - N_QKVZ] = value;
       else
-        a[m * 12 + row - 4108] = value;
+        a[m * N_BA + row - (N_QKVZ + N_BA)] = value;
     }
   }
 }
-template <int M, int NT>
+template <int M, int NT, int K = 2560, int N_QKV = 2560, int N_Z = 1536, int N_BA = 12>
 void run(
     tvm::ffi::TensorView x,
     tvm::ffi::TensorView w,
@@ -67,20 +68,23 @@ void run(
     tvm::ffi::TensorView b,
     tvm::ffi::TensorView a) {
   static_assert(M == 2 || M == 4 || M == 8);
+  constexpr int N_QKVZ = N_QKV + N_Z;
+  constexpr int N = N_QKVZ + 2 * N_BA;
   using namespace host;
   auto dev = SymbolicDevice{};
   dev.set_options<kDLCUDA>();
-  TensorMatcher({M, 2560}).with_dtype<half>().with_device(dev).verify(x).verify(qkv);
-  TensorMatcher({4096, 2560}).with_dtype<half>().with_device(dev).verify(w);
-  TensorMatcher({24, 2560}).with_dtype<half>().with_device(dev).verify(t);
-  TensorMatcher({M, 1536}).with_dtype<half>().with_device(dev).verify(z);
-  TensorMatcher({M, 12}).with_dtype<half>().with_device(dev).verify(b).verify(a);
+  TensorMatcher({M, K}).with_dtype<half>().with_device(dev).verify(x);
+  TensorMatcher({M, N_QKV}).with_dtype<half>().with_device(dev).verify(qkv);
+  TensorMatcher({N_QKVZ, K}).with_dtype<half>().with_device(dev).verify(w);
+  TensorMatcher({2 * N_BA, K}).with_dtype<half>().with_device(dev).verify(t);
+  TensorMatcher({M, N_Z}).with_dtype<half>().with_device(dev).verify(z);
+  TensorMatcher({M, N_BA}).with_dtype<half>().with_device(dev).verify(b).verify(a);
   RuntimeCheck(
       reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0 &&
           reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
       "Projection operands must be 16-byte aligned");
-  LaunchKernel((4120 + NT / 32 - 1) / (NT / 32), NT, dev.unwrap())(
-      kernel<M, NT, 32, 8>,
+  LaunchKernel((N + NT / 32 - 1) / (NT / 32), NT, dev.unwrap())(
+      kernel<M, NT, 32, 8, K, N_QKV, N_Z, N_BA>,
       static_cast<const half*>(x.data_ptr()),
       static_cast<const half*>(w.data_ptr()),
       static_cast<const half*>(t.data_ptr()),

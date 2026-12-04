@@ -251,10 +251,11 @@ class GatedResidual(HyperConnectionBase):
             or os.environ.get("SGLANG_SM70_BRANCH_HC", "1") != "1"
             or not nv2.is_initialized()
             or self.hc_count != 4
-            or self.hidden_size != 2560
-            or self.config.hc_lowrank != 320
+            or (self.hidden_size, self.config.hc_lowrank) not in ((2560, 320), (2048, 256))
         ):
             return False
+        h = self.hidden_size
+        d = self.config.hc_lowrank
         w_down = getattr(self, "input_mix_weight_down", None)
         w_up = getattr(self, "input_mix_weight_up", None)
         if (
@@ -263,24 +264,24 @@ class GatedResidual(HyperConnectionBase):
             or w_down.weight.dtype != torch.float16
             or w_up.weight.dtype != torch.float16
             or not w_down.weight.is_cuda
-            or w_down.weight.shape != (320, 10240)
-            or w_up.weight.shape != (10240, 320)
+            or w_down.weight.shape != (d, 4 * h)
+            or w_up.weight.shape != (4 * h, d)
         ):
             return False
 
         rank = nv2._NV2_RANK
         dev = w_down.weight.device
-        c0 = rank * 2560
-        c1 = c0 + 2560
+        c0 = rank * h
+        c1 = c0 + h
 
         w_up_r = w_up.weight.data[c0:c1, :].contiguous()
         gamma_r = self.hc_norm.weight.data[c0:c1].contiguous()
         if hasattr(self, "block_inject_weight") and self.block_inject_weight is not None:
-            dg = torch.zeros((328, 2560), dtype=torch.float16, device=dev)
-            dg[:320].copy_(w_down.weight.data[:, c0:c1])
-            dg[320:324].copy_(self.block_inject_weight.weight.data[:, c0:c1])
+            dg = torch.zeros((d + 8, h), dtype=torch.float16, device=dev)
+            dg[:d].copy_(w_down.weight.data[:, c0:c1])
+            dg[d : d + 4].copy_(self.block_inject_weight.weight.data[:, c0:c1])
             self._branch_w_down_gate_r = nn.Parameter(dg, requires_grad=False)
-            self._branch_w_down_r = self._branch_w_down_gate_r[:320]
+            self._branch_w_down_r = self._branch_w_down_gate_r[:d]
         else:
             w_down_r = w_down.weight.data[:, c0:c1].contiguous()
             self._branch_w_down_gate_r = nn.Parameter(w_down_r, requires_grad=False)
@@ -289,7 +290,7 @@ class GatedResidual(HyperConnectionBase):
         self._branch_w_up_r = nn.Parameter(w_up_r, requires_grad=False)
         self.register_buffer("_branch_gamma_r", gamma_r)
 
-        # Free full replicated FP16 weights (~915 MB/GPU saved across 93 post-PLE HC blocks!)
+        # Free full replicated FP16 weights across post-PLE HC blocks
         w_down.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
         w_up.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
         self._sm70_branch_sharded = True
@@ -303,9 +304,10 @@ class GatedResidual(HyperConnectionBase):
         if m == 0:
             return res_r.new_empty((0, self.hidden_size), dtype=self.params_dtype), (res_r, None)
         need_gate = hasattr(self, "block_inject_weight") and self.block_inject_weight is not None
+        hc_lowrank = self.config.hc_lowrank
         if m <= 4:
             down_silu, gate_r = nv2.branch_hc_down_gate_gemv_push_ar_f16(
-                normed_r, self._branch_w_down_gate_r, need_gate
+                normed_r, self._branch_w_down_gate_r, need_gate, hc_lowrank=hc_lowrank
             )
             mixed = nv2.branch_hc_up_mul_push_ar_gemv_f16(
                 down_silu, self._branch_w_up_r, normed_r
@@ -315,7 +317,9 @@ class GatedResidual(HyperConnectionBase):
                 dg_part = hmma.linear(normed_r, self._branch_w_down_gate_r)
             else:
                 dg_part = F.linear(normed_r, self._branch_w_down_gate_r)
-            down_silu, gate_r = nv2.push_ar_hc_down_gate_f16(dg_part, need_gate)
+            down_silu, gate_r = nv2.push_ar_hc_down_gate_f16(
+                dg_part, need_gate, hc_lowrank=hc_lowrank
+            )
             if m <= 64 and hmma.supported(down_silu, self._branch_w_up_r):
                 up_r = hmma.linear(down_silu, self._branch_w_up_r)
             else:

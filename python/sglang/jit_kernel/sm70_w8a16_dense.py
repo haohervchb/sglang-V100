@@ -95,12 +95,28 @@ def _load_ext():
     if _EXT_FAILED:
         return None
     src = Path(__file__).resolve().parent / "csrc" / "sm70_w8a16_dense.cu"
-    build_dir = Path(
-        os.environ.get(
-            "SGLANG_SM70_W8A16_BUILD_DIR",
-            os.path.expanduser("~/.cache/sglang-v100/sm70_w8a16_dense"),
-        )
-    )
+    env_dir = os.environ.get("SGLANG_SM70_W8A16_BUILD_DIR")
+    if env_dir:
+        build_dir = Path(env_dir)
+    elif Path("/opt/sglang-v100-prebuilt/w8a16").is_dir():
+        build_dir = Path("/opt/sglang-v100-prebuilt/w8a16")
+    else:
+        import tempfile
+        home_cache = Path(os.path.expanduser("~/.cache/sglang-v100/sm70_w8a16_dense"))
+        try:
+            home_cache.mkdir(parents=True, exist_ok=True)
+            build_dir = home_cache if os.access(home_cache, os.W_OK) else Path(tempfile.gettempdir()) / "sglang-v100-cache" / "sm70_w8a16_dense"
+        except OSError:
+            build_dir = Path(tempfile.gettempdir()) / "sglang-v100-cache" / "sm70_w8a16_dense"
+    so_path = build_dir / "sm70_w8a16_dense_ops.so"
+    if so_path.is_file() and (not src.is_file() or so_path.stat().st_mtime >= src.stat().st_mtime):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sm70_w8a16_dense_ops", str(so_path))
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _EXT = mod
+            return _EXT
     build_dir.mkdir(parents=True, exist_ok=True)
     lock_path = build_dir / ".build.lock"
     try:

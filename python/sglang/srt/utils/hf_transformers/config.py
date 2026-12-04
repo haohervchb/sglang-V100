@@ -24,6 +24,11 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    normalize_qwen4_config_dict,
+)
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, lru_cache_frozenset
 
@@ -71,6 +76,18 @@ def _try_load_laguna_config(model, revision: Optional[str], **kwargs):
     )
 
 
+def _try_load_qwen4_config(model, revision: Optional[str], **kwargs):
+    config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
+        model, revision=revision, **kwargs
+    )
+    normalized = normalize_qwen4_config_dict(config_dict)
+    if normalized is None:
+        return None
+    config = Qwen4ExpConfig.from_dict(normalized, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
 @register_model_config_parser("hf")
 class HfModelConfigParser(ModelConfigParserBase):
     def parse(
@@ -81,6 +98,10 @@ class HfModelConfigParser(ModelConfigParserBase):
         **kwargs,
     ):
         config = _try_load_laguna_config(model, revision, **kwargs)
+        _loaded_qwen4_normalized = False
+        if config is None:
+            config = _try_load_qwen4_config(model, revision, **kwargs)
+            _loaded_qwen4_normalized = config is not None
         if config is None:
             config = AutoConfig.from_pretrained(
                 model,
@@ -133,7 +154,7 @@ class HfModelConfigParser(ModelConfigParserBase):
             _set_architectures(config, "DeepseekOCRForCausalLM")
             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
             _apply_deepseek_ocr_overrides(config, model)
-        elif config.model_type in _CONFIG_REGISTRY:
+        elif not _loaded_qwen4_normalized and config.model_type in _CONFIG_REGISTRY:
             model_type = config.model_type
             if model_type == "deepseek_vl_v2" and is_ocr:
                 model_type = "deepseek-ocr"

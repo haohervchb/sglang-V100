@@ -506,23 +506,27 @@ void run_hc_up_reduce(tvm::ffi::TensorView down_act, tvm::ffi::TensorView x_norm
 }
 
 
-// Direct-split GDN QKVZBA store helper for N=4120 = [QKV(2560), Z(1536), B(12), A(12)]
+// Direct-split GDN QKVZBA store helper:
+//   N = N_QKV + N_Z + 2 * N_BA = [QKV(N_QKV), Z(N_Z), B(N_BA), A(N_BA)]
+template <int N_QKV, int N_Z, int N_BA>
 __device__ __forceinline__ void store_gdn_qkvzba(
     int row, int col, half val,
     half* __restrict__ qkv, half* __restrict__ z,
     half* __restrict__ b, half* __restrict__ a) {
-  if (col < 2560) {
-    qkv[(size_t)row * 2560 + col] = val;
-  } else if (col < 4096) {
-    z[(size_t)row * 1536 + (col - 2560)] = val;
-  } else if (col < 4108) {
-    b[(size_t)row * 12 + (col - 4096)] = val;
+  constexpr int N_QKVZ = N_QKV + N_Z;
+  if (col < N_QKV) {
+    qkv[(size_t)row * N_QKV + col] = val;
+  } else if (col < N_QKVZ) {
+    z[(size_t)row * N_Z + (col - N_QKV)] = val;
+  } else if (col < N_QKVZ + N_BA) {
+    b[(size_t)row * N_BA + (col - N_QKVZ)] = val;
   } else {
-    a[(size_t)row * 12 + (col - 4108)] = val;
+    a[(size_t)row * N_BA + (col - (N_QKVZ + N_BA))] = val;
   }
 }
 
-template <int MB, int WARPS_N, int WARPS_K, int K_TILE, int SPLIT_K_CTA>
+template <int MB, int WARPS_N, int WARPS_K, int K_TILE, int SPLIT_K_CTA,
+          int K_DIM = 2560, int N_QKV = 2560, int N_Z = 1536, int N_BA = 12>
 __global__ void __launch_bounds__(WARPS_N * WARPS_K * 32)
 gdn_qkvzba_gemm_kernel(
     const half* __restrict__ X,
@@ -534,8 +538,8 @@ gdn_qkvzba_gemm_kernel(
     float* __restrict__ partials,
     int* __restrict__ counters,
     int M) {
-  constexpr int N = 4120;
-  constexpr int K = 2560;
+  constexpr int N = N_QKV + N_Z + 2 * N_BA;
+  constexpr int K = K_DIM;
   constexpr int M_TILE = MB * 8;
   constexpr int N_TILE = WARPS_N * 32;
   constexpr int K_PAD  = K_TILE + 8;
@@ -697,7 +701,7 @@ gdn_qkvzba_gemm_kernel(
       const int row = m_base + (e / N_TILE);
       const int col = n_base + (e % N_TILE);
       if (row < M && col < N) {
-        store_gdn_qkvzba(row, col, __float2half_rn(acc), qkv, z, b, a);
+        store_gdn_qkvzba<N_QKV, N_Z, N_BA>(row, col, __float2half_rn(acc), qkv, z, b, a);
       }
     }
   } else {
@@ -727,14 +731,15 @@ gdn_qkvzba_gemm_kernel(
         const int row = m_base + (e / N_TILE);
         const int col = n_base + (e % N_TILE);
         if (row < M && col < N) {
-          store_gdn_qkvzba(row, col, __float2half_rn(acc), qkv, z, b, a);
+          store_gdn_qkvzba<N_QKV, N_Z, N_BA>(row, col, __float2half_rn(acc), qkv, z, b, a);
         }
       }
     }
   }
 }
 
-// Single-launch vectorized split of [M, 4120] -> qkv[M,2560], z[M,1536], b[M,12], a[M,12] for M > 64 (prefill).
+// Single-launch vectorized split of [M, N_QKV+N_Z+2*N_BA] -> qkv, z, b, a for M > 64 (prefill).
+template <int N_QKV, int N_Z, int N_BA>
 __global__ void split_gdn_qkvzba_kernel(
     const half* __restrict__ merged,
     half* __restrict__ qkv,
@@ -742,29 +747,33 @@ __global__ void split_gdn_qkvzba_kernel(
     half* __restrict__ b,
     half* __restrict__ a,
     int M) {
+  constexpr int N_QKVZ = N_QKV + N_Z;
+  constexpr int N_TOT = N_QKVZ + 2 * N_BA;
+  constexpr int VECS_TOT = N_QKVZ / 8;
+  constexpr int VECS_QKV = N_QKV / 8;
   const int row = blockIdx.x;
   if (row >= M) return;
-  const half* src = merged + (size_t)row * 4120;
-  // 512 int4 vectors = 4096 halfs = 2560 (320 vecs) + 1536 (192 vecs)
-  for (int v = threadIdx.x; v < 512; v += blockDim.x) {
+  const half* src = merged + (size_t)row * N_TOT;
+  for (int v = threadIdx.x; v < VECS_TOT; v += blockDim.x) {
     int4 val = reinterpret_cast<const int4*>(src)[v];
-    if (v < 320) {
-      reinterpret_cast<int4*>(qkv + (size_t)row * 2560)[v] = val;
+    if (v < VECS_QKV) {
+      reinterpret_cast<int4*>(qkv + (size_t)row * N_QKV)[v] = val;
     } else {
-      reinterpret_cast<int4*>(z + (size_t)row * 1536)[v - 320] = val;
+      reinterpret_cast<int4*>(z + (size_t)row * N_Z)[v - VECS_QKV] = val;
     }
   }
-  if (threadIdx.x < 24) {
-    half val = src[4096 + threadIdx.x];
-    if (threadIdx.x < 12) {
-      b[(size_t)row * 12 + threadIdx.x] = val;
+  if (threadIdx.x < 2 * N_BA) {
+    half val = src[N_QKVZ + threadIdx.x];
+    if (threadIdx.x < N_BA) {
+      b[(size_t)row * N_BA + threadIdx.x] = val;
     } else {
-      a[(size_t)row * 12 + (threadIdx.x - 12)] = val;
+      a[(size_t)row * N_BA + (threadIdx.x - N_BA)] = val;
     }
   }
 }
 
-template <int MB, int WN, int WK, int KT, int SK>
+template <int MB, int WN, int WK, int KT, int SK,
+          int K_DIM = 2560, int N_QKV = 2560, int N_Z = 1536, int N_BA = 12>
 void run_gdn_qkvzba(
     tvm::ffi::TensorView x, tvm::ffi::TensorView w,
     tvm::ffi::TensorView qkv, tvm::ffi::TensorView z,
@@ -774,17 +783,19 @@ void run_gdn_qkvzba(
   auto dev = SymbolicDevice{};
   dev.set_options<kDLCUDA>();
   auto M = SymbolicSize{};
-  TensorMatcher({M, 2560}).with_dtype<half>().with_device(dev).verify(x).verify(qkv);
-  TensorMatcher({4120, 2560}).with_dtype<half>().with_device(dev).verify(w);
-  TensorMatcher({M, 1536}).with_dtype<half>().with_device(dev).verify(z);
-  TensorMatcher({M, 12}).with_dtype<half>().with_device(dev).verify(b).verify(a);
+  constexpr int N_TOT = N_QKV + N_Z + 2 * N_BA;
+  TensorMatcher({M, K_DIM}).with_dtype<half>().with_device(dev).verify(x);
+  TensorMatcher({M, N_QKV}).with_dtype<half>().with_device(dev).verify(qkv);
+  TensorMatcher({N_TOT, K_DIM}).with_dtype<half>().with_device(dev).verify(w);
+  TensorMatcher({M, N_Z}).with_dtype<half>().with_device(dev).verify(z);
+  TensorMatcher({M, N_BA}).with_dtype<half>().with_device(dev).verify(b).verify(a);
   const int m = static_cast<int>(M.unwrap());
   constexpr int M_TILE = MB * 8;
   constexpr int N_TILE = WN * 32;
-  dim3 grid((4120 + N_TILE - 1) / N_TILE, (m + M_TILE - 1) / M_TILE, SK);
+  dim3 grid((N_TOT + N_TILE - 1) / N_TILE, (m + M_TILE - 1) / M_TILE, SK);
   dim3 block(WN * WK * 32);
   LaunchKernel(grid, block, dev.unwrap())(
-      gdn_qkvzba_gemm_kernel<MB, WN, WK, KT, SK>,
+      gdn_qkvzba_gemm_kernel<MB, WN, WK, KT, SK, K_DIM, N_QKV, N_Z, N_BA>,
       static_cast<const half*>(x.data_ptr()),
       static_cast<const half*>(w.data_ptr()),
       static_cast<half*>(qkv.data_ptr()),
@@ -796,6 +807,7 @@ void run_gdn_qkvzba(
       m);
 }
 
+template <int N_QKV = 2560, int N_Z = 1536, int N_BA = 12>
 void run_split_gdn_qkvzba(
     tvm::ffi::TensorView merged,
     tvm::ffi::TensorView qkv, tvm::ffi::TensorView z,
@@ -804,13 +816,14 @@ void run_split_gdn_qkvzba(
   auto dev = SymbolicDevice{};
   dev.set_options<kDLCUDA>();
   auto M = SymbolicSize{};
-  TensorMatcher({M, 4120}).with_dtype<half>().with_device(dev).verify(merged);
-  TensorMatcher({M, 2560}).with_dtype<half>().with_device(dev).verify(qkv);
-  TensorMatcher({M, 1536}).with_dtype<half>().with_device(dev).verify(z);
-  TensorMatcher({M, 12}).with_dtype<half>().with_device(dev).verify(b).verify(a);
+  constexpr int N_TOT = N_QKV + N_Z + 2 * N_BA;
+  TensorMatcher({M, N_TOT}).with_dtype<half>().with_device(dev).verify(merged);
+  TensorMatcher({M, N_QKV}).with_dtype<half>().with_device(dev).verify(qkv);
+  TensorMatcher({M, N_Z}).with_dtype<half>().with_device(dev).verify(z);
+  TensorMatcher({M, N_BA}).with_dtype<half>().with_device(dev).verify(b).verify(a);
   const int m = static_cast<int>(M.unwrap());
   LaunchKernel(dim3(m), dim3(256), dev.unwrap())(
-      split_gdn_qkvzba_kernel,
+      split_gdn_qkvzba_kernel<N_QKV, N_Z, N_BA>,
       static_cast<const half*>(merged.data_ptr()),
       static_cast<half*>(qkv.data_ptr()),
       static_cast<half*>(z.data_ptr()),

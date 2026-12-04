@@ -69,7 +69,7 @@ def can_use_grouped_qsa(q, k, v, indices, page_size):
         and q.is_cuda
         and q.dtype == torch.float16
         and q.ndim == 3
-        and tuple(q.shape[1:]) == (6, 256)
+        and tuple(q.shape[1:]) in ((6, 256), (4, 256))
         and 0 < q.shape[0] <= _MAX_GROUPED_ROWS
         and tuple(indices.shape) == (q.shape[0], 2051)
         and q.is_contiguous()
@@ -150,12 +150,13 @@ def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16)
     assert q.is_contiguous() and indices.is_contiguous()
     assert req.numel() == lens.numel() == 1
     assert all(t.device == q.device for t in (k, v, table, req, indices, lens))
+    heads = q.shape[1]
     groups = rows // 8
     pages = triton.cdiv(table.shape[1], page_size)
-    # One workspace per (device, stream, pages), sized for the largest row
+    # One workspace per (device, stream, pages, heads), sized for the largest row
     # count seen so far; ragged chunks use leading slices instead of keeping a
     # separate allocation per distinct row count.
-    key = (q.device.index, torch.cuda.current_stream(q.device).cuda_stream, pages)
+    key = (q.device.index, torch.cuda.current_stream(q.device).cuda_stream, pages, heads)
     capacity = _WORKSPACES.get(key)
     if capacity is None or capacity["rows"] < rows:
         cap = rows if capacity is None else max(rows, capacity["rows"])
@@ -173,7 +174,7 @@ def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16)
                 (cap_groups, 4160), dtype=torch.uint32, device=q.device
             ),
             lengths=torch.empty(cap_groups, dtype=torch.int32, device=q.device),
-            lse=torch.empty((cap, 6), dtype=torch.float32, device=q.device),
+            lse=torch.empty((cap, heads), dtype=torch.float32, device=q.device),
         )
         _WORKSPACES[key] = capacity
     workspace = dict(
@@ -217,17 +218,49 @@ def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16)
         k.shape[0] // page_size,
     )
     output = torch.empty_like(q)
-    ops.grouped_sparse_page4_fwd(
-        q,
-        k.view(-1, 4, 1, 256),
-        v.view(-1, 4, 1, 256),
-        output,
-        workspace["grouped_pages"],
-        workspace["masks"],
-        workspace["lengths"],
-        workspace["lse"],
-        float(scale),
-    )
+    k4 = k.view(-1, 4, 1, 256)
+    v4 = v.view(-1, 4, 1, 256)
+    used_standalone_hmma = False
+    if os.environ.get("SGLANG_SM70_QSA_HMMA", "1") != "0":
+        from sglang.jit_kernel import sm70_grouped_qsa_hmma as _hmma_qsa
+
+        hmma_ext = _hmma_qsa.load_ext()
+        if hmma_ext is not None and hmma_ext.supported(
+            q,
+            k4,
+            v4,
+            output,
+            workspace["grouped_pages"],
+            workspace["masks"],
+            workspace["lengths"],
+            workspace["lse"],
+        ):
+            hmma_ext.fwd(
+                q,
+                k4,
+                v4,
+                output,
+                workspace["grouped_pages"],
+                workspace["masks"],
+                workspace["lengths"],
+                workspace["lse"],
+                float(scale),
+            )
+            used_standalone_hmma = True
+    if not used_standalone_hmma:
+        if heads != 6:
+            return None
+        ops.grouped_sparse_page4_fwd(
+            q,
+            k4,
+            v4,
+            output,
+            workspace["grouped_pages"],
+            workspace["masks"],
+            workspace["lengths"],
+            workspace["lse"],
+            float(scale),
+        )
     logger.info_once(
         "SM70 QSA grouped Page4 prefill active: eight queries share selected KV pages."
     )

@@ -1681,7 +1681,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             qsa_page_size = self.page_size if self.compress_ratio == 4 else None
 
             def _run_qsa_prefill(q_in, req_idx, topk_in, seq_l):
-                if q_in.shape[1] == 6:
+                if q_in.shape[1] in (4, 6):
                     return sm70_cuda_qsa_prefill(
                         q_in.contiguous(),
                         k_buffer,
@@ -1693,8 +1693,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                         layer.scaling,
                         page_size=qsa_page_size,
                     )
+                half = q_in.shape[1] // 2
                 o0 = sm70_cuda_qsa_prefill(
-                    q_in[:, :6, :].contiguous(),
+                    q_in[:, :half, :].contiguous(),
                     k_buffer,
                     v_buffer,
                     self.req_to_token_pool.req_to_token,
@@ -1705,7 +1706,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     page_size=qsa_page_size,
                 )
                 o1 = sm70_cuda_qsa_prefill(
-                    q_in[:, 6:, :].contiguous(),
+                    q_in[:, half:, :].contiguous(),
                     k_buffer,
                     v_buffer,
                     self.req_to_token_pool.req_to_token,
@@ -1835,7 +1836,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and q.dtype == torch.float16
             and q.ndim == 3
             and q.shape[0] > 0
-            and q.shape[1:] in ((6, 256), (12, 256))
+            and q.shape[1:] in ((4, 256), (6, 256), (8, 256), (12, 256))
             and topk_indices.ndim == 2
             and topk_indices.shape[0] == q.shape[0]
             and topk_indices.shape[1] > 0
@@ -2058,7 +2059,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     k_buffer.dtype,
                 )
                 self._sm70_sparse_decode_logged = True
-            if q.shape[1] == 6:
+            if q.shape[1] in (4, 6):
                 output = sm70_cuda_qsa_decode(
                     q,
                     k_buffer,
@@ -2070,8 +2071,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                     layer.scaling,
                 )
             else:
+                half = q.shape[1] // 2
                 o0 = sm70_cuda_qsa_decode(
-                    q[:, :6, :].contiguous(),
+                    q[:, :half, :].contiguous(),
                     k_buffer,
                     v_buffer,
                     self.req_to_token_pool.req_to_token,
@@ -2081,7 +2083,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     layer.scaling,
                 )
                 o1 = sm70_cuda_qsa_decode(
-                    q[:, 6:, :].contiguous(),
+                    q[:, half:, :].contiguous(),
                     k_buffer,
                     v_buffer,
                     self.req_to_token_pool.req_to_token,
@@ -2201,7 +2203,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and torch.cuda.get_device_capability(q.device) == (7, 0)
             and q.dtype == torch.float16
             and q.ndim == 3
-            and q.shape[1:] in ((6, 256), (12, 256))
+            and q.shape[1:] in ((4, 256), (6, 256), (8, 256), (12, 256))
             and q.shape[0] > 0
             and q.shape[0] == expected_rows
             and topk_indices.ndim == 2
@@ -2234,7 +2236,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and v_buffer.ndim == k_buffer.ndim
             and k_buffer.shape[-2:] == v_buffer.shape[-2:]
             and k_buffer.shape[-1] == 256
-            and q.shape[1] == 6 * k_buffer.shape[-2]
+            and q.shape[1] in (4 * k_buffer.shape[-2], 6 * k_buffer.shape[-2])
             and q.shape[-1] == 256
         )
 

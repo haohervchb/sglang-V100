@@ -29,6 +29,10 @@ archived in [docs/v100/legacy-models.md](docs/v100/legacy-models.md).
 
 | Model checkpoint | Measured configuration | 1K prefill | 1K decode | 25K prefill | 25K decode | Results |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-8, FP16 KV, Docker/host v5.7 (**default**) | 10,982 tok/s (8K; 19.6K peak) | **298.4–306.7 tok/s** (Math wall; 306.7 Code steady) | **11,783 tok/s** (11,721 @ 64K) | — | **10.84 GB/GPU; 1.04M GPU KV + 1.56M RAM KV (1M ctx); C1 Math: 298.4–306.7 (`AL=5.35`); Code C4: 524.2; C8: 847.4; C16: 1,123.2 steady; 4×16 + HiCache (`+1.56M` RAM KV, 40.4K reload): 306.7 Math / 574.1 C8; 2×32 TP2: 209.9 Math; PCIe 4×16/2×32 verified; 3.97s `.v100w` warm load.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md); [Docker command](#serve-qwen4-35b-a3b-from-docker) |
+| `Qwen/Qwen4-35B-A3B-FP8` | Target only, FP16 KV, Docker/host v5.7 | 10,982 tok/s (8K; 19.6K peak) | **139.5 tok/s** steady | **11,783 tok/s** (11,721 @ 64K) | — | **10.09 GB/GPU; 1.62M GPU KV; C4: 364.7 (453.0 steady); C8: 663.7 (769.4 steady); C16: 936.9 (1,212.7 steady); 2×32 TP2: 98.0 / 327.4 / 519.1 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
+| `Qwen/Qwen4-35B-A3B` | DFlash2-8, BF16→FP16, Docker/host v5.7 | 11,807 tok/s (8K; 19.4K peak) | **268.8 tok/s** (Math wall; 215.9 Code steady) | **12,867 tok/s** (12,885 @ 64K) | — | **18.31 GB/GPU; 492K GPU KV; C1 Math: 268.8 (`AL=5.53`); Code C4: 420.6; C8: 695.4; C16: 956.8 steady; MTP-3/4: 214.0 Math / 1,018.8 C16 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
+| `Qwen/Qwen4-35B-A3B` | Target only, BF16→FP16, Docker/host v5.7 | **11,807 tok/s** (8K; 19.4K peak) | **139.6 tok/s** steady | **12,867 tok/s** (12,885 @ 64K) | — | **17.56 GB/GPU; 842K GPU KV; C4: 283.4 (388.4 steady); C8: 488.0 (609.2 steady); C16: 649.1 (860.7 steady).** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `thinkingmachines/Inkling-2-Mini` | DSPARK-7, FP16 KV, Docker/host | 6,495 tok/s (10,482 @ 8K; 12,715 steady) | **233.6 tok/s** (Math) | 10,420 tok/s | — | **C1 Math: 233.6 tok/s (`acc=4.20`); C8: 472.3; C16: 768.0 dec; 4×16 (13.5 GB): 230.4 / 756.9; 2×32 & 2×16 NVLink: 188.8–194.4 / 504.1; PCIe 2×32 & 2×16: 160.6–161.7 / 384.2; 1×32: 157.2 / 325.9 dec.** [7-profile V100 guide](docs/v100/models/inkling-2-mini.md); [Docker command](#serve-inkling-2-mini-from-docker) |
 | `thinkingmachines/Inkling-2-Mini` | Target only, FP16 KV, Docker/host | **6,842 tok/s** (**10,651 @ 8K**; 12,820 steady) | **130.1 tok/s** (139.6 steady) | **10,591 tok/s** | — | **C4: 385.7 (428.7 steady); C8: 592.2 (639.8 steady); C16: 1,015.7 (1,133.2 steady) dec; 4×16 (11.9 GB): 1,001.8 (1,120.7); 2×32 & 2×16 NVLink: 745.2–765.4 (861.9); PCIe 2×32 & 2×16: 582.9 (640.9–659.5); 1×32: 567.3 (623.9) dec.** [7-profile V100 guide](docs/v100/models/inkling-2-mini.md) |
 | `RadixArk/Qwen3.8-Flash-Next-NVFP4` | MTP-3/4, FP16 KV, Docker/host v5.6; 1K output | 7,503 tok/s (8K) | 149.2 tok/s | 8,092 tok/s | — | **C4: 403/449 dec; C8: 636/701 dec; C16: 875/938 dec (peak 1,065); 160K TTFT: 20.21s (7,918 tok/s); ~92s `.v100w` warm boot.** [v5.6 guide](docs/v100/models/qwen38-flash-next-nvfp4.md); [Docker command](#serve-qwen38-flash-next-nvfp4-from-docker) |
@@ -72,10 +76,10 @@ or pull the current image directly:
 docker pull geesegeesegeese/sglang-v100:latest
 ```
 
-For a reproducible deployment, pin the tested Qwen3.8 Flash Next release:
+For a reproducible deployment, pin the tested `v5.7` release (includes Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 12 SM70 C++/CUDA extensions pre-compiled):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.6
+docker pull geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7
 ```
 
 Build the current checkout:
@@ -93,9 +97,62 @@ below. Docker creates named cache volumes automatically.
 
 ## Latest model serving guides
 
-The most recently implemented models on `main` are Inkling-2-Mini, Qwen3.8 Flash Next,
-Qwen3.8-27B and MiniMax-H3. Their current launch examples are below. Run one
-server at a time on the GPUs and activate `sglang-v100` for host commands.
+The most recently implemented models on `main` are Qwen4-35B-A3B (FP8 & BF16),
+Inkling-2-Mini, Qwen3.8 Flash Next, Qwen3.8-27B and MiniMax-H3. Their current
+launch examples are below. Run one server at a time on the GPUs and activate
+`sglang-v100` for host commands.
+
+### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, DFlash2-8, Multimodal)
+
+`Qwen/Qwen4-35B-A3B-FP8` (**default**, `10.48–10.84 GB/GPU` on TP4) and
+`Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in `v5.7` with native SM70 Block-128×128
+FP8 MoE v2, native CUDA GDN `T=4/8` verify (6× faster than Triton), standalone
+Volta `hmma.884` grouped Page4 QSA, `.v100w` instant warm startup (`3.97 s`
+target + `0.73 s` draft), and **zero-config hardware auto-detection** across
+`4×32`, `4×16`, and `2×32` on both **SXM2 NVLink** (full 300 GB/s NV2 P2P +
+Branch-HC + custom all-reduce) and **PCIe** (automatic PCIe-safe NCCL
+fallback). By default, **1M native context (`1,048,576`) + HiCache pinned Host
+RAM KV/Mamba/PLE/DFlash2 offload (`+1.56M` host KV), DFlash2 block-8
+(`RadixArk/Qwen4-35B-A3B-Dflash2`), `--reasoning-parser qwen4`,
+`--tool-call-parser qwen4`, multimodal vision (`fa2_v100`), `.v100w` instant
+loading, and automatic HuggingFace Hub weight downloads are all ON**.
+
+#### Serve Qwen4-35B-A3B from Docker
+
+**No repository checkout is needed.** Extract `qwen4_35b.sh` from the image and pass your port:
+
+```bash
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7
+docker pull "$QWEN4_IMAGE"
+docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+bash qwen4_35b.sh --port 8082
+```
+
+Auto-detects `4×32`, `4×16`, or `2×32` and NVLink vs PCIe automatically, downloads missing checkpoints into `$HF_HOME/hub`, and caches `.v100w` rank packs for ~4 s restarts. Common overrides:
+
+```bash
+# Custom port (positional or --port / -p):
+bash qwen4_35b.sh 8085
+
+# Full BF16->FP16 checkpoint + DFlash2-8, or FP8 target-only (1.62M GPU KV):
+bash qwen4_35b.sh recreate --port 8082 --variant bf16
+bash qwen4_35b.sh recreate --port 8082 --spec none
+
+# Force a specific topology profile or bind-mount local checkpoints:
+bash qwen4_35b.sh recreate --port 8082 --profile pcie-2x32
+MODELS_DIR=/srv/models HF_HUB_OFFLINE=1 bash qwen4_35b.sh recreate --port 8082
+```
+
+#### Foreground host launch
+
+```bash
+bash scripts/serve_qwen4_35b_a3b_v100.sh --port 8082
+```
+
+See the [full Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) for
+complete FP8/BF16 `8K/25.6K/64K` prefill, `C1–C16` decode, `4×16`/`2×32`/PCIe
+1M HiCache Host RAM offload (`40,440 tok/s` reload), `.v100w` instant startup,
+reasoning/tool-calling, and multimodal vision examples.
 
 ### Inkling-2-Mini (4×32, 2×32, 1×32, 4×16, 2×16 NVLink & PCIe)
 
@@ -445,3 +502,4 @@ repository. The relationship column states which kind of use applies.
 | Qwen3.8 DFlash2 speculative decoding | [z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) | Draft checkpoint, published block configuration, and model contract used by the DFlash2 integration and benchmarks. | Apache-2.0 / model revision `ac04198` |
 | Qwen3.8 DSpark speculative decoding | [RadixArk/Qwen3.8-27B-DSpark](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark) | Draft checkpoint and model configuration used by the DSpark serving path and benchmarks. | See model card |
 | Inkling-2-Mini looped MoE + bundled MTP drafter | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Model checkpoint, vision tower, NVFP4 quantization metadata, and bundled `mtp.safetensors` DSPARK-7 draft checkpoint served on SM70. | Apache-2.0 |
+| Qwen4-35B-A3B hybrid MoE + DFlash2-8 drafter | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | FP8 and BF16 target checkpoints, vision tower, `qwen4` reasoning/tool format, and block-8 DFlash2 draft checkpoint served on SM70. | Apache-2.0 |

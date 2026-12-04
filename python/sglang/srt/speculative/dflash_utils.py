@@ -37,6 +37,8 @@ _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
         "FlashInferMLAAttnBackend",
         "FlashAttentionBackend",
         "FlashAttnV100Backend",
+        "TileLangFAV100Backend",
+        "QwenSparseAttnBackend",
         "TritonAttnBackend",
         "TRTLLMHAAttnBackend",
         "TRTLLMMLABackend",

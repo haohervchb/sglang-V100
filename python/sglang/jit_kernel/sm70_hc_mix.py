@@ -35,7 +35,7 @@ def _batch_module(rows):
 
 
 def hc_down(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    output = torch.empty((x.shape[0], 320), device=x.device, dtype=x.dtype)
+    output = torch.empty((x.shape[0], weight.shape[0]), device=x.device, dtype=x.dtype)
     module = _module() if x.shape[0] == 1 else _batch_module(x.shape[0])
     module.down(x, weight, output)
     return output
@@ -44,7 +44,7 @@ def hc_down(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 def hc_up(
     activated: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
-    output = torch.empty((x.shape[0], 2560), device=x.device, dtype=x.dtype)
+    output = torch.empty((x.shape[0], x.shape[1] // 4), device=x.device, dtype=x.dtype)
     module = _module() if x.shape[0] == 1 else _batch_module(x.shape[0])
     module.up(activated, x, weight, output)
     return output
@@ -55,7 +55,8 @@ def gate_supported(x, weight):
     return (
         os.environ.get("SGLANG_SM70_MTP_HC_GATE", "1") == "1"
         and x.shape[0] in (2, 4)
-        and weight.shape == (4, 10240)
+        and weight.shape == (4, x.shape[1])
+        and x.shape[1] in (10240, 8192)
         and weight.device == x.device
         and weight.dtype == torch.float16
         and weight.is_contiguous()
@@ -79,7 +80,7 @@ def _gate_module(rows):
 
 
 def hc_down_with_gate(x, weight, inject):
-    activated = torch.empty((x.shape[0], 320), device=x.device, dtype=x.dtype)
+    activated = torch.empty((x.shape[0], weight.shape[0]), device=x.device, dtype=x.dtype)
     partials = torch.empty((x.shape[0], 8, 4), device=x.device, dtype=torch.float32)
     _gate_module(x.shape[0]).down(x, weight, inject, activated, partials)
     return activated, partials

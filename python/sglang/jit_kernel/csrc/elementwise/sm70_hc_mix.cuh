@@ -11,17 +11,20 @@ namespace sglang::sm70_hc {
 
 // A CTA owns one low-rank output. Keep independent FP32 accumulators until
 // the final reduction, and fetch eight contiguous halves per memory access.
+template <int H, int D>
 __global__ __launch_bounds__(256) void down_kernel(
     const half* __restrict__ x, const half* __restrict__ weight,
     half* __restrict__ output) {
+  constexpr int kRow = 4 * H;
+  constexpr int kIters = kRow / (256 * 8);
   const int row = blockIdx.x;
   float accum[8] = {};
 #pragma unroll
-  for (int j = 0; j < 5; ++j) {
+  for (int j = 0; j < kIters; ++j) {
     const int offset = (threadIdx.x + j * 256) * 8;
     const int4 xv = *reinterpret_cast<const int4*>(x + offset);
     const int4 wv =
-        *reinterpret_cast<const int4*>(weight + row * 10240 + offset);
+        *reinterpret_cast<const int4*>(weight + row * kRow + offset);
     const half* hx = reinterpret_cast<const half*>(&xv);
     const half* hw = reinterpret_cast<const half*>(&wv);
 #pragma unroll
@@ -49,23 +52,22 @@ __global__ __launch_bounds__(256) void down_kernel(
   }
 }
 
-// One warp owns a hidden coordinate. Its four eight-lane groups compute
-// the four HC branches concurrently; eight warps share each CTA. This avoids
-// the one-warp-per-CTA residency limit and four serial branch reductions.
+template <int H, int D>
 __global__ __launch_bounds__(256) void up_kernel(
     const half* __restrict__ activated, const half* __restrict__ x,
     const half* __restrict__ weight, half* __restrict__ output) {
+  constexpr int kIters = D / 64;
   const int lane = threadIdx.x & 31;
   const int sublane = lane & 7;
   const int branch = lane >> 3;
   const int hidden = blockIdx.x * 8 + threadIdx.x / 32;
-  const int row = branch * 2560 + hidden;
+  const int row = branch * H + hidden;
   float accum[8] = {};
 #pragma unroll
-  for (int j = 0; j < 5; ++j) {
+  for (int j = 0; j < kIters; ++j) {
     const int k = (sublane + j * 8) * 8;
     const int4 av = *reinterpret_cast<const int4*>(activated + k);
-    const int4 wv = *reinterpret_cast<const int4*>(weight + row * 320 + k);
+    const int4 wv = *reinterpret_cast<const int4*>(weight + row * D + k);
     const half* ha = reinterpret_cast<const half*>(&av);
     const half* hw = reinterpret_cast<const half*>(&wv);
 #pragma unroll
@@ -96,20 +98,32 @@ inline void down(tvm::ffi::TensorView x, tvm::ffi::TensorView weight,
   using namespace host;
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({1, 10240}).with_dtype<half>().with_device(device).verify(x);
-  TensorMatcher({320, 10240})
+  auto Row = SymbolicSize{}, D = SymbolicSize{};
+  TensorMatcher({1, Row}).with_dtype<half>().with_device(device).verify(x);
+  TensorMatcher({D, Row})
       .with_dtype<half>()
       .with_device(device)
       .verify(weight);
-  TensorMatcher({1, 320}).with_dtype<half>().with_device(device).verify(output);
+  TensorMatcher({1, D}).with_dtype<half>().with_device(device).verify(output);
+  const int row = int(Row.unwrap());
+  const int d = int(D.unwrap());
+  RuntimeCheck((row == 10240 && d == 320) || (row == 8192 && d == 256),
+               "sm70_hc::down supports (10240,320) or (8192,256)");
   RuntimeCheck(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
                "HC input must be 16-byte aligned");
   RuntimeCheck(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
                "HC weight must be 16-byte aligned");
-  LaunchKernel(320, 256, device.unwrap())(
-      down_kernel, static_cast<const half*>(x.data_ptr()),
-      static_cast<const half*>(weight.data_ptr()),
-      static_cast<half*>(output.data_ptr()));
+  if (row == 10240) {
+    LaunchKernel(320, 256, device.unwrap())(
+        down_kernel<2560, 320>, static_cast<const half*>(x.data_ptr()),
+        static_cast<const half*>(weight.data_ptr()),
+        static_cast<half*>(output.data_ptr()));
+  } else {
+    LaunchKernel(256, 256, device.unwrap())(
+        down_kernel<2048, 256>, static_cast<const half*>(x.data_ptr()),
+        static_cast<const half*>(weight.data_ptr()),
+        static_cast<half*>(output.data_ptr()));
+  }
 }
 
 inline void up(tvm::ffi::TensorView activated, tvm::ffi::TensorView x,
@@ -117,24 +131,35 @@ inline void up(tvm::ffi::TensorView activated, tvm::ffi::TensorView x,
   using namespace host;
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({1, 320}).with_dtype<half>().with_device(device).verify(
-      activated);
-  TensorMatcher({1, 10240}).with_dtype<half>().with_device(device).verify(x);
-  TensorMatcher({10240, 320})
+  auto H = SymbolicSize{}, D = SymbolicSize{};
+  TensorMatcher({1, D}).with_dtype<half>().with_device(device).verify(activated);
+  TensorMatcher({1, H}).with_dtype<half>().with_device(device).verify(output);
+  const int h = int(H.unwrap());
+  const int d = int(D.unwrap());
+  TensorMatcher({1, 4 * h}).with_dtype<half>().with_device(device).verify(x);
+  TensorMatcher({4 * h, d})
       .with_dtype<half>()
       .with_device(device)
       .verify(weight);
-  TensorMatcher({1, 2560}).with_dtype<half>().with_device(device).verify(
-      output);
+  RuntimeCheck((h == 2560 && d == 320) || (h == 2048 && d == 256),
+               "sm70_hc::up supports (2560,320) or (2048,256)");
   RuntimeCheck(reinterpret_cast<uintptr_t>(activated.data_ptr()) % 16 == 0,
                "HC activation must be 16-byte aligned");
   RuntimeCheck(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
                "HC weight must be 16-byte aligned");
-  LaunchKernel(320, 256, device.unwrap())(
-      up_kernel, static_cast<const half*>(activated.data_ptr()),
-      static_cast<const half*>(x.data_ptr()),
-      static_cast<const half*>(weight.data_ptr()),
-      static_cast<half*>(output.data_ptr()));
+  if (h == 2560) {
+    LaunchKernel(320, 256, device.unwrap())(
+        up_kernel<2560, 320>, static_cast<const half*>(activated.data_ptr()),
+        static_cast<const half*>(x.data_ptr()),
+        static_cast<const half*>(weight.data_ptr()),
+        static_cast<half*>(output.data_ptr()));
+  } else {
+    LaunchKernel(256, 256, device.unwrap())(
+        up_kernel<2048, 256>, static_cast<const half*>(activated.data_ptr()),
+        static_cast<const half*>(x.data_ptr()),
+        static_cast<const half*>(weight.data_ptr()),
+        static_cast<half*>(output.data_ptr()));
+  }
 }
 
 }  // namespace sglang::sm70_hc

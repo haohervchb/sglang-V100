@@ -25,6 +25,24 @@ def enabled() -> bool:
     return torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
 
 
+def _default_build_dir() -> Path:
+    env_dir = os.environ.get("SGLANG_SM70_GDN_BUILD_DIR")
+    if env_dir:
+        return Path(env_dir)
+    prebuilt = Path("/opt/sglang-v100-prebuilt/gdn")
+    if prebuilt.is_dir():
+        return prebuilt
+    home_cache = Path(os.path.expanduser("~/.cache/sglang-v100/sm70_gdn_decode"))
+    try:
+        home_cache.mkdir(parents=True, exist_ok=True)
+        if os.access(home_cache, os.W_OK):
+            return home_cache
+    except OSError:
+        pass
+    import tempfile
+    return Path(tempfile.gettempdir()) / "sglang-v100-cache" / "sm70_gdn_decode"
+
+
 def _load_ext():
     global _EXT, _EXT_FAILED
     if _EXT is not None:
@@ -32,17 +50,24 @@ def _load_ext():
     if _EXT_FAILED:
         return None
     src = Path(__file__).resolve().parent / "csrc" / "sm70_gdn_decode.cu"
-    build_dir = Path(
-        os.environ.get(
-            "SGLANG_SM70_GDN_BUILD_DIR",
-            os.path.expanduser("~/.cache/sglang-v100/sm70_gdn_decode"),
-        )
-    )
+    build_dir = _default_build_dir()
+    so_path = build_dir / "sm70_gdn_decode_ops.so"
+    if so_path.is_file() and (not src.is_file() or so_path.stat().st_mtime >= src.stat().st_mtime):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sm70_gdn_decode_ops", str(so_path))
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _EXT = mod
+            return _EXT
     build_dir.mkdir(parents=True, exist_ok=True)
     lock_path = build_dir / ".build.lock"
     try:
         with open(lock_path, "w") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
+            stale_baton = build_dir / "lock"
+            if stale_baton.exists():
+                stale_baton.unlink(missing_ok=True)
             _EXT = load(
                 name="sm70_gdn_decode_ops",
                 sources=[str(src)],
@@ -149,7 +174,7 @@ def can_verify(
     is_kda: bool,
     retrieve_parent_token: Optional[torch.Tensor],
 ) -> bool:
-    if not enabled() or is_kda or retrieve_parent_token is not None:
+    if not enabled() or is_kda or retrieve_parent_token is not None or initial_state_source is None or initial_state_indices is None:
         return False
     if (
         q.ndim != 4

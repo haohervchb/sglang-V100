@@ -284,6 +284,43 @@ def fused_sigmoid_gating_delta_rule_update(
     - target_verify: multi-step with intermediate state caching, optional tree attention,
                      and optional state update disable
     """
+    from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+    if _sm70_gdn.can_verify(
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        initial_state_source,
+        initial_state_indices,
+        intermediate_states_buffer,
+        intermediate_state_indices,
+        is_kda,
+        retrieve_parent_token,
+    ):
+        return _sm70_gdn.verify(
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=initial_state_source,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            cu_seqlens=cu_seqlens,
+            disable_state_update=disable_state_update,
+            intermediate_states_buffer=intermediate_states_buffer,
+            intermediate_state_indices=intermediate_state_indices,
+        )
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     stride_q = q.stride()[1]
     stride_k = k.stride()[1]
@@ -298,7 +335,7 @@ def fused_sigmoid_gating_delta_rule_update(
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
     if (
         os.environ.get("SGLANG_SM70_MTP_GDN", "1") == "1"
-        and (B, H, HV, K, V) == (1, 4, 12, 128, 128)
+        and (B, H, K, V) == (1, 4, 128, 128) and HV in (8, 12, 16)
         and T in (2 * N, 3 * N, 4 * N, 5 * N, 6 * N, 8 * N)
         and q.is_cuda
         and q.dtype == torch.float16

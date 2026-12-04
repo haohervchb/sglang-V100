@@ -55,8 +55,10 @@ from sglang.srt.configs import (
     Qwen3_5Config,
     Qwen3_5MoeConfig,
     Qwen3NextConfig,
+    Qwen4Config,
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
+    Qwen4MoeConfig,
     Step3p5Config,
     Step3p7Config,
     Step3VLConfig,
@@ -157,6 +159,14 @@ for name, cls in _CONFIG_REGISTRY.items():
         err = str(e).lower()
         if "already registered" not in err and "already used" not in err:
             logger.warning("Failed to register config %s: %s", name, e)
+
+for _qwen4_cls in (Qwen4MoeConfig, Qwen4Config):
+    try:
+        AutoConfig.register(_qwen4_cls.model_type, _qwen4_cls)
+    except ValueError as e:
+        err = str(e).lower()
+        if "already registered" not in err and "already used" not in err:
+            logger.warning("Failed to register config %s: %s", _qwen4_cls.model_type, e)
 
 
 # ---------------------------------------------------------------------------

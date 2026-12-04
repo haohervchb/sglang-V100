@@ -1330,6 +1330,44 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # Check if MoE will actually use DeepGEMM runner
             will_use_deepgemm = self.is_deepgemm_moe_runner_backend_enabled()
 
+            if not self.is_fp4_expert:
+                from sglang.jit_kernel.sm70_fp8_moe import (
+                    can_use_sm70_fp8_moe,
+                    load_fp8_moe_ext,
+                )
+
+                w13_shape = layer.w13_weight.shape
+                if can_use_sm70_fp8_moe(
+                    self.quant_config.weight_block_size,
+                    int(w13_shape[0]),
+                    int(w13_shape[1] // 2),
+                    int(w13_shape[2]),
+                ):
+                    ext = load_fp8_moe_ext()
+                    w13_q = ext.repack_fp8_weight(
+                        layer.w13_weight.data.view(torch.uint8).contiguous(), True
+                    )
+                    s13_256 = (
+                        layer.w13_weight_scale_inv.data.to(torch.float32) * 256.0
+                    ).contiguous()
+                    layer.w13_weight = torch.nn.Parameter(w13_q, requires_grad=False)
+                    layer.w13_weight_scale_inv = torch.nn.Parameter(
+                        s13_256, requires_grad=False
+                    )
+                    w2_q = ext.repack_fp8_weight(
+                        layer.w2_weight.data.view(torch.uint8).contiguous(), False
+                    )
+                    s2_256 = (
+                        layer.w2_weight_scale_inv.data.to(torch.float32) * 256.0
+                    ).contiguous()
+                    layer.w2_weight = torch.nn.Parameter(w2_q, requires_grad=False)
+                    layer.w2_weight_scale_inv = torch.nn.Parameter(
+                        s2_256, requires_grad=False
+                    )
+                    layer.use_sm70_fp8_moe = True
+                    self.preserves_input = True
+                    return
+
             if self.is_fp4_expert:
                 if get_moe_runner_backend().is_marlin():
                     layer.w13_weight.data = layer.w13_weight.data.view(torch.int8)
@@ -1835,6 +1873,25 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         moe_runner_config = self.moe_runner_config
+
+        if getattr(layer, "use_sm70_fp8_moe", False):
+            from sglang.jit_kernel.sm70_fp8_moe import sm70_fp8_moe_forward
+
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
+            if moe_runner_config.apply_router_weight_on_input:
+                assert topk_weights.shape[1] == 1
+                x = x * topk_weights.to(x.dtype)
+                topk_weights = torch.ones_like(topk_weights)
+            output = sm70_fp8_moe_forward(
+                x,
+                layer.w13_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight,
+                layer.w2_weight_scale_inv,
+                topk_ids,
+                topk_weights,
+            )
+            return StandardCombineInput(hidden_states=output)
 
         if use_intel_amx_backend(layer):
             from sglang.srt.layers.moe.topk import apply_topk_weights_cpu

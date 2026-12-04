@@ -1,0 +1,303 @@
+# Serving `Qwen/Qwen4-35B-A3B-FP8` and `Qwen/Qwen4-35B-A3B` on Tesla V100 (SM70)
+
+[Back to the main README](../../../README.md) · [Docker launcher](../../../scripts/qwen4_35b.sh) · [Host launcher](../../../scripts/serve_qwen4_35b_a3b_v100.sh)
+
+`Qwen/Qwen4-35B-A3B-FP8` (Block-128×128 FP8, **recommended default**) and
+`Qwen/Qwen4-35B-A3B` (BF16→FP16) run natively on Volta SM70 Tesla V100 GPUs —
+both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
+
+- **Auto-detects hardware (`QWEN4_PROFILE=auto` default):** inspects
+  `nvidia-smi` and `nvidia-smi topo -m` to pick `4×32`, `4×16`, or `2×32` AND
+  NVLink vs PCIe automatically. Uses full **300 GB/s NV2 P2P + Branch-HC +
+  fused MoE ReduceScatter + custom all-reduce** when NVLink is present, and
+  automatically switches to **PCIe-safe NCCL collectives** (disabling NV2 P2P
+  and custom all-reduce) on PCIe rigs so PCIe cards never hang or break.
+- **1M native context (`1,048,576`) + HiCache Host RAM offload DEFAULT ON:**
+  `HiMambaRadixCache` (`KV + MAMBA + DFlash2 draft KV`, `write_through`) is
+  enabled by default on **every** profile (`4×32`, `4×16`, `2×32`, NVLink &
+  PCIe), giving every rig **`1.56M` host KV tokens** (`40,440 tok/s` evicted
+  prefix reload) with OOM-proof auto-sizing from `/proc/meminfo`.
+- **`.v100w` instant warm startup DEFAULT ON:** streams pre-sharded FP8 target
+  weights in **`3.97–4.08 s` (`3.41–3.50 GiB/s`)** and DFlash2 draft weights in
+  **`0.73–0.76 s`**.
+- **DFlash2-8 + Reasoning + Tool Calling + Multimodal Vision DEFAULT ON:**
+  `RadixArk/Qwen4-35B-A3B-Dflash2` (block-8), `--reasoning-parser qwen4`,
+  `--tool-call-parser qwen4`, and `--enable-multimodal --mm-attention-backend fa2_v100`
+  are all active out of the box.
+- **Automatic HuggingFace Hub download:** if target or draft weights are not
+  found in `/models` or `$HF_HOME/hub`, the launcher downloads them
+  automatically into `$HF_HOME/hub` before starting TP workers.
+- **Port number as CLI input:** pass `--port PORT`, `-p PORT`, or a positional
+  port (`bash qwen4_35b.sh 8085` or `serve-qwen4 --port 8085`).
+
+> **Why FP8 + DFlash2-8 is the default:** On 4× V100 32 GB NVLink,
+> `Qwen4-35B-A3B-FP8` with `RadixArk/Qwen4-35B-A3B-Dflash2` uses **42% less
+> VRAM** (`10.84 GB/GPU` vs `18.31 GB/GPU`), provides **2.06× larger GPU KV
+> cache** (`1.04M` vs `492K` tokens), and decodes **11–26% faster** across
+> C1–C16 than BF16+DFlash2 with 100% tool-calling, math, and vision accuracy.
+
+---
+
+## Supported V100 Hardware Profiles (Auto-Detected by Default)
+
+`QWEN4_PROFILE` defaults to `auto`, automatically detecting GPU count, VRAM per
+GPU, and NVLink vs PCIe topology. You can also override explicitly with
+`--profile <profile>` or `QWEN4_PROFILE=<profile>`:
+
+| Profile | Hardware | TP | Interconnect | Context / GPU KV Tokens | Host RAM Offload (`HiMambaRadixCache`, Default ON) | Weight VRAM/GPU |
+| --- | --- | ---: | --- | --- | --- | ---: |
+| `nvlink-4x32` *(auto)* | 4× V100 32 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / **1,043,136** *(DFlash2)* · **1,624,816** *(Target)* | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.48–10.84 GB** |
+| `pcie-4x32` *(auto)* | 4× V100 32 GB PCIe | 4 | PCIe NCCL | **1M** / **~1,043K** | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.48–10.84 GB** |
+| `nvlink-4x16` *(auto)* | 4× V100 16 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / `150,896–168,592` | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.84–10.96 GB** |
+| `pcie-4x16` *(auto)* | 4× V100 16 GB PCIe | 4 | PCIe NCCL | **1M** / `168,592` | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.96 GB** |
+| `nvlink-2x32` *(auto)* | 2× V100 32 GB SXM2 | 2 | NVLink | **1M** / `378,128–381,760` | **`+1,562,512` Host KV** + `972` Mamba + `1,562,528` Draft KV | **19.87 GB** *(18.87 Target)* |
+| `pcie-2x32` *(auto)* | 2× V100 32 GB PCIe | 2 | PCIe NCCL | **1M** / `378,128` | **`+1,562,512` Host KV** + `972` Mamba + `1,562,528` Draft KV | **19.87 GB** |
+| `nvlink-4x32` *(BF16)* | 4× V100 32 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / `492,496` *(DFlash2)* · `841,664` *(Target)* | **`+1,562,512` Host KV** + Mamba + Draft KV | 18.31 GB *(17.56 Target)* |
+
+- **OOM-proof Host RAM auto-sizing:** `serve_qwen4_35b_a3b_v100.sh` inspects
+  `/proc/meminfo`, reserves `16 + 5*TP GiB` for the OS and pinned PLE table,
+  accounts for the full `2.35×` per-rank HiCache footprint (`1.0×` KV + `1.0×`
+  Mamba + `0.25×` DFlash2 draft KV), and automatically sizes `--hicache-size`
+  (capped at `16 GiB/rank` for DFlash2 / `20 GiB/rank` for 4×32 FP8 target-only;
+  override with `HICACHE_SIZE=<GiB>` or `HICACHE=0`).
+
+---
+
+## Measured V100 Performance
+
+All measurements below were taken on **4× Tesla V100-SXM2-32GB** with reasoning
+parser (`qwen4`), tool-call parser (`qwen4`), and multimodal vision
+(`--enable-multimodal --mm-attention-backend fa2_v100`) active on every run.
+PCIe profiles were verified with `QWEN4_INTERCONNECT=pcie` and
+`NCCL_P2P_DISABLE=1`. Every configuration was validated for exact tool calling
+(`get_weather(Sydney)`), chain-of-thought math (`37 * 43 = 1591`), and
+multimodal image understanding (`Red`).
+
+### 1. 4× V100 32 GB NVLink (TP4) — FP8 vs BF16, DFlash2-8 vs Target-only vs MTP-3/4
+
+- **Math (C1):** end-to-end client throughput with `qwen4` thinking enabled (`temperature=0`, ~340–360 tokens).
+- **Code / Essay (C1–C16):** client end-to-end aggregate throughput with steady CUDA-graph server throughput in parentheses.
+- **Prefill:** end-to-end client throughput (`prompt_tokens / TTFT`); chunk steady prefill peaks at `19.4K–19.6K tok/s`.
+
+| Checkpoint & Mode | VRAM/GPU | GPU KV Tokens | Accuracy (Tool / Math / Vision) | Prefill (8K / 25.6K / 64K) | C1 Math Wall (`AL`) | C1 Code / Essay (e2e / steady) | C4 (e2e / steady) | C8 (e2e / steady) | C16 (e2e / steady) |
+| --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: | ---: |
+| **`Qwen4-35B-A3B-FP8` + DFlash2-8** *(default)* | **10.84 GB** | **1,043,136** *(+1.56M RAM)* | **5/5 / PASS / PASS** | `11.0K / 11.8K / 11.7K` | **298.4–306.7 tok/s** (`5.35`) | Code **203.6 (306.7)**; Essay 117.7 (123.4) | Code **395.4 (524.2)**; Essay 285.9 (367.9) | Code **692.9 (847.4)**; Essay 513.1 (601.3) | Code **1,022.0 (1,123.2)**; Essay 696.8 (849.6) |
+| **`Qwen4-35B-A3B-FP8` Target-only** | **10.09 GB** | **1,624,816** | **5/5 / PASS / PASS** | `11.0K / 11.8K / 11.7K` | 130.4 tok/s (`1.00`) | 88.8 (**139.5** steady) | 364.7 (**453.0** steady) | 663.7 (**769.4** steady) | 936.9 (**1,212.7** steady) |
+| `Qwen4-35B-A3B` (BF16) + DFlash2-8 | 18.31 GB | 492,496 | **5/5 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | **268.8 tok/s** (`5.53`) | Code 156.5 (215.9); Essay 102.3 | Code 378.1 (420.6); Essay 244.4 (297.9) | Code 579.7 (695.4); Essay 428.6 (467.0) | Code 852.8 (956.8); Essay 596.7 (702.3) |
+| `Qwen4-35B-A3B` (BF16) Target-only | 17.56 GB | 841,664 | **3/3 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | 109.2 tok/s (`1.00`) | 121.2 (**139.6** steady) | 283.4 (388.4 steady) | 488.0 (609.2 steady) | 649.1 (860.7 steady) |
+| `Qwen4-35B-A3B` (BF16) MTP-3/4 | ~18.0 GB | ~790K | **3/3 / PASS / PASS** | — | **214.0 tok/s** (`3.12`) | Essay 138.8 steady | 354.9 steady | 646.6 steady | 1,018.8 steady |
+
+> **TP4 vs TP4+EP4 note:** On 4× V100 NVLink, pure `TP4` beats `TP4+EP4` by
+> **+11–17%** across decode (`C1: 139.5 vs 125.4`, `C4: 453.0 vs 392.7`,
+> `C8: 769.4 vs 660.2 tok/s` steady) because `TP4` retains Branch-Sharded FP16
+> HyperConnection + fused 3-peer NV2 MoE ReduceScatter while avoiding sparse
+> expert load imbalance across ranks (`EP4` prefill reaches `12,294 tok/s` @ 33.8K).
+
+### 2. Tight-VRAM & PCIe Topologies (`4×16 GB`, `2×32 GB`, PCIe) + 1M HiCache Offload
+
+| Topology & Mode | VRAM/GPU | GPU KV (+ Host RAM KV) | Accuracy | Prefill / RAM Reload | C1 Math Wall (`AL`) | C1 Essay Steady | C4 Essay Steady | C8 Essay Steady |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: |
+| **4×16 GB NVLink** *(sim `0.44`)* — FP8 + DFlash2-8 + **HiCache** | **10.84 GB** | `150,896` (**`+1,562,512` Host KV**) | **PASS / PASS / PASS** | **11.2K tok/s** @ 32K; **40,440 tok/s** RAM reload! | **306.7 tok/s** (`5.33`) | 134.3 tok/s | 377.7 tok/s | 574.1 tok/s |
+| **4×16 GB PCIe** *(`NCCL_P2P_DISABLE=1`, 1M ctx)* — FP8 + DFlash2-8 + **HiCache** | **10.96 GB** | `168,592` (**`+1,562,512` Host KV**) | **PASS / PASS / PASS** | — | **141.3 tok/s** *(cold smoke)* | — | — | — |
+| **2×32 GB NVLink** — FP8 + DFlash2-8 + **HiCache** | 19.87 GB | `381,760` (**`+1,562,512` Host KV**) | **PASS / PASS / PASS** | — | **209.9 tok/s** (`4.95`) | 97.0 tok/s | 265.8 tok/s | 388.2 tok/s |
+| **2×32 GB NVLink** — FP8 Target-only | 18.87 GB | `381,760` | **PASS / PASS / PASS** | `7,496 tok/s` @ 33.8K | 93.2 tok/s (`1.00`) | 98.0 tok/s | 327.4 tok/s | 519.1 tok/s |
+| **2×32 GB PCIe** *(`NCCL_P2P_DISABLE=1`, 1M ctx)* — FP8 + DFlash2-8 + **HiCache** | 19.87 GB | `378,128` (**`+1,562,512` Host KV**) | **PASS / PASS / PASS** | — | **124.4 tok/s** *(cold smoke)* | — | — | — |
+
+#### Verified HiCache Pinned Host RAM Offload (`HiMambaRadixCache` + DFlash2)
+On a simulated **4×16 GB** setup (`150,896` GPU KV tokens, `--enable-hierarchical-cache --hicache-size 16 --hicache-write-policy write_through`):
+- Attached full hybrid state pool: **`KV + MAMBA (40 layers) + DFlash2 draft KV`** (`1,562,512` host KV slots, `1,944` host Mamba/PLE slots, `1,562,528` host DFlash2 draft KV slots).
+- Filled **6 distinct 32K documents (`6 × 32,235 = 193,410 tokens > 150,896 GPU KV`)** at full **`10,815–11,186 tok/s`** write-through speed (zero prefill slowdown), evicting Document 0 from GPU VRAM into pinned Host RAM.
+- Re-queried evicted Document 0 (`32,232` tokens) from Host RAM in **`0.80 s` (`40,440 tok/s` effective TTFT — ~4× faster than re-prefill)** while keeping tool calling (`0.47 s`) and DFlash2 math (`257–307 tok/s`) at full speed.
+
+### 3. `.v100w` Instant Pre-Packed Rank Weight Loader
+
+On first cold startup (with `SGLANG_SM70_FAST_PACK=1`, default ON), each TP rank
+automatically writes a pre-sharded binary `.v100w` rank pack (`9.13 GiB GPU +
+4.77 GiB CPU` per rank for FP8 target, `0.41 GiB GPU` per rank for DFlash2)
+under `$HF_HOME/v100w-packs`. Subsequent starts stream weights directly into
+HBM + pinned host PLE memory:
+
+| Stage (`Qwen4-35B-A3B-FP8` + DFlash2-8, TP4) | Cold Safetensors | Warm `.v100w` Instant Boot |
+| --- | ---: | ---: |
+| Target weight stream (`Qwen4ExpForConditionalGeneration`) | ~31.1 s | **3.97–4.08 s (`3.41–3.50 GiB/s`; 10.2 s total weight load)** |
+| Draft weight stream (`DFlash2DraftModel`) | 2.77 s | **0.73–0.76 s** |
+| Resident GPU weight VRAM (Target + Draft) | 10.84 GB/GPU | **10.48 GB/GPU** (`9.57` target + `0.91` draft) |
+
+---
+
+## Start Docker (Recommended, Zero-Config, No Repo Checkout Needed)
+
+Pull `geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7` (or `:latest`),
+extract `qwen4_35b.sh`, and launch with your desired port:
+
+```bash
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7
+docker pull "$QWEN4_IMAGE"
+docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+bash qwen4_35b.sh --port 8082
+```
+
+Everything happens automatically:
+1. Detects `4×32`, `4×16`, or `2×32` GPUs AND NVLink vs PCIe (`nvidia-smi topo -m`).
+2. Checks `$HF_HOME/hub` (and optional `/models`) and **auto-downloads** `Qwen/Qwen4-35B-A3B-FP8` and `RadixArk/Qwen4-35B-A3B-Dflash2` if not already cached.
+3. Saves `.v100w` rank packs on first boot for **~4 s instant weight loading** on every restart.
+4. Enables **1M context (`1,048,576`)**, **HiCache Host RAM offload**, **DFlash2-8**, **`qwen4` reasoning & tool-call parsers**, and **multimodal vision (`fa2_v100`)** with all **12 SM70 C++/CUDA extensions pre-compiled inside `/opt/sglang-v100-prebuilt`** (zero runtime `nvcc` builds, zero `.cache` permission errors).
+
+### Common Docker Commands & Overrides
+
+```bash
+# Start on a custom port (positional port or --port / -p)
+bash qwen4_35b.sh 8085
+bash qwen4_35b.sh --port 8085
+
+# Follow logs / check health / stop
+bash qwen4_35b.sh logs
+curl --fail http://127.0.0.1:8082/health
+bash qwen4_35b.sh stop
+
+# Switch checkpoint variant (full BF16->FP16) or disable speculative decoding (1.62M GPU KV)
+bash qwen4_35b.sh recreate --port 8082 --variant bf16
+bash qwen4_35b.sh recreate --port 8082 --spec none
+
+# Force a specific profile or disable HiCache
+bash qwen4_35b.sh recreate --port 8082 --profile pcie-2x32
+HICACHE=0 bash qwen4_35b.sh recreate --port 8082
+
+# Mount pre-downloaded local checkpoints from /srv/models
+MODELS_DIR=/srv/models HF_HUB_OFFLINE=1 bash qwen4_35b.sh recreate --port 8082
+```
+
+### Direct `docker run` (Without Helper Script)
+
+```bash
+docker run --rm --init --gpus all --network host --ipc host \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+  -v qwen4-v100-jit:/root/sglang-v100-jit \
+  -e CUDA_VISIBLE_DEVICES= \
+  geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7 \
+  /usr/local/bin/serve-qwen4 --port 8082
+```
+
+---
+
+## Foreground Host Launch
+
+On a prepared host checkout (`conda activate sglang-v100`):
+
+```bash
+bash scripts/serve_qwen4_35b_a3b_v100.sh --port 8082
+```
+
+All CLI flags (`--port`, `--profile`, `--variant`, `--spec`, `--model`) and
+environment variables (`QWEN4_VARIANT`, `QWEN4_PROFILE`, `QWEN4_INTERCONNECT`,
+`QWEN4_SPEC`, `HICACHE`, `HICACHE_SIZE`, `PORT`, `MODEL_PATH`, `DRAFT_MODEL`,
+`REASONING_PARSER`, `TOOL_CALL_PARSER`, `MULTIMODAL`) work identically on host
+and Docker.
+
+---
+
+## OpenAI API Examples (Reasoning, Tool Calling, Vision)
+
+### Chain-of-Thought Reasoning (`qwen4` Parser Default ON)
+
+Control thinking budget via `chat_template_kwargs.reasoning_effort` (`"off"`,
+`"low"`, `"medium"`, `"high"`):
+
+```bash
+curl -sS http://127.0.0.1:8082/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen/Qwen4-35B-A3B-FP8",
+    "messages": [{"role": "user", "content": "Compute 37 * 43 step by step."}],
+    "temperature": 0,
+    "max_tokens": 512,
+    "chat_template_kwargs": {"reasoning_effort": "low"}
+  }' | jq '.choices[0].message | {reasoning_content, content}'
+```
+
+### Tool Calling (`qwen4` Detector Default ON)
+
+```bash
+curl -sS http://127.0.0.1:8082/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen/Qwen4-35B-A3B-FP8",
+    "messages": [{"role": "user", "content": "What is the weather in Sydney?"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}},
+          "required": ["city"]
+        }
+      }
+    }],
+    "temperature": 0,
+    "max_tokens": 256,
+    "chat_template_kwargs": {"reasoning_effort": "low"}
+  }' | jq '.choices[0].message.tool_calls'
+```
+
+### Multimodal Vision (`--enable-multimodal` Default ON)
+
+Pass standard OpenAI `image_url` data URIs or URLs alongside text:
+
+```bash
+curl -sS http://127.0.0.1:8082/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen/Qwen4-35B-A3B-FP8",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_PNG>"}},
+        {"type": "text", "text": "What color is this image? Reply in one word."}
+      ]
+    }],
+    "temperature": 0,
+    "max_tokens": 32,
+    "chat_template_kwargs": {"reasoning_effort": "off"}
+  }' | jq '.choices[0].message.content'
+```
+
+---
+
+## Volta SM70 Kernel & Engineering Notes
+
+1. **Native SM70 Block-128×128 FP8 MoE v2 (`sm70_fp8_moe.cu`):**
+   - Decode (`M <= 24`): 100% 256-byte coalesced `__ldcs` warp tiling,
+     `__shared__` input activation cache, 80-SM `k_splits=4/2` for small `M`,
+     and 8-term `__hfma2` folded into FP32 per 32-element tile (`cos = 0.9999998`,
+     `maxd = 0.00049`). Cold-L2 microbenchmark latency on real FP8 weights:
+     **`18.59 us/L` @ `M=1` (`0.74 ms/40L`, 4.06× faster than v1 and 30% faster
+     than BF16 FP16 MoE)**, **`38.34 us/L` @ `M=4`**, **`61.41 us/L` @ `M=8`
+     (`2.46 ms/40L`, 2.04× faster than BF16!)**.
+   - Prefill (`M > 24`): Volta `hmma.884` grouped FP8 GEMM with fused NV2 MoE
+     ReduceScatter (`SGLANG_SM70_NV2_FUSED_MOE_RS=1`, NVLink only).
+2. **Native SM70 CUDA GDN Decode & `T=4/8` Verify (`sm70_gdn_decode.py`):**
+   - Wired directly into `fused_sigmoid_gating_delta_rule_update`, eliminating
+     the Triton verify fallback during DFlash2 block-8 verification (**6.0×
+     faster**: `157.6 us -> 26.3 us` at `N=1, T=8`; `119.5 -> 33.2 us` at
+     `N=4, T=8`; `cos = 1.000000`).
+3. **Standalone Volta `hmma.884` Grouped Page4 QSA (`sm70_grouped_qsa_hmma.cu`):**
+   - Supports Qwen4 head ratios `HQ=4` (TP4) and `HQ=6` (TP2) natively on SM70
+     tensor cores (`cos = 1.000000`), paired with CUDA split-KV decode and fused
+     KV-FP4 fake-quantization.
+4. **300 GB/s NV2 Full-Mesh P2P + Branch-Sharded FP16 HyperConnection (NVLink) & PCIe Auto-Fallback:**
+   - On NVLink SXM2 nodes, generalized Branch-HC (`H=2048, D=256`) and NV2
+     direct P2P collectives eliminate NCCL overhead. On PCIe rigs without
+     NVLink, the launcher detects PCIe topology via `nvidia-smi topo -m` and
+     automatically switches to PCIe-safe NCCL collectives while keeping all
+     single-GPU SM70 MoE/GDN/QSA kernels active.
+5. **Known caveat — FP8 + native MTP-3/4 (`QWEN4_SPEC=mtp`):**
+   - `Qwen4-35B-A3B-FP8` with `--speculative-algorithm EAGLE` (MTP-3/4) can
+     occasionally emit malformed tool-call XML specifically under
+     `reasoning_effort="low"`. Use the default **DFlash2 block-8**
+     (`QWEN4_SPEC=dflash2`) or `QWEN4_SPEC=none` on FP8 — both pass 100% of
+     tool-calling, math, and vision tests, and FP8+DFlash2-8 outperforms
+     MTP-3/4 across workloads (`306.7` vs `214.0 tok/s` Math C1; `1,123` vs
+     `1,019 tok/s` steady C16).

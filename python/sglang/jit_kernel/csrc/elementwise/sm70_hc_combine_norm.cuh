@@ -11,17 +11,20 @@ struct Params {
   float eps;
 };
 
-__global__ __launch_bounds__(160) void apply_norm(Params p) {
+template <int H>
+__global__ __launch_bounds__(H / 16) void apply_norm(Params p) {
   using namespace device;
   using F2 = packed_t<half>;
   using V = AlignedVector<F2, 4>;
+  constexpr int kThreads = H / 16;
+  constexpr int kWarps = kThreads / 32;
   const int row = blockIdx.x / 4, branch = blockIdx.x % 4;
   const int t = threadIdx.x, warp_id = t / 32;
-  const half* yp = static_cast<const half*>(p.combine.block_output) + row * 2560;
-  const half* rp = static_cast<const half*>(p.combine.residual) + row * 10240 + branch * 2560;
-  half* op = static_cast<half*>(p.combine.output) + row * 10240 + branch * 2560;
-  const half* gp = p.gamma + branch * 2560;
-  half* np = p.normed + row * 10240 + branch * 2560;
+  const half* yp = static_cast<const half*>(p.combine.block_output) + row * H;
+  const half* rp = static_cast<const half*>(p.combine.residual) + row * (4 * H) + branch * H;
+  half* op = static_cast<half*>(p.combine.output) + row * (4 * H) + branch * H;
+  const half* gp = p.gamma + branch * H;
+  half* np = p.normed + row * (4 * H) + branch * H;
 
   float total = 0.f;
 #pragma unroll
@@ -32,9 +35,9 @@ __global__ __launch_bounds__(160) void apply_norm(Params p) {
 #pragma unroll
   for (int j = 0; j < 2; j++) {
     V r, y;
-    r.load(rp, t + j * 160);
-    y.load(yp, t + j * 160);
-    weight[j].load(gp, t + j * 160);
+    r.load(rp, t + j * kThreads);
+    y.load(yp, t + j * kThreads);
+    weight[j].load(gp, t + j * kThreads);
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       auto [rx, ry] = cast<fp32x2_t>(r[i]);
@@ -42,7 +45,7 @@ __global__ __launch_bounds__(160) void apply_norm(Params p) {
       // The following norm must consume the rounded combined FP16 value.
       x[j][i] = cast<F2>(fp32x2_t{rx + a * yx, ry + a * yy});
     }
-    x[j].store(op, t + j * 160);
+    x[j].store(op, t + j * kThreads);
   }
 #pragma unroll
   for (int j = 0; j < 2; j++) {
@@ -57,9 +60,9 @@ __global__ __launch_bounds__(160) void apply_norm(Params p) {
   if (t % 32 == 0) smem[warp_id] = squares;
   __syncthreads();
   if (warp_id == 0) {
-    float local = t < 5 ? smem[t] : 0.f;
+    float local = t < kWarps ? smem[t] : 0.f;
     float sum = warp::reduce_sum(local);
-    smem[t] = math::rsqrt(sum / 2560.f + p.eps);
+    smem[t] = math::rsqrt(sum / float(H) + p.eps);
   }
   __syncthreads();
   float factor = smem[warp_id];
@@ -72,7 +75,7 @@ __global__ __launch_bounds__(160) void apply_norm(Params p) {
       auto [wx, wy] = cast<fp32x2_t>(weight[j][i]);
       out[i] = cast<F2>(fp32x2_t{vx * factor * (1.f + wx), vy * factor * (1.f + wy)});
     }
-    out.store(np, t + j * 160);
+    out.store(np, t + j * kThreads);
   }
 }
 
@@ -91,25 +94,35 @@ void run(
   auto dev = SymbolicDevice{};
   dev.set_options<kDLCUDA>();
   auto rows = SymbolicSize{};
-  TensorMatcher({rows, 2560}).with_dtype<half>().with_device(dev).verify(y);
-  TensorMatcher({rows, 10240})
+  auto H = SymbolicSize{};
+  TensorMatcher({rows, H}).with_dtype<half>().with_device(dev).verify(y);
+  const int h = int(H.unwrap());
+  RuntimeCheck(h == 2560 || h == 2048, "sm70_hc_combine_norm supports H=2560 or H=2048");
+  TensorMatcher({rows, 4 * h})
       .with_dtype<half>()
       .with_device(dev)
       .verify(residual)
       .verify(normed_residual)
       .verify(output)
       .verify(normed);
-  TensorMatcher({4, 10240}).with_dtype<half>().with_device(dev).verify(inject);
-  TensorMatcher({10240}).with_dtype<half>().with_device(dev).verify(gamma);
+  TensorMatcher({4, 4 * h}).with_dtype<half>().with_device(dev).verify(inject);
+  TensorMatcher({4 * h}).with_dtype<half>().with_device(dev).verify(gamma);
   TensorMatcher({rows, 8, 4}).with_dtype<float>().with_device(dev).verify(partials);
   HcCombineSplitParams hc{
       y.data_ptr(), residual.data_ptr(), normed_residual.data_ptr(), inject.data_ptr(),
       output.data_ptr(), static_cast<float*>(partials.data_ptr())};
-  if (!precomputed) {
-    LaunchKernel(dim3(rows.unwrap(), 32), 32, dev.unwrap())(hc_combine_gate_kernel<4, 2560, false, half>, hc);
-  }
   Params p{hc, static_cast<const half*>(gamma.data_ptr()), static_cast<half*>(normed.data_ptr()), float(eps)};
-  LaunchKernel(rows.unwrap() * 4, 160, dev.unwrap())(apply_norm, p);
+  if (h == 2560) {
+    if (!precomputed) {
+      LaunchKernel(dim3(rows.unwrap(), 32), 32, dev.unwrap())(hc_combine_gate_kernel<4, 2560, false, half>, hc);
+    }
+    LaunchKernel(rows.unwrap() * 4, 160, dev.unwrap())(apply_norm<2560>, p);
+  } else {
+    if (!precomputed) {
+      LaunchKernel(dim3(rows.unwrap(), 32), 32, dev.unwrap())(hc_combine_gate_kernel<4, 2048, false, half>, hc);
+    }
+    LaunchKernel(rows.unwrap() * 4, 128, dev.unwrap())(apply_norm<2048>, p);
+  }
 }
 
 }  // namespace sglang::sm70_hc_combine_norm
