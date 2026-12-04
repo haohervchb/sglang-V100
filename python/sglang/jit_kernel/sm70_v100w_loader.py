@@ -183,6 +183,7 @@ def _build_signature(model: nn.Module, model_config: Any) -> dict[str, Any]:
         "w8a16_mode": os.environ.get("SGLANG_SM70_W8A16_MODE", "all"),
         "nv2_p2p": os.environ.get("SGLANG_SM70_NV2_P2P", "1"),
         "nv2_arena": os.environ.get("SGLANG_SM70_NV2_WEIGHT_ARENA", "1"),
+        **({"inkling2_opt": f"v3_w8_{os.environ.get('SGLANG_SM70_INKLING2_W8A16', '1')}"} if model.__class__.__name__.startswith("Inkling2") else {}),
     }
 
 
@@ -216,6 +217,8 @@ def _set_nested_tensor(model: nn.Module, full_name: str, tensor: torch.Tensor, k
     if kind == "param":
         existing = mod._parameters.get(leaf, None)
         if existing is not None:
+            if existing.requires_grad and not (tensor.is_floating_point() or tensor.is_complex()):
+                existing.requires_grad_(False)
             existing.data = tensor
         else:
             mod.register_parameter(leaf, nn.Parameter(tensor, requires_grad=False))

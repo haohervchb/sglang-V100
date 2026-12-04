@@ -267,6 +267,95 @@ def _attn_res_1cta_kernel(
         tl.store(Out + offs, acc.to(Out.dtype.element_ty), m2)
 
 
+def finalize_layer(
+    partial: torch.Tensor,
+    attn_out: torch.Tensor,
+    mlp_out: torch.Tensor,
+    is_boundary: bool,
+) -> torch.Tensor:
+    ext = _load_ext()
+    if (
+        ext is not None
+        and partial.is_cuda
+        and partial.dtype == torch.float32
+        and attn_out.dtype == torch.float16
+        and mlp_out.dtype == torch.float16
+        and partial.is_contiguous()
+        and attn_out.is_contiguous()
+        and mlp_out.is_contiguous()
+        and partial.numel() % 8 == 0
+    ):
+        if is_boundary:
+            out = torch.empty_like(partial)
+            ext.finalize_layer(out, attn_out, mlp_out, False)
+            return out
+        ext.finalize_layer(partial, attn_out, mlp_out, True)
+        return partial
+    delta = attn_out.float() + mlp_out.float()
+    return delta if is_boundary else (partial + delta)
+
+
+def qkvr_norm_clip(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    r: torch.Tensor,
+    q_scale: torch.Tensor,
+    r_scale: torch.Tensor,
+    tau: Optional[torch.Tensor],
+    nh: int,
+    nkv: int,
+    qk_thresh: float,
+    rel_thresh: float,
+    eps: float,
+    do_v_norm: bool,
+    *,
+    k_buf: Optional[torch.Tensor] = None,
+    v_buf: Optional[torch.Tensor] = None,
+    cache_loc: Optional[torch.Tensor] = None,
+    k_inv_scale: float = 1.0,
+    v_inv_scale: float = 1.0,
+    write_dense_kv: bool = True,
+    k_sw: Optional[torch.Tensor] = None,
+    k_scache: Optional[torch.Tensor] = None,
+    v_sw: Optional[torch.Tensor] = None,
+    v_scache: Optional[torch.Tensor] = None,
+    req_slots: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
+    tokens = q.shape[0]
+    q_out = torch.empty((tokens, nh, 128), dtype=q.dtype, device=q.device)
+    k_out = torch.empty((tokens, nkv, 128), dtype=k.dtype, device=k.device) if write_dense_kv else None
+    v_out = torch.empty((tokens, nkv, 128), dtype=v.dtype, device=v.device) if write_dense_kv else None
+    r_out = torch.empty((tokens, nh, 16), dtype=r.dtype, device=r.device)
+    if tokens == 0:
+        return q_out, k_out, v_out, r_out
+    ext = _load_ext()
+    if (
+        ext is not None
+        and q.dtype == torch.float16
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and v.stride(-1) == 1
+        and r.stride(-1) == 1
+    ):
+        kb = k_buf.view(-1, nkv, 128) if k_buf is not None else None
+        vb = v_buf.view(-1, nkv, 128) if v_buf is not None else None
+        ext.qkvr_norm_clip(
+            q, k, v, r, q_scale, r_scale, tau,
+            q_out, k_out, v_out, r_out,
+            kb, vb, cache_loc, float(k_inv_scale), float(v_inv_scale),
+            nh, nkv, float(qk_thresh), float(rel_thresh), float(eps), bool(do_v_norm),
+            k_sw, k_scache, v_sw, v_scache, req_slots,
+        )
+        return q_out, k_out, v_out, r_out
+    q_out = l2_clip(q.reshape(tokens, nh, 128), qk_thresh, eps, scale=q_scale, output_scale=tau)
+    k_out = l2_clip(k.reshape(tokens, nkv, 128), qk_thresh, eps)
+    v_3d = v.reshape(tokens, nkv, 128)
+    v_out = rms_norm(v_3d, None, eps) if do_v_norm else v_3d.contiguous()
+    r_out = l2_clip(r.reshape(tokens, nh, 16), rel_thresh, eps, scale=r_scale, output_scale=tau)
+    return q_out, k_out, v_out, r_out
+
+
 def block_attn_res(
     blocks: list[torch.Tensor],
     partial: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -278,6 +367,38 @@ def block_attn_res(
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Computes [Q, tokens, H] block attention residual (and optional fused RMSNorm)."""
+    ext = _load_ext()
+    n_src = len(blocks) + 1
+    if ext is not None and 1 <= n_src <= 8:
+        if isinstance(partial, tuple):
+            p_base, p_add = partial
+        else:
+            p_base, p_add = partial, None
+        hidden = p_base.shape[-1]
+        q2d = scaled_queries.reshape(-1, hidden)
+        n_q = q2d.shape[0]
+        if (
+            hidden == 2304
+            and n_q in (1, 3)
+            and p_base.is_cuda
+            and (
+                (p_base.dtype == torch.float32 and (p_add is None or (p_add.dtype == torch.float16 and p_add.is_cuda)))
+                or (p_base.dtype == torch.float16 and p_add is None)
+            )
+            and (norm_weights is None or norm_weights.dtype == torch.float16)
+        ):
+            srcs = [
+                b if (b.dtype in (torch.float32, torch.float16) and b.is_contiguous()) else (
+                    b.contiguous() if b.dtype == torch.float16 else b.float().contiguous()
+                )
+                for b in blocks
+            ]
+            srcs.append(p_base if p_base.is_contiguous() else p_base.contiguous())
+            add_h = (p_add if p_add.is_contiguous() else p_add.contiguous()) if p_add is not None else None
+            q2d_c = q2d if (q2d.dtype == torch.float32 and q2d.is_contiguous()) else q2d.float().contiguous()
+            nw_c = norm_weights.reshape(n_q, hidden).contiguous() if norm_weights is not None else None
+            out_fp16 = (out_dtype == torch.float16) if norm_weights is not None else (out_dtype == torch.float16)
+            return ext.block_attn_res(srcs, add_h, q2d_c, nw_c, bool(normalize_values), float(norm_eps), bool(out_fp16))
     last = partial[0] + partial[1] if isinstance(partial, tuple) else partial
     src_list = [*blocks, last]
     sources = torch.stack([s.float().contiguous() for s in src_list], dim=0)
@@ -372,23 +493,192 @@ def _msg_ctrl_epilogue_sm70(
     tl.store(Out + (k * T + t) * H + cols, mixed.to(Out.dtype.element_ty), mask)
 
 
+_ROUTER_LOGITS_WS: dict[int, torch.Tensor] = {}
+_W8_DQ_WS: dict[int, torch.Tensor] = {}
+_MSG_CTRL_PART_WS: dict[int, torch.Tensor] = {}
+
+
+def quantize_w8_u8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = _load_ext()
+    wc = w if (w.dtype == torch.float16 and w.is_contiguous()) else w.to(torch.float16).contiguous()
+    if ext is not None and wc.is_cuda:
+        return ext.quantize_w8_u8(wc)
+    wf = wc.float()
+    amax = wf.abs().amax(dim=-1).clamp(min=1e-8)
+    scale = (amax / 127.0).to(torch.float16)
+    q = torch.clamp(torch.round(wf / scale.float().unsqueeze(-1)), -127, 127).to(torch.int16) + 128
+    return q.to(torch.uint8).contiguous(), scale.contiguous()
+
+
+def dequant_u8_to_f16(w_u8: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
+    ext = _load_ext()
+    wc = w_u8 if w_u8.is_contiguous() else w_u8.contiguous()
+    sc = w_scale if w_scale.is_contiguous() else w_scale.contiguous()
+    if ext is not None and wc.is_cuda:
+        numel = wc.numel()
+        dev_idx = wc.device.index or 0
+        ws = _W8_DQ_WS.get(dev_idx)
+        if ws is None or ws.numel() < numel:
+            with torch.inference_mode(False):
+                ws = torch.empty(max(numel, 2304 * 4608), dtype=torch.float16, device=wc.device)
+            _W8_DQ_WS[dev_idx] = ws
+        out = ws[:numel].view(wc.shape)
+        ext.dequant_u8_to_f16(wc, sc, out)
+        return out
+    return ((wc.float() - 128.0) * sc.float().unsqueeze(-1)).to(torch.float16)
+
+
+def dense_fp16(
+    x_q: torch.Tensor,
+    w: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    x_k: Optional[torch.Tensor] = None,
+    x_v: Optional[torch.Tensor] = None,
+    sk: int = 0,
+    skv: int = 0,
+    w_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    ext = _load_ext()
+    if ext is None:
+        wf = dequant_u8_to_f16(w, w_scale) if (w.dtype == torch.uint8 and w_scale is not None) else w
+        if x_k is not None and x_v is not None:
+            k = torch.nn.functional.linear(x_k, wf[:sk], None if bias is None else bias[:sk])
+            v = torch.nn.functional.linear(x_v, wf[sk:skv], None if bias is None else bias[sk:skv])
+            q = torch.nn.functional.linear(x_q, wf[skv:], None if bias is None else bias[skv:])
+            return torch.cat((k, v, q), dim=-1)
+        return torch.nn.functional.linear(x_q, wf, bias)
+    xq = x_q if x_q.is_contiguous() else x_q.contiguous()
+    xk = (x_k if x_k.is_contiguous() else x_k.contiguous()) if x_k is not None else None
+    xv = (x_v if x_v.is_contiguous() else x_v.contiguous()) if x_v is not None else None
+    wc = w if w.is_contiguous() else w.contiguous()
+    ws = (w_scale if w_scale.is_contiguous() else w_scale.contiguous()) if w_scale is not None else None
+    bc = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else None
+    out_shape = (*xq.shape[:-1], wc.shape[-2])
+    out = torch.empty(out_shape, dtype=xq.dtype, device=xq.device)
+    ext.dense_fp16(xq, xk, xv, wc, ws, bc, out, int(sk), int(skv))
+    return out
+
+
+def router_topk8_sm70(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    topk: int,
+    route_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M = x.shape[0]
+    E = w.shape[0]
+    weights = torch.empty((M, topk), dtype=torch.float32, device=x.device)
+    ids = torch.empty((M, topk), dtype=torch.int32, device=x.device)
+    if M == 0:
+        return weights, ids
+    ext = _load_ext()
+    if ext is not None and M <= 16 and x.dtype == torch.float16 and w.dtype == torch.float16 and (w.shape[1] % 8 == 0):
+        dev_idx = x.device.index or 0
+        need_rows = 9 * M
+        ws = _ROUTER_LOGITS_WS.get(dev_idx)
+        if ws is None or ws.shape[0] < need_rows or ws.shape[1] < E:
+            with torch.inference_mode(False):
+                ws = torch.empty((max(need_rows, 9 * 32), E), dtype=torch.float32, device=x.device)
+            _ROUTER_LOGITS_WS[dev_idx] = ws
+        xc = x if x.is_contiguous() else x.contiguous()
+        ext.router_topk8(xc, w, bias, ws[:need_rows, :E], weights, ids, float(route_scale))
+        return weights, ids
+    logits = torch.mm(x, w.t()).float()
+    ext.topk8_logsigmoid(logits, bias, weights, ids, float(route_scale))
+    return weights, ids
+
+
 def message_controllers_3d(
     dest_3d: torch.Tensor,
     msgs_3d: torch.Tensor,
     down: torch.Tensor,
     gain: torch.Tensor,
-    forget: torch.Tensor,
+    forget: Optional[torch.Tensor] = None,
     *,
     eps: float = 1e-6,
     norm_weights: Optional[torch.Tensor] = None,
     norm_eps: float = 1e-6,
     out_dtype: torch.dtype = torch.float32,
+    down_scale: Optional[torch.Tensor] = None,
+    gf_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     num, tokens, H = msgs_3d.shape
     if tokens == 0:
         return torch.empty((num, 0, H), dtype=out_dtype, device=msgs_3d.device)
-    dest_c = dest_3d.contiguous()
-    msgs_c = msgs_3d.contiguous()
+    ext = _load_ext()
+    if (
+        ext is not None
+        and H == 2304
+        and down.dtype in (torch.float16, torch.uint8)
+        and (norm_weights is None or norm_weights.dtype == torch.float16)
+    ):
+        use_fp16_src = (dest_3d.dtype == torch.float16 and msgs_3d.dtype == torch.float16)
+        if use_fp16_src:
+            dest_c = dest_3d if dest_3d.is_contiguous() else dest_3d.contiguous()
+            msgs_c = msgs_3d if msgs_3d.is_contiguous() else msgs_3d.contiguous()
+        else:
+            dest_c = dest_3d if (dest_3d.dtype == torch.float32 and dest_3d.is_contiguous()) else dest_3d.float().contiguous()
+            msgs_c = msgs_3d if (msgs_3d.dtype == torch.float32 and msgs_3d.is_contiguous()) else msgs_3d.float().contiguous()
+        gf_w = gain if forget is None else torch.cat((gain, forget), dim=1)
+        nw = norm_weights.contiguous() if norm_weights is not None else None
+        out = torch.empty((num, tokens, H), dtype=out_dtype, device=msgs_c.device)
+        if tokens <= 4:
+            pair = torch.empty((num, tokens, 2 * H), dtype=torch.float16, device=msgs_c.device)
+            h_buf = torch.empty((num, tokens, down.shape[1]), dtype=torch.float16, device=msgs_c.device)
+            gf_raw = torch.empty((num, tokens, 2 * H), dtype=torch.float16, device=msgs_c.device)
+            ext.msg_ctrl_prep(dest_c, msgs_c, pair, float(eps))
+            ext.msg_ctrl_small_gemm(pair, down, down_scale, h_buf, gf_w, gf_scale, gf_raw)
+            ext.msg_ctrl_epilogue(dest_c, msgs_c, gf_raw, nw, out, float(norm_eps))
+            return out
+        if tokens <= 128 and down.shape[1] == 64:
+            pair = torch.empty((num, tokens, 2 * H), dtype=torch.float16, device=msgs_c.device)
+            h_buf = torch.empty((num, tokens, 64), dtype=torch.float16, device=msgs_c.device)
+            gf_raw = torch.empty((num, tokens, 2 * H), dtype=torch.float16, device=msgs_c.device)
+            ext.msg_ctrl_prep(dest_c, msgs_c, pair, float(eps))
+            if tokens <= 32:
+                sp = 16 if tokens <= 16 else 8
+                dev_idx = msgs_c.device.index or 0
+                need = num * sp * tokens * 64
+                pws = _MSG_CTRL_PART_WS.get(dev_idx)
+                if pws is None or pws.numel() < need:
+                    with torch.inference_mode(False):
+                        pws = torch.empty(max(need, 3 * 16 * 32 * 64), dtype=torch.float32, device=msgs_c.device)
+                    _MSG_CTRL_PART_WS[dev_idx] = pws
+                ext.msg_ctrl_down_splitk(pair, down, down_scale, pws[:need], h_buf)
+            else:
+                ext.dense_fp16(pair, None, None, down, down_scale, None, h_buf, 0, 0)
+            ext.dense_fp16(h_buf, None, None, gf_w, gf_scale, None, gf_raw, 0, 0)
+            ext.msg_ctrl_epilogue(dest_c, msgs_c, gf_raw, nw, out, float(norm_eps))
+            return out
+        if down.shape[1] == 64:
+            # Fused 2-kernel HMMA prefill: ZERO 75MB pair tensor & ZERO 75MB gf_raw tensor!
+            h_buf = torch.empty((num, tokens, 64), dtype=torch.float16, device=msgs_c.device)
+            ext.msg_ctrl_fused_prefill(
+                dest_c, msgs_c, down, down_scale, gf_w, gf_scale, nw, h_buf, out, float(eps), float(norm_eps)
+            )
+            return out
+        # Fallback for non-64 rank
+        dest_bcast = (dest_c.shape[0] == 1)
+        norm_bcast = (nw is not None and (nw.ndim == 1 or nw.shape[0] == 1))
+        pair = torch.empty((1, tokens, 2 * H), dtype=torch.float16, device=msgs_c.device)
+        for k in range(num):
+            dk = dest_c[0:1] if dest_bcast else dest_c[k:k + 1]
+            mk = msgs_c[k:k + 1]
+            ext.msg_ctrl_prep(dk, mk, pair, float(eps))
+            dn_k = dequant_u8_to_f16(down[k], down_scale[k]) if (down.dtype == torch.uint8 and down_scale is not None) else down[k]
+            h = torch.mm(pair[0], dn_k.T)
+            gf_k = dequant_u8_to_f16(gf_w[k], gf_scale[k]) if (gf_w.dtype == torch.uint8 and gf_scale is not None) else gf_w[k]
+            gf_raw = torch.mm(h, gf_k.T).unsqueeze(0)
+            del h
+            nwk = None if nw is None else (nw if norm_bcast else nw[k:k + 1])
+            ext.msg_ctrl_epilogue(dk, mk, gf_raw, nwk, out[k:k + 1], float(norm_eps))
+            del gf_raw
+        return out
+    dest_c = dest_3d if (dest_3d.dtype == torch.float32 and dest_3d.is_contiguous()) else dest_3d.float().contiguous()
+    msgs_c = msgs_3d if (msgs_3d.dtype == torch.float32 and msgs_3d.is_contiguous()) else msgs_3d.float().contiguous()
+
     dest_bcast = (dest_c.shape[0] == 1 and num > 1)
     pair = torch.empty((num, tokens, 2 * H), dtype=down.dtype, device=msgs_c.device)
     block = triton.next_power_of_2(H)
@@ -397,28 +687,20 @@ def message_controllers_3d(
     )
     h = torch.bmm(pair, down.transpose(1, 2))
     del pair
-    g_raw = torch.bmm(h, gain.transpose(1, 2))
-    f_raw = torch.bmm(h, forget.transpose(1, 2))
+    if forget is None:
+        gf_raw = torch.bmm(h, gain.transpose(1, 2))
+        g_raw, f_raw = gf_raw.split(H, dim=-1)
+    else:
+        g_raw = torch.bmm(h, gain.transpose(1, 2))
+        f_raw = torch.bmm(h, forget.transpose(1, 2))
     del h
     do_norm = norm_weights is not None
     nw = norm_weights.contiguous() if do_norm else dest_c
     norm_bcast = bool(do_norm and (nw.ndim == 1 or nw.shape[0] == 1))
     out = torch.empty((num, tokens, H), dtype=out_dtype, device=msgs_c.device)
     _msg_ctrl_epilogue_sm70[(num * tokens,)](
-        dest_c,
-        msgs_c,
-        g_raw,
-        f_raw,
-        nw,
-        out,
-        tokens,
-        norm_eps,
-        H,
-        dest_bcast,
-        do_norm,
-        norm_bcast,
-        block,
-        num_warps=4,
+        dest_c, msgs_c, g_raw.contiguous(), f_raw.contiguous(), nw, out,
+        tokens, norm_eps, H, dest_bcast, do_norm, norm_bcast, block, num_warps=4,
     )
     return out
 
@@ -912,7 +1194,7 @@ def _get_split_kv_ws(tokens: int, heads: int, splits: int, d: int, device: torch
     key = (device.index or 0, heads, splits)
     ws = _SPLIT_KV_WS.get(key)
     if ws is None or ws[0].shape[0] < tokens:
-        cap = max(tokens, 64)
+        cap = max(tokens, 256)
         with torch.inference_mode(False):
             mid_o = torch.empty((cap, heads, splits, d), dtype=torch.float32, device=device)
             mid_ml = torch.empty((cap, heads, splits, 2), dtype=torch.float32, device=device)
@@ -927,7 +1209,8 @@ def rel_extend_attention_gate_sink(
     v_ext: torch.Tensor,
     k_buf: torch.Tensor,
     v_buf: torch.Tensor,
-    rel_bias: torch.Tensor,
+    r_in: torch.Tensor,
+    rel_proj_t: torch.Tensor,
     gate: torch.Tensor,
     sinks: torch.Tensor,
     qo_indptr: torch.Tensor,
@@ -954,11 +1237,13 @@ def rel_extend_attention_gate_sink(
             k_ext = k_ext.contiguous()
         if not v_ext.is_contiguous():
             v_ext = v_ext.contiguous()
-        if not rel_bias.is_contiguous():
-            rel_bias = rel_bias.contiguous()
-        if not gate.is_contiguous():
+        if not r_in.is_contiguous():
+            r_in = r_in.contiguous()
+        if not rel_proj_t.is_contiguous():
+            rel_proj_t = rel_proj_t.contiguous()
+        if gate.stride(-1) != 1:
             gate = gate.contiguous()
-        if not sinks.is_contiguous():
+        if sinks.stride(-1) != 1:
             sinks = sinks.contiguous()
         y = torch.empty((tokens, heads * d), dtype=q.dtype, device=q.device)
         ext.rel_extend_attn(
@@ -967,7 +1252,8 @@ def rel_extend_attention_gate_sink(
             v_ext,
             kb,
             vb,
-            rel_bias,
+            r_in,
+            rel_proj_t,
             gate,
             sinks,
             qo_indptr,
@@ -981,6 +1267,7 @@ def rel_extend_attention_gate_sink(
             float(v_descale),
         )
         return y
+    rel_bias = torch.mm(r_in.reshape(tokens * heads, -1), rel_proj_t.t()).view(tokens, heads, -1)
 
     is_fp8 = kb.dtype in (torch.float8_e5m2, torch.float8_e4m3fn)
     o = torch.empty_like(q)
@@ -1009,11 +1296,12 @@ def rel_extend_attention_gate_sink(
 
 def rel_split_kv_attention_gate_sink(
     q: torch.Tensor,
-    k_ext: torch.Tensor,
-    v_ext: torch.Tensor,
+    k_ext: Optional[torch.Tensor],
+    v_ext: Optional[torch.Tensor],
     k_buf: torch.Tensor,
     v_buf: torch.Tensor,
-    rel_bias: torch.Tensor,
+    r_in: torch.Tensor,
+    rel_proj_t: torch.Tensor,
     gate: torch.Tensor,
     sinks: torch.Tensor,
     qo_indptr: Optional[torch.Tensor],
@@ -1033,7 +1321,7 @@ def rel_split_kv_attention_gate_sink(
     y = torch.empty((tokens, heads * d), dtype=q.dtype, device=q.device)
     if tokens == 0:
         return y
-    kv_heads = k_ext.shape[1]
+    kv_heads = k_buf.shape[1] if k_buf.ndim == 3 else k_ext.shape[1]
     group = heads // kv_heads
     kb = k_buf.view(-1, kv_heads, d)
     vb = v_buf.view(-1, kv_heads, d)
@@ -1041,17 +1329,31 @@ def rel_split_kv_attention_gate_sink(
     if ext is not None and d == 128 and group <= 4 and kb.dtype in (torch.float16, torch.float8_e5m2, torch.uint8):
         if not q.is_contiguous():
             q = q.contiguous()
-        if not k_ext.is_contiguous():
+        if k_ext is not None and not k_ext.is_contiguous():
             k_ext = k_ext.contiguous()
-        if not v_ext.is_contiguous():
+        if v_ext is not None and not v_ext.is_contiguous():
             v_ext = v_ext.contiguous()
-        if not rel_bias.is_contiguous():
-            rel_bias = rel_bias.contiguous()
-        if not gate.is_contiguous():
+        if not r_in.is_contiguous():
+            r_in = r_in.contiguous()
+        if not rel_proj_t.is_contiguous():
+            rel_proj_t = rel_proj_t.contiguous()
+        if gate.stride(-1) != 1:
             gate = gate.contiguous()
-        if not sinks.is_contiguous():
+        if sinks.stride(-1) != 1:
             sinks = sinks.contiguous()
-        splits = 8 if window >= 0 else 32
+        batch_sz = tokens if is_decode else (qo_indptr.shape[0] - 1)
+        bk = batch_sz * kv_heads
+        is_swa = (window >= 0 and window <= 1024)
+        if is_decode:
+            if is_swa:
+                splits = 16 if bk <= 32 else 8
+            else:
+                splits = 32 if bk <= 4 else (16 if bk <= 16 else (8 if bk <= 32 else 4))
+        else:
+            if is_swa:
+                splits = 16 if bk <= 4 else (8 if bk <= 16 else (4 if bk <= 32 else 2))
+            else:
+                splits = 32 if bk <= 4 else (16 if bk <= 16 else (8 if bk <= 32 else 4))
         ws_o, ws_ml = _get_split_kv_ws(tokens, heads, splits, d, q.device)
         ext.rel_split_kv_attn(
             q,
@@ -1059,7 +1361,8 @@ def rel_split_kv_attention_gate_sink(
             v_ext,
             kb,
             vb,
-            rel_bias,
+            r_in,
+            rel_proj_t,
             gate,
             sinks,
             qo_indptr,
@@ -1076,6 +1379,7 @@ def rel_split_kv_attention_gate_sink(
             float(v_descale),
         )
         return y
+    rel_bias = torch.mm(r_in.reshape(tokens * heads, -1), rel_proj_t.t()).view(tokens, heads, -1)
 
     lp = 1 if is_decode else triton.next_power_of_2(max_extend_len)
     bm = max(16, triton.next_power_of_2(group * lp))
@@ -1269,3 +1573,45 @@ def rnn_step_sm70(
             num_warps=2,
         )
     return new_state, latent
+
+
+def dspark_draft_attention_sm70(
+    q: torch.Tensor,
+    k_ext: torch.Tensor,
+    v_ext: torch.Tensor,
+    o_out: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    sm_scale: float,
+    *,
+    window: int = -1,
+    is_causal: bool = False,
+) -> bool:
+    ext = _load_ext()
+    if ext is None:
+        return False
+    tokens, heads, d = q.shape
+    if tokens == 0:
+        return True
+    kv_heads = k_buf.shape[1]
+    group = heads // kv_heads
+    if d != 128 or group > 4 or q.dtype != torch.float16 or k_buf.dtype != torch.float16:
+        return False
+    batch_sz = qo_indptr.shape[0] - 1
+    bk = batch_sz * kv_heads
+    is_swa = (window > 0 and window <= 1024)
+    if is_swa:
+        splits = 16 if bk <= 4 else (8 if bk <= 16 else (4 if bk <= 32 else 2))
+    else:
+        splits = 32 if bk <= 4 else (16 if bk <= 16 else (8 if bk <= 32 else 4))
+    ws_o, ws_ml = _get_split_kv_ws(tokens, heads, splits, d, q.device)
+    ext.dspark_draft_attn(
+        q, k_ext, v_ext, k_buf, v_buf,
+        qo_indptr, kv_indptr, kv_indices,
+        ws_o, ws_ml, o_out,
+        float(sm_scale), int(window), bool(is_causal),
+    )
+    return True

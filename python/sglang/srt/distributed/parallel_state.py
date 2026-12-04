@@ -617,15 +617,24 @@ class GroupCoordinator:
         if (
             getattr(self, "_sm70_nv2_p2p", False)
             and not is_in_piecewise_cuda_graph()
-            and input_.numel() * input_.element_size() > 16 * 1024 * 1024
         ):
-            from sglang.jit_kernel.sm70_nv2_p2p import (
-                all_reduce_2shot_f16,
-                can_all_reduce_2shot,
-            )
+            nbytes = input_.numel() * input_.element_size()
+            if nbytes <= 768 * 1024:
+                from sglang.jit_kernel.sm70_nv2_p2p import (
+                    can_push_ar,
+                    push_ar_f16,
+                )
 
-            if can_all_reduce_2shot(input_):
-                return all_reduce_2shot_f16(input_)
+                if can_push_ar(input_):
+                    return push_ar_f16(input_)
+            elif nbytes > 16 * 1024 * 1024:
+                from sglang.jit_kernel.sm70_nv2_p2p import (
+                    all_reduce_2shot_f16,
+                    can_all_reduce_2shot,
+                )
+
+                if can_all_reduce_2shot(input_):
+                    return all_reduce_2shot_f16(input_)
 
         outplace_all_reduce_method = None
         if (

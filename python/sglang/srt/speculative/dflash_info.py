@@ -380,55 +380,65 @@ class DFlashVerifyInput(SpecInput):
             return empty, empty.to(torch.int32), empty, []
 
         bs = batch.batch_size()
-        device = logits_output.next_token_logits.device
-
-        sampling_info = batch.sampling_info
-        if sampling_info is not None:
-            if len(sampling_info) != bs:
-                raise RuntimeError(
-                    "DFLASH verify sampling_info size mismatch: "
-                    f"len(sampling_info)={len(sampling_info)}, bs={bs}."
-                )
-            apply_dflash_verify_logits_adjustments(
-                next_token_logits=logits_output.next_token_logits,
-                sampling_info=sampling_info,
-                draft_token_num=self.draft_token_num,
-            )
-
         candidates = self.draft_token.view(bs, self.draft_token_num)
-        if (
-            sampling_info is not None
-            and not sampling_info.is_all_greedy
-            and is_dflash_sampling_verify_available()
-        ):
-            top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
-            correct_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
-                candidates=candidates,
-                next_token_logits=logits_output.next_token_logits,
-                sampling_info=sampling_info,
-                max_top_k=max(max(top_ks), 1) if top_ks else 1,
-                uniform_top_k_value=(
-                    top_ks[0]
-                    if top_ks and all(top_k == top_ks[0] for top_k in top_ks)
-                    else None
-                ),
-                sampling_positions=self.positions.view(bs, self.draft_token_num)[:, 0],
-                selector_candidate_ids=self.selector_candidate_ids,
-                selector_q_rows=self.selector_q_rows,
-            )
-            correct_len, bonus = synchronize_dflash_sampling_results(
-                correct_len=correct_len,
-                bonus=bonus,
-                tp_group=get_tp_group(),
-            )
-        else:
-            target_predict = torch.argmax(logits_output.next_token_logits, dim=-1).view(
+        if logits_output.greedy_token_ids is not None:
+            device = logits_output.greedy_token_ids.device
+            target_predict = logits_output.greedy_token_ids.view(
                 bs, self.draft_token_num
             )
             correct_len, bonus = compute_dflash_correct_drafts_and_bonus(
                 candidates=candidates,
                 target_predict=target_predict,
             )
+        else:
+            device = logits_output.next_token_logits.device
+
+            sampling_info = batch.sampling_info
+            if sampling_info is not None:
+                if len(sampling_info) != bs:
+                    raise RuntimeError(
+                        "DFLASH verify sampling_info size mismatch: "
+                        f"len(sampling_info)={len(sampling_info)}, bs={bs}."
+                    )
+                apply_dflash_verify_logits_adjustments(
+                    next_token_logits=logits_output.next_token_logits,
+                    sampling_info=sampling_info,
+                    draft_token_num=self.draft_token_num,
+                )
+
+            if (
+                sampling_info is not None
+                and not sampling_info.is_all_greedy
+                and is_dflash_sampling_verify_available()
+            ):
+                top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
+                correct_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+                    candidates=candidates,
+                    next_token_logits=logits_output.next_token_logits,
+                    sampling_info=sampling_info,
+                    max_top_k=max(max(top_ks), 1) if top_ks else 1,
+                    uniform_top_k_value=(
+                        top_ks[0]
+                        if top_ks and all(top_k == top_ks[0] for top_k in top_ks)
+                        else None
+                    ),
+                    sampling_positions=self.positions.view(bs, self.draft_token_num)[:, 0],
+                    selector_candidate_ids=self.selector_candidate_ids,
+                    selector_q_rows=self.selector_q_rows,
+                )
+                correct_len, bonus = synchronize_dflash_sampling_results(
+                    correct_len=correct_len,
+                    bonus=bonus,
+                    tp_group=get_tp_group(),
+                )
+            else:
+                target_predict = torch.argmax(logits_output.next_token_logits, dim=-1).view(
+                    bs, self.draft_token_num
+                )
+                correct_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                    candidates=candidates,
+                    target_predict=target_predict,
+                )
 
         # Single D2H transfer: candidates[1:] + correct_len + bonus
         packed = torch.cat(

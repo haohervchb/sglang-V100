@@ -83,11 +83,17 @@ def _is_strict_greedy_forward_batch(forward_batch: ForwardBatch) -> bool:
     if not _v100_greedy_tp_top1_enabled() or forward_batch.is_prefill_only:
         return False
     mode = forward_batch.forward_mode
-    if mode.is_target_verify() or not (mode.is_decode() or mode.is_extend()):
-        return False
     spec_algorithm = forward_batch.spec_algorithm
-    if spec_algorithm is not None and not spec_algorithm.is_none():
-        return False
+    is_dflash_verify = (
+        mode.is_target_verify()
+        and spec_algorithm is not None
+        and spec_algorithm.is_dflash()
+    )
+    if not is_dflash_verify:
+        if mode.is_target_verify() or not (mode.is_decode() or mode.is_extend()):
+            return False
+        if spec_algorithm is not None and not spec_algorithm.is_none():
+            return False
     sampling = forward_batch.sampling_info
     if sampling is None or not sampling.is_all_greedy:
         return False

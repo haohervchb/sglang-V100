@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from typing import Optional
 
@@ -7,7 +8,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.jit_kernel.sm70_inkling2_ops import mix_rmsnorm, rnn_step_sm70
+from sglang.jit_kernel.sm70_inkling2_ops import (
+    dense_fp16,
+    mix_rmsnorm,
+    quantize_w8_u8,
+    rms_norm,
+    rnn_step_sm70,
+)
 from sglang.srt.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear
@@ -35,6 +42,8 @@ class Inkling2MTPHead(nn.Module):
         self.dflare_norm = RMSNorm(self.hidden_size, eps=rms_norm_eps)
         self._fold_weight: Optional[torch.Tensor] = None
         self._fold_bias: Optional[torch.Tensor] = None
+        self._fold_w8: Optional[torch.Tensor] = None
+        self._fold_s8: Optional[torch.Tensor] = None
         self.step_softcap: Optional[float] = None
         self.step_vocab_limit: int = self.vocab_size
 
@@ -54,6 +63,8 @@ class Inkling2MTPHead(nn.Module):
             folded_b = head @ bias
             self._fold_weight[rows].copy_(folded_w.to(self._fold_weight.dtype))
             self._fold_bias[rows].copy_(folded_b.to(self._fold_bias.dtype))
+        if os.environ.get("SGLANG_SM70_INKLING2_W8A16", "1") != "0" and self._fold_weight.dtype == torch.float16:
+            self._fold_w8, self._fold_s8 = quantize_w8_u8(self._fold_weight)
 
 
 class Inkling2ForConditionalGenerationMTP(DFlashDraftModel):
@@ -128,6 +139,18 @@ class Inkling2ForConditionalGenerationMTP(DFlashDraftModel):
             )
             attn.k_norm_ctx = RMSNorm(attn.head_dim, eps=eps)
             layer.dflare_norm = RMSNorm(hidden, eps=eps)
+            if int(get_tensor_model_parallel_world_size()) == 4 and getattr(get_tp_group(), "_sm70_nv2_p2p", False):
+                from sglang.srt.models.inkling2 import _inkling2_all_reduce
+                for rp in (attn.o_proj, layer.mlp.down_proj):
+                    if getattr(rp, "reduce_results", False):
+                        rp.reduce_results = False
+                        orig_fwd = rp.forward
+                        def _make_nv2_fwd(fn):
+                            def _nv2_fwd(x):
+                                out, bias = fn(x)
+                                return _inkling2_all_reduce(out), bias
+                            return _nv2_fwd
+                        rp.forward = _make_nv2_fwd(orig_fwd)
 
     def _to_runtime_dtype(self, tensor: torch.Tensor) -> torch.Tensor:
         runtime_dtype = self.mask_embed.dtype
@@ -269,15 +292,30 @@ class Inkling2ForConditionalGenerationMTP(DFlashDraftModel):
 
         flat_h = pred_hidden.reshape(-1, pred_hidden.shape[-1]).to(weight.dtype)
         if valid_rows > 0:
-            local_base = torch.matmul(flat_h, weight[:valid_rows].T).view(
-                bs, self.gamma, valid_rows
-            )
+            w8 = getattr(lm_head, "_w8_u8", None)
+            s8 = getattr(lm_head, "_w8_s8", None)
+            if 0 < flat_h.shape[0] <= 16 and flat_h.dtype == torch.float16 and w8 is not None and s8 is not None and w8.numel() > 0:
+                local_base = dense_fp16(flat_h, w8[:valid_rows], w_scale=s8[:valid_rows]).view(
+                    bs, self.gamma, valid_rows
+                )
+            elif 0 < flat_h.shape[0] <= 16 and flat_h.dtype == torch.float16 and weight.dtype == torch.float16:
+                local_base = dense_fp16(flat_h, weight[:valid_rows]).view(
+                    bs, self.gamma, valid_rows
+                )
+            else:
+                local_base = torch.matmul(flat_h, weight[:valid_rows].T).view(
+                    bs, self.gamma, valid_rows
+                )
             fold_w = self.markov_head._fold_weight[:valid_rows]
             fold_b = self.markov_head._fold_bias[:valid_rows]
+            fold_w8 = self.markov_head._fold_w8[:valid_rows] if self.markov_head._fold_w8 is not None else None
+            fold_s8 = self.markov_head._fold_s8[:valid_rows] if self.markov_head._fold_s8 is not None else None
         else:
             local_base = None
             fold_w = None
             fold_b = None
+            fold_w8 = None
+            fold_s8 = None
 
         state = pred_hidden.new_zeros((bs, self.markov_head.markov_rank))
         f_rnn = self._f_rnn_rows[:bs].to(pred_hidden.dtype)
@@ -303,7 +341,11 @@ class Inkling2ForConditionalGenerationMTP(DFlashDraftModel):
                 inp_buf=inp_buf,
             )
             if valid_rows > 0:
-                step_logits = local_base[:, step, :] + F.linear(latent, fold_w, fold_b)
+                if 0 < bs <= 16 and latent.dtype == torch.float16 and fold_w8 is not None and fold_s8 is not None:
+                    fold_proj = dense_fp16(latent, fold_w8, fold_b, w_scale=fold_s8)
+                else:
+                    fold_proj = F.linear(latent, fold_w, fold_b)
+                step_logits = local_base[:, step, :] + fold_proj
                 local_vals, local_ids = torch.max(step_logits, dim=-1)
                 global_ids = local_ids + start_idx
             else:
@@ -314,14 +356,8 @@ class Inkling2ForConditionalGenerationMTP(DFlashDraftModel):
                     (bs,), dtype=torch.int64, device=pred_hidden.device
                 )
 
-            if tp_size == 1:
-                previous = global_ids.long()
-            else:
-                # 30*tanh(x/30) is strictly monotonic, so argmax is invariant!
-                cands = torch.stack((local_vals.float(), global_ids.float()), dim=-1)
-                gathered = tp_group.all_gather(cands, dim=-1).reshape(bs, tp_size, 2)
-                best_rank = gathered[..., 0].argmax(dim=-1, keepdim=True)
-                previous = torch.gather(gathered[..., 1], 1, best_rank).squeeze(1).long()
+            from sglang.srt.models.inkling2 import _inkling2_tp_top1_gather
+            previous = _inkling2_tp_top1_gather(local_vals, global_ids, tp_size)
             proposed.append(previous)
 
         return torch.stack(proposed, dim=1)

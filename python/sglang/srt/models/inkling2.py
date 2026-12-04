@@ -12,16 +12,31 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.jit_kernel.sm70_inkling2_moe import load_moe_ext
 from sglang.jit_kernel.sm70_inkling2_ops import (
     _load_ext,
     block_attn_res,
+    dense_fp16,
+    dequant_u8_to_f16,
+    finalize_layer,
     l2_clip,
     message_controllers,
     message_controllers_3d,
+    qkvr_norm_clip,
+    quantize_w8_u8,
     rel_extend_attention_gate_sink,
     rel_split_kv_attention_gate_sink,
     rms_norm,
+    router_topk8_sm70,
 )
+
+
+def _w8a16_enabled() -> bool:
+    return os.environ.get("SGLANG_SM70_INKLING2_W8A16", "1") != "0"
+
+
+def _fp16_blocks_enabled() -> bool:
+    return os.environ.get("SGLANG_SM70_INKLING2_FP16_BLOCKS", "1") != "0"
 from sglang.srt.configs.inkling2 import (
     Inkling2LoopMMConfig,
     Inkling2MMConfig,
@@ -81,6 +96,56 @@ DECODE_MOE_MAX_TOKENS = 32
 
 def _add_prefix(name: str, prefix: str) -> str:
     return f"{prefix}.{name}" if prefix else name
+
+
+def _inkling2_all_reduce(x: torch.Tensor) -> torch.Tensor:
+    if get_tensor_model_parallel_world_size() <= 1:
+        return x
+    tp_group = get_tp_group()
+    if getattr(tp_group, "_sm70_nv2_p2p", False):
+        from sglang.jit_kernel import sm70_nv2_p2p as nv2
+        nbytes = x.numel() * x.element_size()
+        if nbytes <= 768 * 1024 and nv2.can_push_ar(x):
+            return nv2.push_ar_f16(x)
+        if nbytes <= 16 * 1024 * 1024 and nv2.can_all_reduce_2shot(x):
+            return nv2.all_reduce_2shot_f16(x)
+        if nbytes > 16 * 1024 * 1024 and tp_group.pynccl_comm is not None:
+            with tp_group.pynccl_comm.change_state(enable=True):
+                tp_group.pynccl_comm.all_reduce(x)
+            return x
+    return tensor_model_parallel_all_reduce(x)
+
+
+def _inkling2_tp_top1_gather(
+    local_vals: torch.Tensor,
+    global_ids: torch.Tensor,
+    tp_size: int,
+) -> torch.Tensor:
+    if tp_size == 1:
+        return global_ids.long()
+    tp_group = get_tp_group()
+    bs = int(local_vals.shape[0])
+    if tp_size in (2, 4) and getattr(tp_group, "_sm70_nv2_p2p", False):
+        from sglang.jit_kernel import sm70_nv2_p2p as nv2
+        ext = _load_ext()
+        if ext is not None and bs > 0:
+            buf = torch.empty((tp_size, bs, 4), dtype=torch.float16, device=local_vals.device)
+            if nv2.can_push_ar(buf):
+                ext.pack_tp_top1_push_ar(
+                    local_vals.contiguous(),
+                    global_ids.long().contiguous(),
+                    buf,
+                    int(tp_group.rank_in_group),
+                    int(tp_size),
+                )
+                nv2.push_ar_f16(buf)
+                out_ids = torch.empty((bs,), dtype=torch.int64, device=local_vals.device)
+                ext.unpack_tp_top1_push_ar(buf, out_ids, int(tp_size))
+                return out_ids
+    cands = torch.stack((local_vals.float(), global_ids.float()), dim=-1)
+    gathered = tp_group.all_gather(cands, dim=-1).reshape(bs, tp_size, 2)
+    best_rank = gathered[..., 0].argmax(dim=-1, keepdim=True)
+    return torch.gather(gathered[..., 1], 1, best_rank).squeeze(1).long()
 
 
 class AttentionSources(NamedTuple):
@@ -172,6 +237,12 @@ class RelLogitsProj(nn.Module):
         self.proj = nn.Parameter(
             torch.empty(d_rel, rel_extent, dtype=torch.float16), requires_grad=False
         )
+        self._proj_t: Optional[torch.Tensor] = None
+
+    def get_proj_t(self) -> torch.Tensor:
+        if self._proj_t is None or self._proj_t.device != self.proj.device:
+            self._proj_t = self.proj.data.t().contiguous()
+        return self._proj_t
 
     def forward(self, r: torch.Tensor) -> torch.Tensor:
         # r: [tokens, heads, d_rel] -> [tokens, heads, rel_extent]
@@ -439,8 +510,9 @@ class Inkling2ShortConvolution(nn.Module):
     ) -> torch.Tensor:
         if x.shape[0] == 0:
             return x
-        x = x.contiguous()
-        y = torch.empty_like(x)
+        if x.stride(-1) != 1:
+            x = x.contiguous()
+        y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         stream_idx = 2 * visit_id + self.stream_offset
         if self.is_kv:
             cache = sconv_pool.kv_cache[stream_idx]
@@ -451,9 +523,11 @@ class Inkling2ShortConvolution(nn.Module):
 
         if self.is_dynamic:
             assert dynamic_input is not None
-            dyn = F.linear(dynamic_input.to(x.dtype), self.weight_proj).view(
-                x.shape[0], self.n_heads, self.kernel_size
-            ).contiguous()
+            di = dynamic_input if dynamic_input.dtype == x.dtype else dynamic_input.to(x.dtype)
+            if 0 < x.shape[0] <= 16 and di.dtype == torch.float16:
+                dyn = dense_fp16(di, self.weight_proj).view(x.shape[0], self.n_heads, self.kernel_size)
+            else:
+                dyn = F.linear(di, self.weight_proj).view(x.shape[0], self.n_heads, self.kernel_size).contiguous()
             w = self.static_w
         else:
             if self._weight_2d_cache is None:
@@ -477,6 +551,48 @@ class Inkling2ShortConvolution(nn.Module):
             sconv_pool.cur_verify_width,
         )
         return y
+
+    def forward_finalize(
+        self,
+        x: torch.Tensor,
+        sconv_pool: Inkling2ShortConvPool,
+        visit_id: int,
+        attn_out: torch.Tensor,
+        state: "Inkling2AttnResState",
+        layer_id: int,
+    ) -> None:
+        if x.shape[0] == 0:
+            state.finalize_layer(layer_id, attn_out, x)
+            return
+        ext = _load_ext()
+        if ext is None or self.is_dynamic or x.dtype != torch.float16:
+            y = self.forward(x, sconv_pool, visit_id)
+            state.finalize_layer(layer_id, attn_out, y)
+            return
+        x_c = x if x.is_contiguous() else x.contiguous()
+        a_c = attn_out if attn_out.is_contiguous() else attn_out.contiguous()
+        if self._weight_2d_cache is None or self._weight_2d_cache.device != x_c.device:
+            self.prepare_weights()
+        w2d = self._weight_2d_cache
+        stream_idx = 2 * visit_id + self.stream_offset
+        cache = sconv_pool.h_cache[stream_idx]
+        vwin = sconv_pool.h_verify[stream_idx] if sconv_pool.mode == 2 else None
+        is_bdy = state.attn_res.is_block_boundary(layer_id)
+        if is_bdy:
+            state.blocks.append(state.partial.half() if _fp16_blocks_enabled() else state.partial)
+            new_partial = torch.empty_like(state.partial)
+            ext.sconv_finalize(
+                x_c, w2d, cache, vwin,
+                sconv_pool.req_slots, sconv_pool.qo_indptr, sconv_pool.seq_idx_map,
+                a_c, new_partial, sconv_pool.mode, sconv_pool.cur_verify_width, False,
+            )
+            state.partial = new_partial
+        else:
+            ext.sconv_finalize(
+                x_c, w2d, cache, vwin,
+                sconv_pool.req_slots, sconv_pool.qo_indptr, sconv_pool.seq_idx_map,
+                a_c, state.partial, sconv_pool.mode, sconv_pool.cur_verify_width, True,
+            )
 
 
 class Inkling2Attention(nn.Module):
@@ -518,13 +634,18 @@ class Inkling2Attention(nn.Module):
             bias=config.q_bias,
             prefix=_add_prefix("kvqr", prefix),
         )
+        self._kvqr_pad = (8 - (sum(self.split_sizes) % 8)) % 8
+        self._kvqr_split_all = [*self.split_sizes, self._kvqr_pad] if self._kvqr_pad else list(self.split_sizes)
+        self._kvqr_split_q = [*self.split_sizes[2:], self._kvqr_pad] if self._kvqr_pad else list(self.split_sizes[2:])
         self.wo_ud = RowParallelLinear(
             self.num_total_heads * self.head_dim,
             self.hidden_size,
             bias=config.o_bias,
-            reduce_results=True,
+            reduce_results=False,
             prefix=_add_prefix("wo_ud", prefix),
         )
+        self.register_buffer("_kvqr_s8", torch.empty(0, dtype=torch.float16))
+        self.register_buffer("_wo_s8", torch.empty(0, dtype=torch.float16))
 
         kv_dim = self.num_tp_kv_heads * self.head_dim
         self.k_sconv = Inkling2ShortConvolution(
@@ -606,21 +727,53 @@ class Inkling2Attention(nn.Module):
             ]
         )
 
+    def prepare_weights(self) -> None:
+        self.k_sconv.prepare_weights()
+        self.v_sconv.prepare_weights()
+        self.rel_logits_proj._proj_t = self.rel_logits_proj.proj.data.t().contiguous()
+        # Pad kvqr output rows to multiple of 8 so Volta cuBLAS stays in HMMA Tensor Cores (1.9x faster!)
+        if self._kvqr_pad > 0 and self.kvqr.weight.shape[0] == sum(self.split_sizes):
+            self.kvqr.weight.data = F.pad(self.kvqr.weight.data, (0, 0, 0, self._kvqr_pad)).contiguous()
+            if self.kvqr.bias is not None:
+                self.kvqr.bias.data = F.pad(self.kvqr.bias.data, (0, self._kvqr_pad)).contiguous()
+        if _w8a16_enabled():
+            if self.kvqr.weight.dtype == torch.float16:
+                w8, s8 = quantize_w8_u8(self.kvqr.weight.data)
+                self.kvqr.weight = nn.Parameter(w8, requires_grad=False)
+                self._kvqr_s8 = s8
+            if self.wo_ud.weight.dtype == torch.float16:
+                w8, s8 = quantize_w8_u8(self.wo_ud.weight.data)
+                self.wo_ud.weight = nn.Parameter(w8, requires_grad=False)
+                self._wo_s8 = s8
+
     def _project_sources(self, sources: AttentionSources):
-        if sources.q is sources.k and sources.q is sources.v:
-            proj, _ = self.kvqr(sources.q)
-            k, v, q, r, gate, sinks = proj.split(self.split_sizes, dim=-1)
-            return q, k, v, r, gate, sinks
-        # Source-grouped contiguous weight slices: 1.0x FLOPs instead of 3.0x FLOPs!
         w = self.kvqr.weight
+        ws = self._kvqr_s8 if (w.dtype == torch.uint8 and self._kvqr_s8.numel() > 0) else None
         b = self.kvqr.bias
+        M = sources.q.shape[0]
+        if sources.q is sources.k and sources.q is sources.v:
+            if 0 < M <= 64 and sources.q.dtype == torch.float16:
+                proj = dense_fp16(sources.q, w, b, w_scale=ws)
+            else:
+                wf = dequant_u8_to_f16(w, ws) if ws is not None else w
+                proj = F.linear(sources.q, wf, b)
+            parts = proj.split(self._kvqr_split_all, dim=-1)
+            k, v, q, r, gate, sinks = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+            return q, k, v, r, gate, sinks
         sk = self.split_sizes[QKVR_SHARD_K]
         sv = self.split_sizes[QKVR_SHARD_V]
         skv = sk + sv
-        k = F.linear(sources.k, w[:sk], None if b is None else b[:sk])
-        v = F.linear(sources.v, w[sk:skv], None if b is None else b[sk:skv])
-        qrgs = F.linear(sources.q, w[skv:], None if b is None else b[skv:])
-        q, r, gate, sinks = qrgs.split(self.split_sizes[2:], dim=-1)
+        if 0 < M <= 128 and sources.q.dtype == torch.float16 and (sk % 16 == 0) and (sv % 16 == 0):
+            proj = dense_fp16(sources.q, w, b, x_k=sources.k, x_v=sources.v, sk=sk, skv=skv, w_scale=ws)
+            parts = proj.split(self._kvqr_split_all, dim=-1)
+            k, v, q, r, gate, sinks = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+            return q, k, v, r, gate, sinks
+        wf = dequant_u8_to_f16(w, ws) if ws is not None else w
+        k = F.linear(sources.k, wf[:sk], None if b is None else b[:sk])
+        v = F.linear(sources.v, wf[sk:skv], None if b is None else b[sk:skv])
+        qrgs = F.linear(sources.q, wf[skv:], None if b is None else b[skv:])
+        parts = qrgs.split(self._kvqr_split_q, dim=-1)
+        q, r, gate, sinks = parts[0], parts[1], parts[2], parts[3]
         return q, k, v, r, gate, sinks
 
     def forward(
@@ -632,6 +785,8 @@ class Inkling2Attention(nn.Module):
         *,
         pass_idx: int = 0,
         visit_id: int = 0,
+        global_tau: Optional[torch.Tensor] = None,
+        swa_out_cache_loc: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         sources = (
             AttentionSources(hidden_states, hidden_states, hidden_states)
@@ -641,59 +796,113 @@ class Inkling2Attention(nn.Module):
         q, k, v, r, gate, sinks = self._project_sources(sources)
         tokens = q.shape[0]
         if tokens == 0:
-            return self.wo_ud(q.new_empty((0, self.num_tp_heads * self.head_dim)))[0]
+            return q.new_empty((0, self.hidden_size))
 
-        k = self.k_sconv(
-            k, sconv_pool, visit_id, dynamic_input=None if self.is_local else sources.k
+        fmode = forward_batch.forward_mode
+        is_dec = fmode.is_decode_or_idle()
+        fuse_kv_sconv = (
+            is_dec
+            and sconv_pool.mode == 0
+            and not self.k_sconv.is_dynamic
+            and not self.v_sconv.is_dynamic
+            and q.dtype == torch.float16
+            and _load_ext() is not None
         )
-        v = self.v_sconv(
-            v, sconv_pool, visit_id, dynamic_input=None if self.is_local else sources.v
-        )
+        if fuse_kv_sconv:
+            if self.k_sconv._weight_2d_cache is None:
+                self.k_sconv.prepare_weights()
+            if self.v_sconv._weight_2d_cache is None:
+                self.v_sconv.prepare_weights()
+            k_sw = self.k_sconv._weight_2d_cache
+            k_scache = sconv_pool.kv_cache[2 * visit_id + self.k_sconv.stream_offset]
+            v_sw = self.v_sconv._weight_2d_cache
+            v_scache = sconv_pool.kv_cache[2 * visit_id + self.v_sconv.stream_offset]
+            sconv_req_slots = sconv_pool.req_slots
+        else:
+            k = self.k_sconv(
+                k, sconv_pool, visit_id, dynamic_input=None if self.is_local else sources.k
+            )
+            v = self.v_sconv(
+                v, sconv_pool, visit_id, dynamic_input=None if self.is_local else sources.v
+            )
+            k_sw = k_scache = v_sw = v_scache = sconv_req_slots = None
 
         tau = None
         if (not self.is_local) and (self.log_scaling_n_floor is not None):
-            eff_n = (positions.to(torch.float32) + 1.0) / float(self.log_scaling_n_floor)
-            tau = 1.0 + self.log_scaling_alpha * torch.log(torch.clamp(eff_n, min=1.0))
-
-        q = self.q_l2_clip(
-            q.reshape(tokens, self.num_tp_heads, self.head_dim), output_scale=tau
-        )
-        k = self.k_l2_clip(k.reshape(tokens, self.num_tp_kv_heads, self.head_dim))
-        v = v.reshape(tokens, self.num_tp_kv_heads, self.head_dim)
-        if self.v_norm is not None:
-            v = self.v_norm(v)
-        r = self.rel_l2_clip(
-            r.reshape(tokens, self.num_tp_heads, self.d_rel), output_scale=tau
-        )
-        rel_bias = self.rel_logits_proj(r)
+            if global_tau is not None:
+                tau = global_tau
+            else:
+                eff_n = (positions.to(torch.float32) + 1.0) / float(self.log_scaling_n_floor)
+                tau = 1.0 + self.log_scaling_alpha * torch.log(torch.clamp(eff_n, min=1.0))
 
         radix_attn = self.radix_attns[min(pass_idx, len(self.radix_attns) - 1)]
         attn_backend = get_attn_backend()
         kv_pool = attn_backend.token_to_kv_pool
-        kv_pool.set_kv_buffer(
-            radix_attn,
-            forward_batch.out_cache_loc,
-            k,
-            v,
-            radix_attn.k_scale,
-            radix_attn.v_scale,
-        )
-
-        meta = attn_backend.forward_metadata
-        kv_indptr = meta.window_kv_indptr if self.is_local else meta.kv_indptr
-        kv_indices = meta.window_kv_indices if self.is_local else meta.kv_indices
         k_buf = kv_pool.get_key_buffer(radix_attn.layer_id)
         v_buf = kv_pool.get_value_buffer(radix_attn.layer_id)
         k_descale = radix_attn.k_scale_float if radix_attn.k_scale is not None else 1.0
         v_descale = radix_attn.v_scale_float if radix_attn.v_scale is not None else 1.0
 
-        gate = gate.contiguous()
-        sinks = sinks.contiguous()
-        fmode = forward_batch.forward_mode
+        can_fuse_kv = (
+            k_buf.ndim == 3
+            and k_buf.dtype in (torch.float16, torch.float8_e5m2, torch.uint8)
+            and k_buf.stride(-1) == 1
+            and v_buf.stride(-1) == 1
+        )
+        cache_loc = None
+        if can_fuse_kv:
+            if self.is_local:
+                cache_loc = swa_out_cache_loc if swa_out_cache_loc is not None else (
+                    kv_pool.translate_loc_from_full_to_swa(forward_batch.out_cache_loc)
+                    if hasattr(kv_pool, "translate_loc_from_full_to_swa")
+                    else forward_batch.out_cache_loc
+                )
+            else:
+                cache_loc = forward_batch.out_cache_loc
 
-        if fmode.is_decode_or_idle():
+        # Single fused CUDA C++ kernel: optional static kv_sconv + Q/K/R L2-clip + V RMSNorm + tau + KV cache scatter!
+        q, k, v, r = qkvr_norm_clip(
+            q, k, v, r,
+            self.q_l2_clip.scale,
+            self.rel_l2_clip.scale,
+            tau,
+            self.num_tp_heads,
+            self.num_tp_kv_heads,
+            self.q_l2_clip.threshold,
+            self.rel_l2_clip.threshold,
+            self.q_l2_clip.eps,
+            self.v_norm is not None,
+            k_buf=k_buf if can_fuse_kv else None,
+            v_buf=v_buf if can_fuse_kv else None,
+            cache_loc=cache_loc,
+            k_inv_scale=(1.0 / k_descale) if k_descale != 1.0 else 1.0,
+            v_inv_scale=(1.0 / v_descale) if v_descale != 1.0 else 1.0,
+            write_dense_kv=(not is_dec) or (not can_fuse_kv),
+            k_sw=k_sw,
+            k_scache=k_scache,
+            v_sw=v_sw,
+            v_scache=v_scache,
+            req_slots=sconv_req_slots,
+        )
+        if not can_fuse_kv:
+            kv_pool.set_kv_buffer(
+                radix_attn,
+                forward_batch.out_cache_loc,
+                k,
+                v,
+                radix_attn.k_scale,
+                radix_attn.v_scale,
+            )
+
+        meta = attn_backend.forward_metadata
+        kv_indptr = meta.window_kv_indptr if self.is_local else meta.kv_indptr
+        kv_indices = meta.window_kv_indices if self.is_local else meta.kv_indices
+        rel_proj_t = self.rel_logits_proj.get_proj_t()
+
+        # Pass strided gate/sinks and on-the-fly (r, rel_proj_t) directly!
+        if is_dec:
             attn_out = rel_split_kv_attention_gate_sink(
-                q, k, v, k_buf, v_buf, rel_bias, gate, sinks,
+                q, k, v, k_buf, v_buf, r, rel_proj_t, gate, sinks,
                 None, kv_indptr, kv_indices, 1, self.scaling,
                 is_decode=True,
                 window=self.sliding_window_size,
@@ -703,7 +912,7 @@ class Inkling2Attention(nn.Module):
         elif fmode.is_target_verify() or (meta.max_extend_len is not None and meta.max_extend_len <= 16):
             max_ext = sconv_pool.cur_verify_width if fmode.is_target_verify() else int(meta.max_extend_len)
             attn_out = rel_split_kv_attention_gate_sink(
-                q, k, v, k_buf, v_buf, rel_bias, gate, sinks,
+                q, k, v, k_buf, v_buf, r, rel_proj_t, gate, sinks,
                 meta.qo_indptr, kv_indptr, kv_indices, max_ext, self.scaling,
                 is_decode=False,
                 window=self.sliding_window_size,
@@ -712,13 +921,21 @@ class Inkling2Attention(nn.Module):
             )
         else:
             attn_out = rel_extend_attention_gate_sink(
-                q, k, v, k_buf, v_buf, rel_bias, gate, sinks,
+                q, k, v, k_buf, v_buf, r, rel_proj_t, gate, sinks,
                 meta.qo_indptr, kv_indptr, kv_indices, int(meta.max_extend_len), self.scaling,
                 window=self.sliding_window_size,
                 k_descale=k_descale,
                 v_descale=v_descale,
             )
-        return self.wo_ud(attn_out)[0]
+        wo_w = self.wo_ud.weight
+        wo_s = self._wo_s8 if (wo_w.dtype == torch.uint8 and self._wo_s8.numel() > 0) else None
+        if 0 < tokens <= 128 and attn_out.dtype == torch.float16 and self.wo_ud.bias is None and wo_w.dtype in (torch.float16, torch.uint8):
+            out = dense_fp16(attn_out, wo_w, w_scale=wo_s)
+        elif wo_s is not None:
+            out = F.linear(attn_out, dequant_u8_to_f16(wo_w, wo_s), self.wo_ud.bias)
+        else:
+            out = self.wo_ud(attn_out)[0]
+        return _inkling2_all_reduce(out)
 
 
 class Inkling2Gate(nn.Module):
@@ -740,18 +957,10 @@ class Inkling2Gate(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        M = x.shape[0]
-        logits = torch.mm(x, self.weight.t()).float()
-        weights = torch.empty((M, self.topk), dtype=torch.float32, device=x.device)
-        ids = torch.empty((M, self.topk), dtype=torch.int32, device=x.device)
-        _load_ext().topk8_logsigmoid(logits, self.bias, weights, ids, self.route_scale)
-        return weights, ids
+        return router_topk8_sm70(x, self.weight, self.bias, self.topk, self.route_scale)
 
 
 class Inkling2Experts(nn.Module):
-    """Shards the 128 routed experts across TP ranks (EP-over-TP) so NVFP4/MXFP8
-    full-width scales remain intact and combination uses fast 1-stage CustomAllReduce!"""
-
     _WORKSPACES: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
 
     def __init__(
@@ -762,15 +971,14 @@ class Inkling2Experts(nn.Module):
         quant_config: Optional[Inkling2QuantConfig],
     ):
         super().__init__()
-        self.ep_rank = get_tensor_model_parallel_rank()
-        self.ep_size = get_tensor_model_parallel_world_size()
-        if num_experts % self.ep_size != 0:
-            raise ValueError(f"num_experts={num_experts} not divisible by tp_size={self.ep_size}")
-        self.num_global_experts = num_experts
-        self.num_local = num_experts // self.ep_size
-        self.start_expert = self.ep_rank * self.num_local
+        self.tp_rank = get_tensor_model_parallel_rank()
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.num_experts = num_experts
         self.hidden_size = config.hidden_size
-        self.intermediate = config.intermediate_size
+        self.global_intermediate = config.intermediate_size
+        assert self.global_intermediate % self.tp_size == 0
+        self.intermediate = self.global_intermediate // self.tp_size
+        assert self.intermediate % 32 == 0, f"I_tp={self.intermediate} must be multiple of 32"
         self.top_k = config.num_experts_per_tok
         self.gate_cap = config.mlp_gate_softcap
         self.up_cap = config.mlp_up_softcap
@@ -790,59 +998,97 @@ class Inkling2Experts(nn.Module):
             ("w2", self.hidden_size, self.intermediate),
         ):
             w_shape = (
-                (self.num_local, n_out, k_in // 2)
+                (self.num_experts, n_out, k_in // 2)
                 if self.is_nvfp4
-                else (self.num_local, n_out, k_in)
+                else (self.num_experts, n_out, k_in)
             )
             w_dtype = torch.uint8 if self.is_nvfp4 else torch.float8_e4m3fn
             w_param = nn.Parameter(torch.empty(w_shape, dtype=w_dtype), requires_grad=False)
             self.register_parameter(name + "_weight", w_param)
-            set_weight_attrs(w_param, {"weight_loader": partial(self._load_expert_shard, expert_axis=True)})
+            set_weight_attrs(w_param, {"weight_loader": partial(self._load_tp_shard, is_w13=(name == "w13"), is_scale=False)})
 
             block_size = 16 if self.is_nvfp4 else 32
             s_dtype = torch.float8_e4m3fn if self.is_nvfp4 else torch.uint8
             s_param = nn.Parameter(
-                torch.empty((self.num_local, n_out, k_in // block_size), dtype=s_dtype),
+                torch.empty((self.num_experts, n_out, k_in // block_size), dtype=s_dtype),
                 requires_grad=False,
             )
             self.register_parameter(name + "_scale", s_param)
-            set_weight_attrs(s_param, {"weight_loader": partial(self._load_expert_shard, expert_axis=True)})
+            set_weight_attrs(s_param, {"weight_loader": partial(self._load_tp_shard, is_w13=(name == "w13"), is_scale=True)})
 
             if self.is_nvfp4:
                 amax_param = nn.Parameter(
-                    torch.empty((self.num_local,), dtype=torch.float32), requires_grad=False
+                    torch.empty((self.num_experts,), dtype=torch.float32), requires_grad=False
                 )
                 denom_param = nn.Parameter(
                     torch.empty((1,), dtype=torch.float32), requires_grad=False
                 )
                 self.register_parameter(name + "_amax", amax_param)
                 self.register_parameter(name + "_outer_scale_denominator", denom_param)
-                set_weight_attrs(amax_param, {"weight_loader": partial(self._load_expert_shard, expert_axis=True)})
-                set_weight_attrs(denom_param, {"weight_loader": partial(self._load_expert_shard, expert_axis=False)})
+                set_weight_attrs(amax_param, {"weight_loader": self._load_replicated})
+                set_weight_attrs(denom_param, {"weight_loader": self._load_replicated})
 
-    def _load_expert_shard(self, param: nn.Parameter, loaded: torch.Tensor, *, expert_axis: bool):
-        if expert_axis and loaded.shape[0] != param.shape[0]:
-            loaded = loaded.narrow(0, self.start_expert, self.num_local)
+        self._w13_gs: Optional[torch.Tensor] = None
+        self._w2_gs: Optional[torch.Tensor] = None
+
+    def _load_replicated(self, param: nn.Parameter, loaded: torch.Tensor):
         assert tuple(loaded.shape) == tuple(param.shape), f"{loaded.shape} != {param.shape}"
         param.data.copy_(loaded)
 
+    def _load_tp_shard(self, param: nn.Parameter, loaded: torch.Tensor, *, is_w13: bool, is_scale: bool):
+        if self.tp_size == 1:
+            assert tuple(loaded.shape) == tuple(param.shape), f"{loaded.shape} != {param.shape}"
+            param.data.copy_(loaded)
+            return
+        if is_w13:
+            # Inkling-2 w13 is pairwise interleaved (g0, u0, g1, u1, ...) along dim=1!
+            part = loaded.narrow(1, 2 * self.tp_rank * self.intermediate, 2 * self.intermediate)
+            assert tuple(part.shape) == tuple(param.shape), f"{part.shape} != {param.shape}"
+            param.data.copy_(part)
+        else:
+            # w2: loaded [E, H, I_global / div] -> slice along dim=2
+            shard_cols = param.shape[2]
+            part = loaded.narrow(2, self.tp_rank * shard_cols, shard_cols)
+            assert tuple(part.shape) == tuple(param.shape), f"{part.shape} != {param.shape}"
+            param.data.copy_(part)
+
+    def prepare_weights(self) -> None:
+        ext = load_moe_ext()
+        assert ext is not None, "sm70_inkling2_moe_ext failed to load"
+        # Idempotent: .v100w loads already-repacked 5D int32 weights directly!
+        if self.w13_weight.ndim != 5:
+            if self.is_nvfp4:
+                q13, s13 = ext.repack_nvfp4(self.w13_weight.data.contiguous(), self.w13_scale.data.contiguous(), True)
+                q2, s2 = ext.repack_nvfp4(self.w2_weight.data.contiguous(), self.w2_scale.data.contiguous(), False)
+            else:
+                q13, s13 = ext.repack_mxfp8(self.w13_weight.data.contiguous(), self.w13_scale.data.contiguous(), True)
+                q2, s2 = ext.repack_mxfp8(self.w2_weight.data.contiguous(), self.w2_scale.data.contiguous(), False)
+            self.w13_weight.data = q13
+            self.w13_scale.data = s13
+            self.w2_weight.data = q2
+            self.w2_scale.data = s2
+        if self.is_nvfp4:
+            self._w13_gs = (128.0 * self.w13_amax.data / self.w13_outer_scale_denominator.data).contiguous()
+            self._w2_gs = (128.0 * self.w2_amax.data / self.w2_outer_scale_denominator.data).contiguous()
+
     def _get_workspace(self, M: int, device: torch.device):
         capturing = torch.cuda.is_current_stream_capturing()
+        # Cap prefill chunk workspace for 16GB V100 safety (w2_routes at M=4096 is 151 MiB, at M=2048 is 75 MiB)
         cap_m = M if capturing else max(128, 1 << (M - 1).bit_length())
-        # Single reusable slot (0) in eager mode so power-of-2 buckets never accumulate!
         key = (device, -M if capturing else 0)
         ws = self._WORKSPACES.get(key)
-        if ws is None or ws[1].shape[0] < cap_m:
-            max_tiles_4 = (cap_m * self.top_k + 3) // 4 + self.num_local
-            max_tiles_32 = (cap_m * self.top_k + 31) // 32 + self.num_local
-            sr_len = max(max_tiles_4 * 4, max_tiles_32 * 32)
+        if ws is None or ws[1].shape[0] < cap_m or ws[2].shape[0] < cap_m * self.top_k:
+            max_tiles_2 = (cap_m * self.top_k + 1) // 2 + self.num_experts
+            max_tiles_64 = (cap_m * self.top_k + 63) // 64 + self.num_experts
+            sr_len = max(max_tiles_2 * 2, max_tiles_64 * 64)
             with torch.inference_mode(False):
                 inter = torch.empty((cap_m * self.top_k, self.intermediate), dtype=torch.float16, device=device)
                 accum = torch.empty((cap_m, self.hidden_size), dtype=torch.float32, device=device)
+                w2r = torch.empty((cap_m * self.top_k, self.hidden_size), dtype=torch.float16, device=device)
                 sr = torch.empty((sr_len,), dtype=torch.int32, device=device)
-                te = torch.empty((max_tiles_4,), dtype=torch.int32, device=device)
+                te = torch.empty((max_tiles_2,), dtype=torch.int32, device=device)
                 tt = torch.empty((1,), dtype=torch.int32, device=device)
-            ws = (inter, accum, sr, te, tt)
+            ws = (inter, accum, w2r, sr, te, tt)
             self._WORKSPACES[key] = ws
         return ws
 
@@ -850,38 +1096,40 @@ class Inkling2Experts(nn.Module):
         M = x.shape[0]
         if M == 0:
             return x
-        out = torch.empty_like(x)
-        inter, accum, sr, te, tt = self._get_workspace(M, x.device)
-        a13 = getattr(self, "w13_amax", None)
-        d13 = getattr(self, "w13_outer_scale_denominator", None)
-        a2 = getattr(self, "w2_amax", None)
-        d2 = getattr(self, "w2_outer_scale_denominator", None)
-        _load_ext().moe_forward(
-            x.contiguous(),
-            self.w13_weight,
-            self.w13_scale,
-            a13,
-            d13,
-            self.w2_weight,
-            self.w2_scale,
-            a2,
-            d2,
-            ids,
-            weights,
-            inter,
-            accum,
-            sr,
-            te,
-            tt,
-            out,
-            self.start_expert,
-            self.gate_cap,
-            self.up_cap,
-            DECODE_MOE_MAX_TOKENS,
-        )
-        if self.ep_size > 1:
-            out = tensor_model_parallel_all_reduce(out)
-        return out
+        if self.w13_weight.ndim != 5:
+            self.prepare_weights()
+        x_c = x if x.is_contiguous() else x.contiguous()
+        out = torch.empty_like(x_c)
+        ext = load_moe_ext()
+        # Chunk very large prefills (e.g. >4096, or >2048 on <=17GB cap) to keep w2_routes VRAM lean
+        vram_cap_gib = float(os.environ.get("SGLANG_V100_VRAM_CAP_GIB", "0") or 0)
+        max_chunk = 2048 if (0 < vram_cap_gib <= 17.0) else 4096
+        if M > max_chunk and not torch.cuda.is_current_stream_capturing():
+            inter, accum, w2r, sr, te, tt = self._get_workspace(max_chunk, x.device)
+            for m0 in range(0, M, max_chunk):
+                m1 = min(m0 + max_chunk, M)
+                cm = m1 - m0
+                ext.moe_forward_tp(
+                    x_c[m0:m1],
+                    self.w13_weight, self.w13_scale, self._w13_gs,
+                    self.w2_weight, self.w2_scale, self._w2_gs,
+                    ids[m0:m1].contiguous(), weights[m0:m1].contiguous(),
+                    inter[: cm * self.top_k], accum[:cm], w2r[: cm * self.top_k],
+                    sr, te, tt, out[m0:m1],
+                    self.is_nvfp4, self.gate_cap, self.up_cap, -1,
+                )
+        else:
+            inter, accum, w2r, sr, te, tt = self._get_workspace(M, x.device)
+            ext.moe_forward_tp(
+                x_c,
+                self.w13_weight, self.w13_scale, self._w13_gs,
+                self.w2_weight, self.w2_scale, self._w2_gs,
+                ids, weights,
+                inter[: M * self.top_k], accum[:M], w2r[: M * self.top_k],
+                sr, te, tt, out,
+                self.is_nvfp4, self.gate_cap, self.up_cap, -1,
+            )
+        return _inkling2_all_reduce(out)
 
 
 class Inkling2MoE(nn.Module):
@@ -916,8 +1164,12 @@ class Inkling2MessageController(nn.Module):
 
 class LoopMessageBank:
     def __init__(self, blocks: list[torch.Tensor], scaled_queries: torch.Tensor):
-        self.blocks = [b.float().contiguous() for b in blocks]
-        self._stacked = torch.stack(self.blocks, dim=0)
+        self.blocks = [
+            b if (b.dtype in (torch.float32, torch.float16) and b.is_contiguous()) else (
+                b.contiguous() if b.dtype == torch.float16 else b.float().contiguous()
+            )
+            for b in blocks
+        ]
         self.scaled_queries = scaled_queries
 
     def mix_3d(
@@ -937,17 +1189,26 @@ class LoopMessageBank:
             self.blocks[-1],
             self.scaled_queries[core_offset, rows],
             normalize_values=True,
+            out_dtype=torch.float16,
         )
-        down, gain, forget = weights
+        if len(weights) == 4:
+            down, gf, down_s, gf_s = weights
+            ds_r = down_s[rows]
+            gs_r = gf_s[rows]
+        else:
+            down, gf = weights
+            ds_r = gs_r = None
         return message_controllers_3d(
             dest_3d,
             msgs_3d,
             down[rows],
-            gain[rows],
-            forget[rows],
+            gf[rows],
+            None,
             norm_weights=norm_weights,
             norm_eps=norm_eps,
             out_dtype=out_dtype,
+            down_scale=ds_r,
+            gf_scale=gs_r,
         )
 
 
@@ -1017,16 +1278,15 @@ class Inkling2AttnResState:
         blocks: Optional[list[torch.Tensor]] = None,
     ):
         self.attn_res = attn_res
-        self.partial = partial.float()
+        self.partial = partial.clone() if partial.dtype == torch.float32 else partial.float()
         self.blocks: list[torch.Tensor] = list(blocks) if blocks is not None else []
 
     def finalize_layer(self, layer_idx: int, attn_out: torch.Tensor, mlp_out: torch.Tensor) -> None:
-        delta = attn_out.float() + mlp_out.float()
         if self.attn_res.is_block_boundary(layer_idx):
-            self.blocks.append(self.partial)
-            self.partial = delta
+            self.blocks.append(self.partial.half() if _fp16_blocks_enabled() else self.partial)
+            self.partial = finalize_layer(self.partial, attn_out, mlp_out, True)
         else:
-            self.partial = self.partial + delta
+            self.partial = finalize_layer(self.partial, attn_out, mlp_out, False)
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -1089,10 +1349,15 @@ class Inkling2DecoderLayer(nn.Module):
         )
         self.controller_weights: Optional[tuple[torch.Tensor, ...]] = None
         self._qkv_norm_weight: Optional[torch.Tensor] = None
+        if self.controllers is not None:
+            self.register_buffer("_ctrl_dn_w", torch.empty(0, dtype=torch.uint8))
+            self.register_buffer("_ctrl_dn_s", torch.empty(0, dtype=torch.float16))
+            self.register_buffer("_ctrl_gf_w", torch.empty(0, dtype=torch.uint8))
+            self.register_buffer("_ctrl_gf_s", torch.empty(0, dtype=torch.float16))
 
     def prepare_layer(self) -> None:
-        self.attn.k_sconv.prepare_weights()
-        self.attn.v_sconv.prepare_weights()
+        self.attn.prepare_weights()
+        self.mlp.experts.prepare_weights()
         self.attn_sconv.prepare_weights()
         self.mlp_sconv.prepare_weights()
         if not self.is_local:
@@ -1108,17 +1373,44 @@ class Inkling2DecoderLayer(nn.Module):
             else:
                 self._qkv_norm_weight.copy_(stacked_w)
         if self.controllers is not None:
-            stacked = []
-            for wname in ("down_weight", "gain_weight", "forget_weight"):
-                w = torch.stack(
-                    [getattr(self.controllers[m], wname).data for m in CONTROLLER_MODULES]
-                ).contiguous()
-                stacked.append(w)
-            if self.controller_weights is None:
-                self.controller_weights = tuple(stacked)
+            if _w8a16_enabled():
+                if self._ctrl_dn_w.numel() == 0:
+                    down_w = torch.stack(
+                        [self.controllers[m].down_weight.data for m in CONTROLLER_MODULES]
+                    ).contiguous()
+                    gf_w = torch.stack(
+                        [
+                            torch.cat((self.controllers[m].gain_weight.data, self.controllers[m].forget_weight.data), dim=0)
+                            for m in CONTROLLER_MODULES
+                        ]
+                    ).contiguous()
+                    dn_u8, dn_s8 = quantize_w8_u8(down_w)
+                    gf_u8, gf_s8 = quantize_w8_u8(gf_w)
+                    self._ctrl_dn_w = dn_u8
+                    self._ctrl_dn_s = dn_s8
+                    self._ctrl_gf_w = gf_u8
+                    self._ctrl_gf_s = gf_s8
+                    for m in CONTROLLER_MODULES:
+                        c = self.controllers[m]
+                        c.down_weight.data = torch.empty(0, dtype=torch.float16)
+                        c.gain_weight.data = torch.empty(0, dtype=torch.float16)
+                        c.forget_weight.data = torch.empty(0, dtype=torch.float16)
+                self.controller_weights = (self._ctrl_dn_w, self._ctrl_gf_w, self._ctrl_dn_s, self._ctrl_gf_s)
             else:
-                for dst, src in zip(self.controller_weights, stacked):
-                    dst.copy_(src)
+                down_w = torch.stack(
+                    [self.controllers[m].down_weight.data for m in CONTROLLER_MODULES]
+                ).contiguous()
+                gf_w = torch.stack(
+                    [
+                        torch.cat((self.controllers[m].gain_weight.data, self.controllers[m].forget_weight.data), dim=0)
+                        for m in CONTROLLER_MODULES
+                    ]
+                ).contiguous()
+                if self.controller_weights is None:
+                    self.controller_weights = (down_w, gf_w)
+                else:
+                    self.controller_weights[0].copy_(down_w)
+                    self.controller_weights[1].copy_(gf_w)
 
     def _compute_attn_input(
         self,
@@ -1155,6 +1447,7 @@ class Inkling2DecoderLayer(nn.Module):
             state.partial,
             attn_q,
             normalize_values=state.attn_res.normalize_values,
+            out_dtype=torch.float16,
         )
         core_off = self.layer_id - self.config.loop_core_layers.start
         norm_w = self.attn_norm.weight if self.is_local else self._qkv_norm_weight
@@ -1178,7 +1471,7 @@ class Inkling2DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         is_bdy = state.attn_res.is_block_boundary(self.layer_id)
         mlp_blocks = [*state.blocks, state.partial] if is_bdy else state.blocks
-        mlp_partial = attention.float() if is_bdy else (state.partial, attention.float())
+        mlp_partial = attention if is_bdy else (state.partial, attention)
         mlp_q = state.attn_res.scaled_query("mlp", self.layer_id)
 
         if messages is None:
@@ -1197,6 +1490,7 @@ class Inkling2DecoderLayer(nn.Module):
             mlp_partial,
             mlp_q,
             normalize_values=state.attn_res.normalize_values,
+            out_dtype=torch.float16,
         )
         core_off = self.layer_id - self.config.loop_core_layers.start
         return messages.mix_3d(
@@ -1218,6 +1512,8 @@ class Inkling2DecoderLayer(nn.Module):
         *,
         pass_idx: int = 0,
         messages: Optional[LoopMessageBank] = None,
+        global_tau: Optional[torch.Tensor] = None,
+        swa_out_cache_loc: Optional[torch.Tensor] = None,
     ) -> None:
         visit_id = self.config.conv_layer_id(self.layer_id, pass_idx)
         attn_in = self._compute_attn_input(state, messages)
@@ -1228,18 +1524,45 @@ class Inkling2DecoderLayer(nn.Module):
             sconv_pool,
             pass_idx=pass_idx,
             visit_id=visit_id,
+            global_tau=global_tau,
+            swa_out_cache_loc=swa_out_cache_loc,
         )
         attn_out = self.attn_sconv(attn_out, sconv_pool, visit_id)
         mlp_in = self._compute_mlp_input(state, attn_out, messages)
         mlp_out = self.mlp(mlp_in)
-        mlp_out = self.mlp_sconv(mlp_out, sconv_pool, visit_id)
-        state.finalize_layer(self.layer_id, attn_out, mlp_out)
+        self.mlp_sconv.forward_finalize(mlp_out, sconv_pool, visit_id, attn_out, state, self.layer_id)
 
 
 class Inkling2LogitsProcessor(LogitsProcessor):
     def __init__(self, config: Inkling2ModelConfig):
         super().__init__(config)
         self.unpadded_vocab_size = int(config.unpadded_vocab_size)
+
+    def _can_use_greedy_tp_top1(self, hidden_states, lm_head, logits_metadata) -> bool:
+        # 30*tanh(x/30) is strictly monotonically increasing, so greedy argmax is invariant!
+        saved_cap = self.final_logit_softcapping
+        self.final_logit_softcapping = None
+        try:
+            return super()._can_use_greedy_tp_top1(hidden_states, lm_head, logits_metadata)
+        finally:
+            self.final_logit_softcapping = saved_cap
+
+    def _compute_lm_head(self, hidden_states, lm_head, embedding_bias=None):
+        if (
+            embedding_bias is None
+            and not self.use_fp32_lm_head
+            and hasattr(lm_head, "weight")
+            and not hasattr(lm_head, "apply_lora")
+            and 0 < hidden_states.shape[0] <= 16
+            and hidden_states.dtype == torch.float16
+        ):
+            w8 = getattr(lm_head, "_w8_u8", None)
+            s8 = getattr(lm_head, "_w8_s8", None)
+            if w8 is not None and s8 is not None and w8.numel() > 0:
+                return dense_fp16(hidden_states, w8, w_scale=s8)
+            if lm_head.weight.dtype == torch.float16:
+                return dense_fp16(hidden_states, lm_head.weight)
+        return super()._compute_lm_head(hidden_states, lm_head, embedding_bias)
 
     def _get_greedy_tp_top1(
         self,
@@ -1255,31 +1578,29 @@ class Inkling2LogitsProcessor(LogitsProcessor):
             ),
         )
         if valid_rows > 0:
-            local_logits = torch.matmul(hidden_states, lm_head.weight[:valid_rows].T)
-            local_values, local_indices = torch.max(local_logits, dim=-1)
-            if self.final_logit_softcapping:
-                cap = float(self.final_logit_softcapping)
-                local_values = cap * torch.tanh(local_values.float() / cap)
+            if 0 < hidden_states.shape[0] <= 16 and hidden_states.dtype == torch.float16:
+                w8 = getattr(lm_head, "_w8_u8", None)
+                s8 = getattr(lm_head, "_w8_s8", None)
+                if w8 is not None and s8 is not None and w8.numel() > 0:
+                    local_logits = dense_fp16(hidden_states, w8[:valid_rows], w_scale=s8[:valid_rows])
+                elif lm_head.weight.dtype == torch.float16:
+                    local_logits = dense_fp16(hidden_states, lm_head.weight[:valid_rows])
+                else:
+                    local_logits = torch.matmul(hidden_states, lm_head.weight[:valid_rows].T)
             else:
-                local_values = local_values.float()
+                local_logits = torch.matmul(hidden_states, lm_head.weight[:valid_rows].T)
+            local_values, local_indices = torch.max(local_logits, dim=-1)
             global_ids = local_indices + int(shard.org_vocab_start_index)
         else:
             local_values = torch.full(
-                (hidden_states.shape[0],), float("-inf"), dtype=torch.float32, device=hidden_states.device
+                (hidden_states.shape[0],), float("-inf"), dtype=torch.float16, device=hidden_states.device
             )
             global_ids = torch.zeros(
                 (hidden_states.shape[0],), dtype=torch.int64, device=hidden_states.device
             )
-        if get_tensor_model_parallel_world_size() == 1:
-            return global_ids.long()
-        candidates = torch.stack((local_values, global_ids.float()), dim=-1)
-        gathered = (
-            get_tp_group()
-            .all_gather(candidates, dim=-1)
-            .reshape(candidates.shape[0], get_tensor_model_parallel_world_size(), 2)
+        return _inkling2_tp_top1_gather(
+            local_values, global_ids, int(get_tensor_model_parallel_world_size())
         )
-        best_rank = gathered[..., 0].argmax(dim=-1, keepdim=True)
-        return torch.gather(gathered[..., 1], 1, best_rank).squeeze(1).long()
 
     def _get_logits(self, hidden_states, lm_head, logits_metadata):
         logits = super()._get_logits(hidden_states, lm_head, logits_metadata)
@@ -1342,6 +1663,8 @@ class Inkling2CausalLLM(nn.Module):
             config.hidden_size,
             prefix=_add_prefix("lm_head", prefix),
         )
+        self.lm_head.register_buffer("_w8_u8", torch.empty(0, dtype=torch.uint8))
+        self.lm_head.register_buffer("_w8_s8", torch.empty(0, dtype=torch.float16))
         self.logits_processor = Inkling2LogitsProcessor(config)
         self.sconv_pool: Optional[Inkling2ShortConvPool] = None
 
@@ -1373,6 +1696,10 @@ class Inkling2CausalLLM(nn.Module):
         self.attn_res.scale_queries()
         for layer in self.layers:
             layer.prepare_layer()
+        if _w8a16_enabled() and self.lm_head._w8_u8.numel() == 0 and self.lm_head.weight.dtype == torch.float16:
+            w8, s8 = quantize_w8_u8(self.lm_head.weight.data)
+            self.lm_head._w8_u8 = w8
+            self.lm_head._w8_s8 = s8
         if self.config.loop_config is not None:
             q = self.middle_cycle_cross_pass_queries.data
             kvq = self.middle_cycle_cross_pass_kv_queries.data
@@ -1412,23 +1739,36 @@ class Inkling2CausalLLM(nn.Module):
         sconv_pool = self.ensure_sconv_pool(forward_batch)
         sconv_pool.prepare_step(forward_batch, hidden.shape[0])
 
+        global_tau = None
+        if self.config.log_scaling_n_floor is not None:
+            eff_n = (positions.to(torch.float32) + 1.0) / float(self.config.log_scaling_n_floor)
+            global_tau = 1.0 + self.config.log_scaling_alpha * torch.log(torch.clamp(eff_n, min=1.0))
+
+        kv_pool = get_attn_backend().token_to_kv_pool
+        swa_loc = (
+            kv_pool.translate_loc_from_full_to_swa(forward_batch.out_cache_loc)
+            if hasattr(kv_pool, "translate_loc_from_full_to_swa")
+            else forward_batch.out_cache_loc
+        )
+
         state = Inkling2AttnResState(self.attn_res, hidden)
         if self.config.loop_config is None:
             for i, layer in enumerate(self.layers):
                 self._capture(captures, i, state)
-                layer(state, positions, forward_batch, sconv_pool)
+                layer(state, positions, forward_batch, sconv_pool, global_tau=global_tau, swa_out_cache_loc=swa_loc)
         else:
             core = self.config.loop_core_layers
             num_passes = int(self.config.loop_config["num_passes"])
             for i, layer in enumerate(self.layers[: core.start]):
                 self._capture(captures, i, state)
-                layer(state, positions, forward_batch, sconv_pool)
+                layer(state, positions, forward_batch, sconv_pool, global_tau=global_tau, swa_out_cache_loc=swa_loc)
             prelude_partial = state.partial
             prelude_blocks = list(state.blocks)
             messages = None
             for pass_idx in range(num_passes):
                 if pass_idx > 0:
-                    bank = [*state.blocks[len(prelude_blocks) + 1 :], state.partial]
+                    last_blk = state.partial.half() if _fp16_blocks_enabled() else state.partial
+                    bank = [*state.blocks[len(prelude_blocks) + 1 :], last_blk]
                     messages = LoopMessageBank(bank, self.loop_scaled_queries)
                     state = Inkling2AttnResState(
                         self.attn_res, prelude_partial, list(prelude_blocks)
@@ -1443,11 +1783,13 @@ class Inkling2CausalLLM(nn.Module):
                         sconv_pool,
                         pass_idx=pass_idx,
                         messages=messages,
+                        global_tau=global_tau,
+                        swa_out_cache_loc=swa_loc,
                     )
             coda_first_visit = core.start + num_passes * len(core)
             for offset, layer in enumerate(self.layers[core.stop :]):
                 self._capture(captures, first_visit := coda_first_visit + offset, state)
-                layer(state, positions, forward_batch, sconv_pool)
+                layer(state, positions, forward_batch, sconv_pool, global_tau=global_tau, swa_out_cache_loc=swa_loc)
 
         sconv_pool.finish_step(forward_batch)
 

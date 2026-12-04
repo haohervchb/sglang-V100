@@ -1110,13 +1110,48 @@ class TritonAttnBackend(AttentionBackend):
             k_descale = 1.0
             v_descale = 1.0
 
+        q_3d = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        o_3d = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+        kb = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        vb = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+        if (
+            self.forward_metadata.max_extend_len <= 8
+            and self.forward_metadata.custom_mask is None
+            and sinks is None
+            and logits_soft_cap == 0.0
+            and layer.xai_temperature_len <= 0
+            and layer.qk_head_dim == 128
+            and layer.v_head_dim == 128
+            and q_3d.dtype == torch.float16
+            and kb.dtype == torch.float16
+            and k_descale == 1.0
+            and v_descale == 1.0
+            and torch.cuda.get_device_capability(q_3d.device)[0] == 7
+        ):
+            from sglang.jit_kernel.sm70_inkling2_ops import dspark_draft_attention_sm70
+            if dspark_draft_attention_sm70(
+                q_3d,
+                k.contiguous(),
+                v.contiguous(),
+                o_3d,
+                kb,
+                vb,
+                self.forward_metadata.qo_indptr,
+                kv_indptr,
+                kv_indices,
+                layer.scaling,
+                window=sliding_window_size,
+                is_causal=causal,
+            ):
+                return o
+
         self.extend_attention_fwd(
-            q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+            q_3d,
             k.contiguous(),
             v.contiguous(),
-            o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.token_to_kv_pool.get_key_buffer(layer.layer_id),
-            self.token_to_kv_pool.get_value_buffer(layer.layer_id),
+            o_3d,
+            kb,
+            vb,
             self.forward_metadata.qo_indptr,
             kv_indptr,
             kv_indices,

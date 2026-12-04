@@ -24,7 +24,10 @@ ENV SGLANG_PYTHON=/opt/venv/bin/python \
     SGLANG_SM70_GDN_BUILD_DIR=/opt/sglang-v100-prebuilt/gdn \
     SGLANG_SM70_W8A16_BUILD_DIR=/opt/sglang-v100-prebuilt/w8a16 \
     SGLANG_SM70_V100W_BUILD_DIR=/opt/sglang-v100-prebuilt/v100w \
-    SGLANG_SM70_INKLING2_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2
+    SGLANG_SM70_INKLING2_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2 \
+    SGLANG_SM70_INKLING2_MOE_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2_moe \
+    SGLANG_SM70_INKLING2_W8A16=1 \
+    SGLANG_SM70_INKLING2_FP16_BLOCKS=1
 
 # Build the patched grouped-QSA dependency (including Volta hmma.884 Page4 QSA)
 # inside the image against its Torch ABI. Host shared libraries are excluded.
@@ -85,6 +88,7 @@ from sglang.jit_kernel import (
     sm70_nvfp4_moe_decode,
     sm70_nvfp4_moe_prefill,
     sm70_inkling2_ops,
+    sm70_inkling2_moe,
 )
 from sglang.srt.layers.attention.tilelang_fa_v100 import _decode_cuda
 
@@ -95,8 +99,9 @@ assert sm70_w8a16_dense._load_ext() is not None
 assert sm70_nvfp4_moe_decode._load_sm70_nvfp4_moe_decode_ops() is not None
 assert sm70_nvfp4_moe_prefill._load_extension() is not None
 assert sm70_inkling2_ops._load_ext() is not None
+assert sm70_inkling2_moe.load_moe_ext() is not None
 assert _decode_cuda._load_sm70_cuda_decode_ops() is not None
-print("All 8 SM70 C++/CUDA extensions pre-compiled & verified!")
+print("All 9 SM70 C++/CUDA extensions pre-compiled & verified!")
 PY
 RUN chmod -R a+rwX /opt/sglang-v100-prebuilt \
     && for v100_script in /usr/local/bin/v100-entrypoint /opt/sglang/scripts/*qwen38*.sh /opt/sglang/scripts/*inkling2*.sh; do bash -n "$v100_script" || exit; done \

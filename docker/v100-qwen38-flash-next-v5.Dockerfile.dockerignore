@@ -11,6 +11,8 @@
 !scripts/serve_qwen38_flash_next_nvfp4_v100_dp2_ep4.sh
 !scripts/serve_qwen38.sh
 !scripts/qwen38.sh
+!scripts/serve_inkling2_mini_v100.sh
+!scripts/inkling2.sh
 !scripts/smoke_v100.sh
 !docker/
 !docker/v100-entrypoint.sh

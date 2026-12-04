@@ -41,7 +41,7 @@ Speculative decoding (set INKLING2_SPEC):
   dspark (default, bundled mtp.safetensors) | none
 
 Defaults: port 8082, model thinkingmachines/Inkling-2-Mini, .v100w instant warm
-startup (~80s to /health=200 after first pack build; weights load in ~2.4s).
+startup (~71-80s to /health=200 after first pack build; weights load in ~2.3-2.5s).
 Set PORT, HF_HOME, INKLING2_PROFILE, INKLING2_SPEC, CUDA_VISIBLE_DEVICES,
 SGLANG_SM70_FAST_PACK, INKLING2_CONTAINER, or INKLING2_IMAGE when needed.
 Extra arguments after start/recreate/host are passed to serve_inkling2_mini_v100.sh.
@@ -94,6 +94,7 @@ start() {
     ink_env=()
     for ink_key in \
         HF_TOKEN HF_HUB_OFFLINE SGLANG_SM70_FAST_PACK SGLANG_SM70_FAST_PACK_DIR \
+        SGLANG_SM70_INKLING2_W8A16 SGLANG_SM70_INKLING2_FP16_BLOCKS \
         SGLANG_V100_VRAM_CAP_GIB KV_CACHE_DTYPE CONTEXT_LENGTH MAX_TOTAL_TOKENS \
         MAX_RUNNING_REQUESTS CHUNKED_PREFILL_SIZE CUDA_VISIBLE_DEVICES \
         NCCL_P2P_LEVEL NCCL_P2P_DISABLE HOST MODEL_PATH
