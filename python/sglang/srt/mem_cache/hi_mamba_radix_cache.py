@@ -221,32 +221,39 @@ class HiMambaRadixCache(MambaRadixCache):
             if self.mamba_host_lru_list.in_list(node):
                 self.mamba_host_lru_list.reset_node_mru(node)
 
-        extra_pools = self.mamba_backup_transfers(node)
-        host_indices = self.cache_controller.write(
-            device_indices=node.value,
-            node_id=node.id,
-            extra_pools=extra_pools,
-        )
-        if host_indices is None:
-            self.evict_host(len(node.value))
+        # Protect `node` and its ancestors from being cascade-deleted by
+        # re-entrant `evict_host` / `evict_mamba_host` during host allocation.
+        self.inc_lock_ref(node)
+        try:
+            extra_pools = self.mamba_backup_transfers(node)
             host_indices = self.cache_controller.write(
                 device_indices=node.value,
                 node_id=node.id,
                 extra_pools=extra_pools,
             )
+            if host_indices is None:
+                self.evict_host(len(node.value))
+                host_indices = self.cache_controller.write(
+                    device_indices=node.value,
+                    node_id=node.id,
+                    extra_pools=extra_pools,
+                )
+        except Exception:
+            self.dec_lock_ref(node)
+            raise
         if host_indices is not None:
             node.host_value = host_indices.clone()
             if extra_pools is not None:
                 self.mamba_backup_commit(node, extra_pools)
             assert len(node.host_value) > 0
             self.ongoing_write_through[node.id] = node
-            if not write_back:
-                # no need to lock nodes if write back
-                self.inc_lock_ref(node)
-        else:
-            return 0
+            if write_back:
+                # write_back synchronizes and demotes immediately; release temp lock.
+                self.dec_lock_ref(node)
+            return len(host_indices)
 
-        return len(host_indices)
+        self.dec_lock_ref(node)
+        return 0
 
     def load_back(
         self, node: TreeNode, mem_quota: Optional[int] = None, req=None
@@ -293,18 +300,13 @@ class HiMambaRadixCache(MambaRadixCache):
         logger.debug(
             f"Init load back from cpu -> gpu, kv hit length: {len(full_host_indices)}, mamba host hit length: {len(mamba_restore_nodes)}"
         )
-        mamba_pools = self.mamba_restore_transfers(
-            last_hit_node, mamba_restore_nodes, req
+        mamba_restore_set = set(mamba_restore_nodes)
+        protected_host_nodes = list(
+            dict.fromkeys(nodes_to_load + mamba_restore_nodes)
         )
-        full_device_indices = self.cache_controller.load(
-            host_indices=full_host_indices,
-            node_id=last_hit_node.id,
-            extra_pools=mamba_pools,
-        )
-        if full_device_indices is None:
-            if len(full_host_indices) > 0:
-                self.evict(EvictParams(num_tokens=len(full_host_indices)))
-
+        for n in protected_host_nodes:
+            self._protect_host_node(n, protect_mamba=(n in mamba_restore_set))
+        try:
             mamba_pools = self.mamba_restore_transfers(
                 last_hit_node, mamba_restore_nodes, req
             )
@@ -313,7 +315,22 @@ class HiMambaRadixCache(MambaRadixCache):
                 node_id=last_hit_node.id,
                 extra_pools=mamba_pools,
             )
-        self.dec_lock_ref(ancestor_node)
+            if full_device_indices is None:
+                if len(full_host_indices) > 0:
+                    self.evict(EvictParams(num_tokens=len(full_host_indices)))
+
+                mamba_pools = self.mamba_restore_transfers(
+                    last_hit_node, mamba_restore_nodes, req
+                )
+                full_device_indices = self.cache_controller.load(
+                    host_indices=full_host_indices,
+                    node_id=last_hit_node.id,
+                    extra_pools=mamba_pools,
+                )
+        finally:
+            for n in protected_host_nodes:
+                self._release_host_node(n, release_mamba=(n in mamba_restore_set))
+            self.dec_lock_ref(ancestor_node)
         if full_device_indices is None:
             # no sufficient GPU memory to load back KV caches
             return None
@@ -663,12 +680,32 @@ class HiMambaRadixCache(MambaRadixCache):
                 self.cache_controller.evict_device(parent.value)
                 if self.full_lru_list.in_list(parent):
                     self.full_lru_list.remove_node(parent)
+                parent.value = None
 
             self._discard_from_leaf_sets(parent)
             self._delete_tombstone_leaf(parent)
             node = parent
 
         return node, full_num_evicted, mamba_num_evicted
+
+    def _evict_device_only(self, x: TreeNode) -> Tuple[int, int]:
+        """Drop device KV + mamba while leaving evicted children intact."""
+        num_full = len(x.value)
+        self._record_remove_event(x, medium=StorageMedium.GPU)
+        self.cache_controller.evict_device(x.value)
+        self.full_evictable_size_ -= num_full
+        if self.full_lru_list.in_list(x):
+            self.full_lru_list.remove_node(x)
+        mamba_num = self._free_device_mamba(x)
+        if x.mamba_host_value is not None and x.host_mamba_ref_counter == 0:
+            if self.mamba_host_lru_list.in_list(x):
+                self.mamba_host_lru_list.remove_node(x)
+            self.mamba_pool_host.free(x.mamba_host_value)
+            x.mamba_host_value = None
+        x.value = None
+        self._update_leaf_status(x)
+        self._update_full_device_leaf_status(x.parent)
+        return num_full, mamba_num
 
     def _evict_device_leaf(self, x: TreeNode) -> Tuple[int, int]:
         """Evict a device leaf node, choosing the right strategy:
@@ -681,9 +718,11 @@ class HiMambaRadixCache(MambaRadixCache):
             if self.cache_controller.write_policy == "write_back":
                 self.write_backup(x, write_back=True)
                 self.writing_check(write_back=True)
-                return self._evict_to_host(x)
-            else:
+                if x.backuped:
+                    return self._evict_to_host(x)
+            if len(x.children) == 0:
                 return self._evict_regular(x)
+            return self._evict_device_only(x)
         return self._evict_to_host(x)
 
     def evict(self, params: EvictParams) -> EvictResult:
@@ -699,7 +738,15 @@ class HiMambaRadixCache(MambaRadixCache):
             eviction_heap = [(n.last_access_time, n) for n in leaves]
             heapq.heapify(eviction_heap)
 
-            while full_num_evicted < full_num_tokens and eviction_heap:
+            while full_num_evicted < full_num_tokens:
+                if not eviction_heap:
+                    if not self.evictable_full_device_leaves:
+                        break
+                    eviction_heap = [
+                        (n.last_access_time, n)
+                        for n in self.evictable_full_device_leaves
+                    ]
+                    heapq.heapify(eviction_heap)
                 _, x = heapq.heappop(eviction_heap)
                 if x not in self.evictable_full_device_leaves:
                     continue
@@ -726,7 +773,15 @@ class HiMambaRadixCache(MambaRadixCache):
         heapq.heapify(heap)
 
         num_evicted = 0
-        while num_evicted < num_tokens and heap:
+        while num_evicted < num_tokens:
+            if not heap:
+                if not self.evictable_full_host_leaves:
+                    break
+                heap = [
+                    (n.last_access_time, n)
+                    for n in self.evictable_full_host_leaves
+                ]
+                heapq.heapify(heap)
             _, x = heapq.heappop(heap)
             if x not in self.evictable_full_host_leaves:
                 continue
@@ -768,6 +823,14 @@ class HiMambaRadixCache(MambaRadixCache):
                 self.mamba_host_lru_list.remove_node(x)
                 self.mamba_pool_host.free(x.mamba_host_value)
                 x.mamba_host_value = None
+                if (
+                    x.evicted
+                    and not x.backuped
+                    and len(x.children) == 0
+                    and x.host_ref_counter == 0
+                ):
+                    self._delete_tombstone_leaf(x)
+                    self._iteratively_delete_tombstone_leaf(x)
                 num_evicted += 1
 
             x = x_next
