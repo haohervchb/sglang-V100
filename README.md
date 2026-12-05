@@ -2,7 +2,7 @@
 
 SGLang serving commands and measured performance for SM70 V100 GPUs.
 
-[Performance](#current-v100-performance) · [Install](#install-on-the-host) ·
+[Performance](#current-v100-performance) · [Build from source](docs/v100/build-from-source.md) ·
 [Docker](#docker) · [Latest models](#latest-model-serving-guides) ·
 [Community reports](#community-field-reports) · [Archived models](docs/v100/legacy-models.md) ·
 [Attribution](#references-and-attribution)
@@ -41,6 +41,10 @@ archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
 ## Install on the host
 
+For the complete step-by-step native Linux & Docker build instructions (including CUDA 12.8, Rust gRPC, Grouped-QSA, Vision `flash_attn_v100`, and pre-compiling all 12 SM70 C++/CUDA extensions), see the **[Build from source guide](docs/v100/build-from-source.md)**.
+
+Quick host install on Ubuntu:
+
 ```bash
 if [[ -d "$HOME/sglang-V100/.git" ]]; then
   git -C "$HOME/sglang-V100" pull --ff-only
@@ -74,7 +78,7 @@ For a reproducible deployment, pin the tested `v5.7` release (includes Qwen4-35B
 docker pull geesegeesegeese/sglang-v100:v5.7
 ```
 
-Build the current checkout:
+Build the Docker image from source (see [Build from source](docs/v100/build-from-source.md#option-b-build-the-docker-image-from-source) for both the clean `v100.Dockerfile` base build and the full `v5.7` serving image):
 
 ```bash
 cd "$HOME/sglang-V100"
