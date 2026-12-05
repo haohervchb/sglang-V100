@@ -100,8 +100,8 @@ Docker creates named JIT/cache volumes and downloads missing HuggingFace checkpo
 
 ## Latest model serving guides
 
-The most recently implemented models on `main` are Qwen4-35B-A3B (FP8 & BF16),
-Inkling-2-Mini, Qwen3.8 Flash Next, Qwen3.8-27B and MiniMax-H3. Their current
+The 3 latest models on `main` are **Qwen4-35B-A3B (FP8 & BF16)**,
+**Inkling-2-Mini**, and **Qwen3.8 Flash Next NVFP4**. Their current
 launch examples are below. Run one server at a time on the GPUs and activate
 `sglang-v100` for host commands.
 
@@ -265,209 +265,13 @@ for full-context, image, tool and concurrency check scripts. The earlier
 and [8× V100 community report](benchmark/qwen38_nvfp4_v100_opencode_field_report_20260927/README.md)
 retain their original configurations and measurements.
 
-### Qwen3.8-27B
-
-These commands use `Qwen/Qwen3.8-27B-FP8`, TP4 and E5M2 target KV. Keep
-`--max-total-tokens` equal to the 262,144-token context for this one-request
-configuration so that KV allocation leaves enough activation headroom.
-
-#### Target-only
-
-```bash
-FLASHINFER_DISABLE_VERSION_CHECK=1 \
-NCCL_P2P_LEVEL=NVL \
-SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage \
-SGLANG_MAMBA_CONV_DTYPE=float16 \
-SGLANG_MAMBA_SSM_DTYPE=float16 \
-SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 \
-sglang serve \
-  --trust-remote-code \
-  --model-path Qwen/Qwen3.8-27B-FP8 \
-  --dtype float16 \
-  --kv-cache-dtype fp8_e5m2 \
-  --attention-backend tilelang_fa_v100 \
-  --linear-attn-prefill-backend tilelang \
-  --linear-attn-decode-backend triton \
-  --tensor-parallel-size 4 \
-  --host 0.0.0.0 \
-  --port 8082 \
-  --mem-fraction-static 0.75 \
-  --context-length 262144 \
-  --max-total-tokens 262144 \
-  --max-running-requests 1 \
-  --chunked-prefill-size 8192 \
-  --mamba-full-memory-ratio 0.1 \
-  --mamba-scheduler-strategy extra_buffer \
-  --cuda-graph-max-bs 1 \
-  --cuda-graph-bs 1 \
-  --enable-nccl-nvls \
-  --reasoning-parser qwen3 \
-  --tool-call-parser qwen3_coder
-```
-
-#### DFlash2
-
-The checkpoint uses block size 8 and a 2,048-token draft window. The target
-cache remains E5M2; the smaller draft cache uses FP16.
-
-```bash
-FLASHINFER_DISABLE_VERSION_CHECK=1 \
-NCCL_P2P_LEVEL=NVL \
-SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage \
-SGLANG_MAMBA_CONV_DTYPE=float16 \
-SGLANG_MAMBA_SSM_DTYPE=float16 \
-SGLANG_ENABLE_SPEC_V2=1 \
-SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 \
-sglang serve \
-  --trust-remote-code \
-  --model-path Qwen/Qwen3.8-27B-FP8 \
-  --dtype float16 \
-  --kv-cache-dtype fp8_e5m2 \
-  --attention-backend tilelang_fa_v100 \
-  --linear-attn-prefill-backend tilelang \
-  --linear-attn-decode-backend triton \
-  --tensor-parallel-size 4 \
-  --host 0.0.0.0 \
-  --port 8082 \
-  --mem-fraction-static 0.75 \
-  --context-length 262144 \
-  --max-total-tokens 262144 \
-  --max-running-requests 1 \
-  --chunked-prefill-size 8192 \
-  --mamba-full-memory-ratio 0.1 \
-  --mamba-scheduler-strategy extra_buffer \
-  --cuda-graph-max-bs 1 \
-  --cuda-graph-bs 1 \
-  --enable-nccl-nvls \
-  --speculative-algorithm DFLASH \
-  --speculative-draft-model-path z-lab/Qwen3.8-27B-DFlash2 \
-  --speculative-dflash-block-size 8 \
-  --speculative-draft-model-quantization unquant \
-  --speculative-draft-window-size 2048 \
-  --reasoning-parser qwen3 \
-  --tool-call-parser qwen3_coder
-```
-
-For DSpark, use the same speculative command with
-`--speculative-algorithm DSPARK`, draft model
-`RadixArk/Qwen3.8-27B-DSpark`, and `--speculative-dspark-block-size 7`.
-Remove the two DFlash-specific arguments (`--speculative-dflash-block-size`
-and `--speculative-draft-window-size`).
-
-The [full Qwen3.8-27B guide](docs/v100/models/qwen38-27b.md) includes the
-complete DSpark and Docker commands, KV choices, performance comparisons and
-native-kernel tuning notes. FP16-checkpoint results remain in the performance
-table and linked reports.
-
-### MiniMax-H3 video and audio
-
-#### Serve H3 on the host
-
-Use the W4A16 configuration for text-to-video-and-audio or first/last-frame
-generation:
-
-```bash
-conda activate sglang-v100
-
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-NCCL_P2P_LEVEL=NVL \
-sglang serve \
-  --model-path MiniMaxAI/MiniMax-H3 \
-  --model-variant fl2va \
-  --num-gpus 4 \
-  --tp-size 4 \
-  --sp-degree 1 \
-  --ulysses-degree 1 \
-  --ring-degree 1 \
-  --performance-mode speed \
-  --quantization v100_w4a16_awq \
-  --attention-backend tilelang_fa_v100 \
-  --dit-cpu-offload false \
-  --text-encoder-cpu-offload \
-  --vae-cpu-offload \
-  --enable-torch-compile false \
-  --warmup false \
-  --server-warmup false \
-  --host 0.0.0.0 \
-  --port 30010
-```
-
-#### Serve H3 from Docker
-
-```bash
-mkdir -p "$HOME/.cache/huggingface"
-
-docker run --rm --gpus all --network host --ipc host \
-  --ulimit memlock=-1 --ulimit stack=67108864 \
-  -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  -v sglang-v100-jit:/root/sglang-v100-jit \
-  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-  geesegeesegeese/sglang-v100:latest \
-  --model-path MiniMaxAI/MiniMax-H3 \
-  --model-variant fl2va \
-  --num-gpus 4 \
-  --tp-size 4 \
-  --sp-degree 1 \
-  --ulysses-degree 1 \
-  --ring-degree 1 \
-  --performance-mode speed \
-  --quantization v100_w4a16_awq \
-  --attention-backend tilelang_fa_v100 \
-  --dit-cpu-offload false \
-  --text-encoder-cpu-offload \
-  --vae-cpu-offload \
-  --enable-torch-compile false \
-  --warmup false \
-  --server-warmup false \
-  --host 0.0.0.0 \
-  --port 30010
-```
-
-#### Generate a text-to-video-and-audio clip
-
-This produces 960x544 output:
-
-```bash
-video_id=$(
-  curl -sS -X POST http://127.0.0.1:30010/v1/videos \
-    -H 'Content-Type: application/json' \
-    -d '{
-      "model": "MiniMaxAI/MiniMax-H3",
-      "prompt": "A tiger walks slowly through morning fog while birds and leaves are heard around it.",
-      "task": "t2va",
-      "conditions": [],
-      "target": {
-        "short_edge": 544,
-        "aspect_ratio": "16:9",
-        "duration_seconds": 5.0
-      },
-      "num_inference_steps": 50,
-      "flow_shift": 12.0,
-      "audio_flow_shift": 3.0,
-      "seed": 1101
-    }' | jq -r '.id'
-)
-
-while true; do
-  status=$(curl -sS "http://127.0.0.1:30010/v1/videos/$video_id" | jq -r '.status')
-  [ "$status" = completed ] && break
-  [ "$status" = failed ] && exit 1
-  sleep 2
-done
-
-curl -sS -L "http://127.0.0.1:30010/v1/videos/$video_id/content" \
-  -o minimax-h3-t2va.mp4
-```
-
-For W8A16 with DiT offload, first/last-frame requests and reference-media
-generation, see the [full MiniMax-H3 guide](docs/v100/models/minimax-h3.md).
-
 ## Archived models
 
-Historical V100 benchmark tables and serving guides for `Qwen3.6-27B`,
-`Qwen3.6-35B-A3B`, `Laguna-S-2.1-INT4`, `Qwen3.5-122B-A10B`, and earlier
-`Qwen3.8-Flash-Next` Docker releases are maintained in
-[docs/v100/legacy-models.md](docs/v100/legacy-models.md).
+Serving guides and historical V100 benchmarks for older models are archived with full launch commands:
+
+- **MiniMax-H3 (video & audio generation):** [MiniMax-H3 V100 guide](docs/v100/models/minimax-h3.md)
+- **Qwen3.8-27B (FP8 & BF16, DFlash2 / DSpark):** [Qwen3.8-27B V100 guide](docs/v100/models/qwen38-27b.md)
+- **All archived models & historical sweeps (`Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Laguna-S-2.1-INT4`, `Qwen3.5-122B-A10B`, earlier Flash-Next v2/v4):** [docs/v100/legacy-models.md](docs/v100/legacy-models.md)
 
 ## OpenAI-compatible chat request
 
