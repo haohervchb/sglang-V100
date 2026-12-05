@@ -21,14 +21,6 @@ bash qwen4_35b.sh --port 8082
 
 Then point any OpenAI-compatible client (or `curl`) at `http://127.0.0.1:8082/v1` — with **Qwen4-35B-A3B-FP8**, **DFlash2-4**, **FP8 E5M2 KV**, **1M context + HiCache**, **multimodal vision**, **reasoning**, and **tool calling** ready out of the box. (See [Docker](#docker) below for Inkling-2-Mini and Qwen3.8 Flash Next launchers.)
 
-## Community field reports
-
-Real-world deployments contributed by V100 users:
-
-- **8× V100 32 GB, 2×TP4 Qwen3.8 Flash Next:** long-context OpenCode,
-  multimodal validation, dual-replica smoke testing, and reboot recovery —
-  [read the full field report](benchmark/qwen38_nvfp4_v100_opencode_field_report_20260927/README.md).
-
 ## Current V100 performance
 
 Showing the **3 latest models** on 4× V100 32 GB NVLink (TP4), grouped newest to
@@ -288,6 +280,14 @@ curl -sS http://127.0.0.1:30000/v1/chat/completions \
     "max_tokens": 256
   }' | jq
 ```
+
+## Community field reports
+
+Real-world deployments contributed by V100 users:
+
+- **8× V100 32 GB, 2×TP4 Qwen3.8 Flash Next:** long-context OpenCode,
+  multimodal validation, dual-replica smoke testing, and reboot recovery —
+  [read the full field report](benchmark/qwen38_nvfp4_v100_opencode_field_report_20260927/README.md).
 
 ## References and attribution
 
