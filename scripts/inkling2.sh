@@ -62,6 +62,10 @@ case "$ink_action" in
 esac
 
 command -v docker >/dev/null || { echo "Docker is required for this command." >&2; exit 1; }
+docker info >/dev/null 2>&1 || {
+    echo "Cannot talk to the Docker daemon. Ensure Docker is running and your user is in the 'docker' group (or run with sudo)." >&2
+    exit 1
+}
 
 if [[ $ink_action == start || $ink_action == recreate ]]; then
     if [[ ! $ink_port =~ ^[0-9]{1,5}$ ]] || (( 10#$ink_port < 1 || 10#$ink_port > 65535 )); then
@@ -72,6 +76,10 @@ fi
 
 exists() { docker container inspect "$ink_container" >/dev/null 2>&1; }
 managed() {
+    if ! exists; then
+        echo "Container $ink_container does not exist yet. Start it with: bash $ink_script_path" >&2
+        exit 1
+    fi
     [[ $(docker inspect --format "{{index .Config.Labels \"$ink_label\"}}" "$ink_container") == true ]] || {
         echo "Container $ink_container was not created by this launcher; leaving it alone." >&2
         exit 1
@@ -123,16 +131,16 @@ case "$ink_action" in
         managed
         exec docker inspect --format '{{.Name}}: {{.State.Status}} {{if .State.Health}}({{.State.Health.Status}}){{end}}' "$ink_container"
         ;;
-    stop) managed; exec docker stop --time 60 "$ink_container" ;;
+    stop) managed; exec docker stop -t 60 "$ink_container" ;;
     restart)
         managed
         docker update --restart=no "$ink_container" >/dev/null
-        exec docker restart --time 60 "$ink_container"
+        exec docker restart -t 60 "$ink_container"
         ;;
     recreate)
         if exists; then
             managed
-            docker stop --time 60 "$ink_container"
+            docker stop -t 60 "$ink_container"
             docker rm "$ink_container"
         fi
         start "$@"

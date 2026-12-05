@@ -438,6 +438,18 @@ if offline:
     sys.exit(1)
 
 # 4. Not found locally or in $HF_HOME/hub -> download automatically!
+import shutil
+try:
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    free_gib = shutil.disk_usage(hub_dir).free / (1024.0 ** 3)
+    need_gib = 1.5 if "dflash" in spec.lower() else (78.0 if spec.endswith("-A3B") else 62.0)
+    if free_gib < need_gib:
+        sys.stderr.write(
+            f"[qwen4] WARNING: {hub_dir} has {free_gib:.1f} GiB free, but {spec} needs ~{need_gib:.0f} GiB. "
+            "Set HF_HOME=/path/with/space if the download runs out of disk.\n"
+        )
+except Exception:
+    pass
 sys.stderr.write(
     f"[qwen4] {label}: not found in {hub_dir}; downloading {spec} automatically from HuggingFace Hub...\n"
 )

@@ -50,6 +50,10 @@ case "$q38_action" in
 esac
 
 command -v docker >/dev/null || { echo "Docker is required for this command." >&2; exit 1; }
+docker info >/dev/null 2>&1 || {
+    echo "Cannot talk to the Docker daemon. Ensure Docker is running and your user is in the 'docker' group (or run with sudo)." >&2
+    exit 1
+}
 
 if [[ $q38_action == start || $q38_action == recreate ]]; then
     if [[ ! $q38_port =~ ^[0-9]{1,5}$ ]] || (( 10#$q38_port < 1 || 10#$q38_port > 65535 )); then
@@ -60,6 +64,10 @@ fi
 
 exists() { docker container inspect "$q38_container" >/dev/null 2>&1; }
 managed() {
+    if ! exists; then
+        echo "Container $q38_container does not exist yet. Start it with: bash $q38_script_path" >&2
+        exit 1
+    fi
     [[ $(docker inspect --format "{{index .Config.Labels \"$q38_label\"}}" "$q38_container") == true ]] || {
         echo "Container $q38_container was not created by this launcher; leaving it alone." >&2
         exit 1
@@ -105,16 +113,16 @@ case "$q38_action" in
         managed
         exec docker inspect --format '{{.Name}}: {{.State.Status}} {{if .State.Health}}({{.State.Health.Status}}){{end}}' "$q38_container"
         ;;
-    stop) managed; exec docker stop --time 60 "$q38_container" ;;
+    stop) managed; exec docker stop -t 60 "$q38_container" ;;
     restart)
         managed
         docker update --restart=no "$q38_container" >/dev/null
-        exec docker restart --time 60 "$q38_container"
+        exec docker restart -t 60 "$q38_container"
         ;;
     recreate)
         if exists; then
             managed
-            docker stop --time 60 "$q38_container"
+            docker stop -t 60 "$q38_container"
             docker rm "$q38_container"
         fi
         start "$@"

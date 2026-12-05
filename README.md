@@ -19,7 +19,7 @@ docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v5.7 /usr/local/bin
 bash qwen4_35b.sh --port 8082
 ```
 
-Then point any OpenAI-compatible client (or `curl`) at `http://127.0.0.1:8082/v1` — with **Qwen4-35B-A3B-FP8**, **DFlash2-4**, **FP8 E5M2 KV**, **1M context + HiCache**, **multimodal vision**, **reasoning**, and **tool calling** ready out of the box. (See [Docker](#docker) below for Inkling-2-Mini and Qwen3.8 Flash Next launchers.)
+Follow startup progress with `bash qwen4_35b.sh logs` (first boot downloads ~61 GB of weights and compiles one-time JIT caches in ~10–12 min; subsequent starts take ~1.5 min). Once ready, point any OpenAI-compatible client (or `curl`) at `http://127.0.0.1:8082/v1` — with **Qwen4-35B-A3B-FP8**, **DFlash2-4**, **FP8 E5M2 KV**, **1M context + HiCache**, **multimodal vision**, **reasoning**, and **tool calling** ready out of the box. (See [Docker](#docker) below for Inkling-2-Mini and Qwen3.8 Flash Next launchers.)
 
 ## Current V100 performance
 
@@ -267,18 +267,19 @@ Serving guides and historical V100 benchmarks for older models are archived with
 
 ## OpenAI-compatible chat request
 
-This example targets the Flash Next host launcher above. Use the model name
-and port configured for your server; its Docker example uses port 8082.
+This example matches the Docker Quick Start above (`Qwen/Qwen4-35B-A3B-FP8` on
+port `8082`). Replace the port and model name if you launched a different model
+or host launcher.
 
 ```bash
-curl -sS http://127.0.0.1:30000/v1/chat/completions \
+curl -sS http://127.0.0.1:8082/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen",
+    "model": "Qwen/Qwen4-35B-A3B-FP8",
     "messages": [{"role": "user", "content": "Write a short hello-world program."}],
     "temperature": 0,
     "max_tokens": 256
-  }' | jq
+  }'
 ```
 
 ## Community field reports

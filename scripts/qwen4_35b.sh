@@ -6,7 +6,7 @@
 #   - Auto-detects 4x32, 4x16, or 2x32 GPUs AND NVLink vs PCIe automatically
 #     (full 300 GB/s NV2 P2P + Branch-HC on NVLink; safe NCCL fallback on PCIe cards)
 #   - Variant: fp8 (Qwen/Qwen4-35B-A3B-FP8; set --variant bf16 or QWEN4_VARIANT=bf16 for full weights)
-#   - Spec:    dflash2 (RadixArk/Qwen4-35B-A3B-Dflash2 block-8; set --spec none|mtp to override)
+#   - Spec:    dflash2 (RadixArk/Qwen4-35B-A3B-Dflash2 block-4; set DFLASH_BLOCK_SIZE=8 for pure math or --spec none|mtp)
 #   - Context: 1,048,576 (1M native context) + HiCache pinned Host RAM KV/Mamba/PLE/DFlash2 offload ON
 #   - Parsers: --reasoning-parser qwen4, --tool-call-parser qwen4, --enable-multimodal DEFAULT ON
 #   - Startup: .v100w instant pre-packed rank weight loader DEFAULT ON (~4s warm load)
@@ -48,12 +48,12 @@ Common Flags:
   --port PORT, -p PORT, or positional PORT   HTTP API port (default: 8082)
   --profile PROFILE                          auto (default) | 4x32 | 4x16 | 2x32 | nvlink-* | pcie-*
   --variant VARIANT                          fp8 (default) | bf16
-  --spec SPEC                                dflash2 (default, block-8) | none | mtp
+  --spec SPEC                                dflash2 (default, block-4; DFLASH_BLOCK_SIZE=8 optional) | none | mtp
 
 Zero-config defaults:
   - Auto-detects 4x32, 4x16, or 2x32 GPUs AND NVLink vs PCIe automatically
   - 1M context (1,048,576) + HiCache pinned Host RAM KV/Mamba/PLE/DFlash2 offload ON
-  - Reasoning parser (qwen4), tool-call parser (qwen4), multimodal vision, DFlash2-8 ON
+  - Reasoning parser (qwen4), tool-call parser (qwen4), multimodal vision, DFlash2-4 ON
   - .v100w instant warm startup ON (saved to $HF_HOME/v100w-packs)
   - Auto-downloads missing weights from HuggingFace Hub into $HF_HOME/hub
   - Set MODELS_DIR=/path/to/models to bind-mount pre-downloaded checkpoints at /models:ro
@@ -145,6 +145,10 @@ if [[ "$q4_action" == "host" ]]; then
 fi
 
 command -v docker >/dev/null || { echo "Docker is required for this command." >&2; exit 1; }
+docker info >/dev/null 2>&1 || {
+    echo "Cannot talk to the Docker daemon. Ensure Docker is running and your user is in the 'docker' group (or run with sudo)." >&2
+    exit 1
+}
 
 if [[ $q4_action == start || $q4_action == recreate ]]; then
     if [[ ! $q4_port =~ ^[0-9]{1,5}$ ]] || (( 10#$q4_port < 1 || 10#$q4_port > 65535 )); then
@@ -155,6 +159,10 @@ fi
 
 exists() { docker container inspect "$q4_container" >/dev/null 2>&1; }
 managed() {
+    if ! exists; then
+        echo "Container $q4_container does not exist yet. Start it with: bash $q4_script_path --port $q4_port" >&2
+        exit 1
+    fi
     [[ $(docker inspect --format "{{index .Config.Labels \"$q4_label\"}}" "$q4_container") == true ]] || {
         echo "Container $q4_container was not created by this launcher; leaving it alone." >&2
         exit 1
@@ -224,16 +232,16 @@ case "$q4_action" in
         managed
         exec docker inspect --format '{{.Name}}: {{.State.Status}} {{if .State.Health}}({{.State.Health.Status}}){{end}}' "$q4_container"
         ;;
-    stop) managed; exec docker stop --time 60 "$q4_container" ;;
+    stop) managed; exec docker stop -t 60 "$q4_container" ;;
     restart)
         managed
         docker update --restart=no "$q4_container" >/dev/null
-        exec docker restart --time 60 "$q4_container"
+        exec docker restart -t 60 "$q4_container"
         ;;
     recreate)
         if exists; then
             managed
-            docker stop --time 60 "$q4_container"
+            docker stop -t 60 "$q4_container"
             docker rm "$q4_container"
         fi
         start
