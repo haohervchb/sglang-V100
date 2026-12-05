@@ -18,7 +18,9 @@ from sglang.srt.mem_cache.memory_pool_host import (
     MHATokenToKVPoolHost,
     MLATokenToKVPoolHost,
     PoolEntry,
+    QSAIndexerPoolHost,
 )
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool, QwenDSATokenToKVPool
 from sglang.srt.mem_cache.unified_cache_components import ComponentType
 
 if TYPE_CHECKING:
@@ -516,6 +518,7 @@ def build_hybrid_mamba_stack(
     pp_rank: int = 0,
     pp_size: int = 1,
     enable_storage_metrics: bool = False,
+    qsa_indexer_device_pool: Optional[Any] = None,
 ) -> tuple[HostPoolGroup, HybridCacheController]:
     transfer_layer_num = len(full_layer_mapping | mamba_layer_mapping)
     kv_host_pool = build_kv_host_pool(
@@ -550,6 +553,22 @@ def build_hybrid_mamba_stack(
             device_evict_fn=device_mamba_evict_fn,
         ),
     ]
+    if qsa_indexer_device_pool is not None:
+        qsa_indexer_host_pool = QSAIndexerPoolHost(
+            qsa_indexer_device_pool,
+            kv_host_pool,
+            server_args.hicache_mem_layout,
+            allocator_type=server_args.hicache_storage_backend,
+        )
+        entries.append(
+            build_pool_entry(
+                name=PoolName.INDEXER,
+                host_pool=qsa_indexer_host_pool,
+                device_pool=qsa_indexer_device_pool,
+                layer_mapping=full_layer_mapping,
+                transfer_layer_num=transfer_layer_num,
+            )
+        )
     host_pool_group = HostPoolGroup(entries)
     cache_controller = HybridCacheController(
         params.token_to_kv_pool_allocator,
@@ -1216,6 +1235,11 @@ def attach_hybrid_pool_to_mamba_cache(
         kvcache = mamba_cache.kvcache
         full_layer_mapping = dict(hybrid_kv.full_attention_layer_id_mapping)
         mamba_layer_mapping = dict(params.req_to_token_pool.mamba_map)
+        qsa_indexer_pool = (
+            hybrid_kv
+            if isinstance(hybrid_kv, (QSATokenToKVPool, QwenDSATokenToKVPool))
+            else None
+        )
         host_pool_group, cache_controller = build_hybrid_mamba_stack(
             params=params,
             server_args=server_args,
@@ -1238,6 +1262,7 @@ def attach_hybrid_pool_to_mamba_cache(
             pp_rank=params.pp_rank,
             pp_size=params.pp_size,
             enable_storage_metrics=enable_storage_metrics,
+            qsa_indexer_device_pool=qsa_indexer_pool,
         )
         mamba_cache.full_kv_pool_host = host_pool_group.get_pool(PoolName.KV)
         mamba_cache.mamba_pool_host = host_pool_group.get_pool(PoolName.MAMBA)
@@ -1248,9 +1273,11 @@ def attach_hybrid_pool_to_mamba_cache(
             cache_controller.layer_done_counter
         )
         hybrid_kv.register_layer_transfer_counter(cache_controller.layer_done_counter)
+        pools_desc = "KV + MAMBA + QSA_INDEXER" if qsa_indexer_pool is not None else "KV + MAMBA"
         logger.info(
-            "Attached hybrid Mamba pool stack to HiMambaRadixCache: pools=KV + MAMBA, "
+            "Attached hybrid Mamba pool stack to HiMambaRadixCache: pools=%s, "
             "transfer_layer_num=%s",
+            pools_desc,
             mamba_cache.transfer_layer_num,
         )
     except Exception:

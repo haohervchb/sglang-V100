@@ -75,7 +75,8 @@ def can_use_grouped_qsa(q, k, v, indices, page_size):
         and q.is_contiguous()
         and indices.is_contiguous()
         and indices.dtype == torch.int32
-        and k.dtype == v.dtype == torch.float16
+        and k.dtype == v.dtype
+        and k.dtype in (torch.float16, torch.float8_e5m2)
         and k.device == v.device == indices.device == q.device
         and k.is_contiguous()
         and v.is_contiguous()
@@ -170,8 +171,10 @@ def _grouped_qsa_prefill_g12(q, k, v, table, req, indices, lens, scale, page_siz
     )
     seq_len_i32 = lens.to(dtype=torch.int32).contiguous()
     output = torch.empty_like(q)
-    k4 = k.view(-1, 4, 1, 256)
-    v4 = v.view(-1, 4, 1, 256)
+    k_raw = k.view(torch.uint8) if k.dtype == torch.float8_e5m2 else k
+    v_raw = v.view(torch.uint8) if v.dtype == torch.float8_e5m2 else v
+    k4 = k_raw.view(-1, 4, 1, 256)
+    v4 = v_raw.view(-1, 4, 1, 256)
     hmma_ext.fwd_g12(
         q,
         k4,
@@ -296,8 +299,10 @@ def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16)
         k.shape[0] // page_size,
     )
     output = torch.empty_like(q)
-    k4 = k.view(-1, 4, 1, 256)
-    v4 = v.view(-1, 4, 1, 256)
+    k_raw = k.view(torch.uint8) if k.dtype == torch.float8_e5m2 else k
+    v_raw = v.view(torch.uint8) if v.dtype == torch.float8_e5m2 else v
+    k4 = k_raw.view(-1, 4, 1, 256)
+    v4 = v_raw.view(-1, 4, 1, 256)
     used_standalone_hmma = False
     if os.environ.get("SGLANG_SM70_QSA_HMMA", "1") != "0":
         from sglang.jit_kernel import sm70_grouped_qsa_hmma as _hmma_qsa
@@ -326,6 +331,8 @@ def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16)
             )
             used_standalone_hmma = True
     if not used_standalone_hmma:
+        if k.dtype == torch.float8_e5m2:
+            return None
         if heads != 6:
             return None
         ops.grouped_sparse_page4_fwd(

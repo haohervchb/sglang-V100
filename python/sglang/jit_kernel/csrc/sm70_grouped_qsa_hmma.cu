@@ -73,10 +73,28 @@ __device__ __forceinline__ int kv_swz_u4(int row, int u4_col) {
   return u4_col ^ sw;
 }
 
-template <int kWarps, int kKvIters>
+template <typename KvT>
+__device__ __forceinline__ uint4 qsa_load_kv8_as_fp16(const KvT* row_ptr, int lane);
+
+template <>
+__device__ __forceinline__ uint4 qsa_load_kv8_as_fp16<__half>(const __half* row_ptr, int lane) {
+  return __ldg(reinterpret_cast<const uint4*>(row_ptr) + lane);
+}
+
+template <>
+__device__ __forceinline__ uint4 qsa_load_kv8_as_fp16<uint8_t>(const uint8_t* row_ptr, int lane) {
+  const uint2 p = __ldg(reinterpret_cast<const uint2*>(row_ptr) + lane);
+  return make_uint4(
+      __byte_perm(p.x, 0u, 0x1404u),
+      __byte_perm(p.x, 0u, 0x3424u),
+      __byte_perm(p.y, 0u, 0x1404u),
+      __byte_perm(p.y, 0u, 0x3424u));
+}
+
+template <int kWarps, int kKvIters, typename KvT>
 __device__ __forceinline__ void prefetch_kv(
     uint4 (&regs)[kKvIters],
-    const __half* __restrict__ cache,
+    const KvT* __restrict__ cache,
     const int* __restrict__ pids,
     const uint32_t* __restrict__ masks,
     int t0,
@@ -94,10 +112,8 @@ __device__ __forceinline__ void prefetch_kv(
       const int tp = kv & 3;
       if ((__ldg(masks + pi) & (0x11111111u << tp)) != 0u) {
         const int pb = __ldg(pids + pi);
-        regs[it] = __ldg(
-            reinterpret_cast<const uint4*>(
-                cache + static_cast<int64_t>(pb) * bs +
-                static_cast<int64_t>(tp) * ts) +
+        regs[it] = qsa_load_kv8_as_fp16<KvT>(
+            cache + static_cast<int64_t>(pb) * bs + static_cast<int64_t>(tp) * ts,
             lane);
       } else {
         regs[it] = make_uint4(0, 0, 0, 0);
@@ -143,12 +159,12 @@ struct alignas(256) Smem {
 static_assert(sizeof(Smem<6>) <= 49152, "Smem<6> must fit 2 CTAs/SM in Volta 96 KB SMEM");
 static_assert(sizeof(Smem<4>) <= 49152, "Smem<4> must fit 2 CTAs/SM in Volta 96 KB SMEM");
 
-template <int kHeadQ>
+template <int kHeadQ, typename KvT>
 __global__ void __launch_bounds__(((8 * kHeadQ) / 16) * 64, 2)
 grouped_sparse_page4_hmma_kernel(
     const __half* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const KvT* __restrict__ k_cache,
+    const KvT* __restrict__ v_cache,
     const int* __restrict__ block_table,
     const uint32_t* __restrict__ token_masks,
     const int* __restrict__ seq_lens,
@@ -639,10 +655,10 @@ plan_g12_page4_kernel(
   }
 }
 
-template <int kWarps, int kKvIters>
+template <int kWarps, int kKvIters, typename KvT>
 __device__ __forceinline__ void prefetch_kv64(
     uint4 (&regs)[kKvIters],
-    const __half* __restrict__ cache,
+    const KvT* __restrict__ cache,
     const int* __restrict__ pids,
     const uint64_t* __restrict__ masks,
     int t0,
@@ -660,10 +676,8 @@ __device__ __forceinline__ void prefetch_kv64(
       const int tp = kv & 3;
       if ((__ldg(masks + pi) & (0x0000111111111111ULL << tp)) != 0ULL) {
         const int pb = __ldg(pids + pi);
-        regs[it] = __ldg(
-            reinterpret_cast<const uint4*>(
-                cache + static_cast<int64_t>(pb) * bs +
-                static_cast<int64_t>(tp) * ts) +
+        regs[it] = qsa_load_kv8_as_fp16<KvT>(
+            cache + static_cast<int64_t>(pb) * bs + static_cast<int64_t>(tp) * ts,
             lane);
       } else {
         regs[it] = make_uint4(0, 0, 0, 0);
@@ -683,11 +697,12 @@ struct alignas(256) SmemG12H4 {
 };
 static_assert(sizeof(SmemG12H4) <= 49152, "SmemG12H4 must fit 2 CTAs/SM in Volta 96 KB SMEM");
 
+template <typename KvT>
 __global__ void __launch_bounds__(192, 2)
 grouped_sparse_page4_hmma_g12_h4_kernel(
     const __half* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const KvT* __restrict__ k_cache,
+    const KvT* __restrict__ v_cache,
     const int* __restrict__ block_table,
     const uint64_t* __restrict__ token_masks,
     const int* __restrict__ seq_lens,
@@ -1024,8 +1039,9 @@ bool sm70_grouped_sparse_page4_hmma_supported(
   if (env != nullptr && env[0] == '0' && env[1] == '\0') {
     return false;
   }
-  if (!q.is_cuda() || q.scalar_type() != at::kHalf ||
-      k_cache.scalar_type() != at::kHalf || v_cache.scalar_type() != at::kHalf) {
+  const bool kv_fp16 = (k_cache.scalar_type() == at::kHalf && v_cache.scalar_type() == at::kHalf);
+  const bool kv_e5m2 = (k_cache.scalar_type() == at::kByte && v_cache.scalar_type() == at::kByte);
+  if (!q.is_cuda() || q.scalar_type() != at::kHalf || (!kv_fp16 && !kv_e5m2)) {
     return false;
   }
   if (q.dim() != 3 || (q.size(1) != 6 && q.size(1) != 4) || q.size(2) != 256 ||
@@ -1077,8 +1093,8 @@ bool sm70_grouped_sparse_page4_hmma_supported(
 }
 
 namespace {
-template <int kHeadQ>
-at::Tensor launch_grouped_sparse_page4_hmma(
+template <int kHeadQ, typename KvT>
+at::Tensor launch_grouped_sparse_page4_hmma_typed(
     const at::Tensor& q,
     const at::Tensor& k_cache,
     const at::Tensor& v_cache,
@@ -1099,24 +1115,24 @@ at::Tensor launch_grouped_sparse_page4_hmma(
     cudaStreamIsCapturing(stream, &status);
     if (status == cudaStreamCaptureStatusNone) {
       cudaFuncSetAttribute(
-          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ>,
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ, KvT>,
           cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(kSmemBytes));
       cudaFuncSetAttribute(
-          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ>,
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ, KvT>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           100);
       configured[dev] = true;
     }
   }
-  sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ><<<
+  sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_kernel<kHeadQ, KvT><<<
       num_groups,
       kThreads,
       kSmemBytes,
       stream>>>(
       reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(k_cache.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(v_cache.data_ptr<at::Half>()),
+      reinterpret_cast<const KvT*>(k_cache.data_ptr()),
+      reinterpret_cast<const KvT*>(v_cache.data_ptr()),
       block_table.data_ptr<int>(),
       reinterpret_cast<const uint32_t*>(token_masks.data_ptr()),
       seq_lens.data_ptr<int>(),
@@ -1150,12 +1166,23 @@ at::Tensor sm70_grouped_sparse_page4_hmma_fwd(
   if (num_groups <= 0) {
     return out;
   }
+  const bool is_e5m2 = (k_cache.scalar_type() == at::kByte);
   if (q.size(1) == 6) {
-    return launch_grouped_sparse_page4_hmma<6>(
+    if (is_e5m2) {
+      return launch_grouped_sparse_page4_hmma_typed<6, uint8_t>(
+          q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
+          softmax_scale, num_groups);
+    }
+    return launch_grouped_sparse_page4_hmma_typed<6, __half>(
         q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
         softmax_scale, num_groups);
   }
-  return launch_grouped_sparse_page4_hmma<4>(
+  if (is_e5m2) {
+    return launch_grouped_sparse_page4_hmma_typed<4, uint8_t>(
+        q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
+        softmax_scale, num_groups);
+  }
+  return launch_grouped_sparse_page4_hmma_typed<4, __half>(
       q, k_cache, v_cache, out, block_table, token_masks, seq_lens, lse,
       softmax_scale, num_groups);
 }
@@ -1201,11 +1228,19 @@ at::Tensor sm70_grouped_sparse_page4_hmma_g12_fwd(
           cudaFuncAttributePreferredSharedMemoryCarveout,
           100);
       cudaFuncSetAttribute(
-          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel,
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<__half>,
           cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(kAttnSmem));
       cudaFuncSetAttribute(
-          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel,
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<__half>,
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          100);
+      cudaFuncSetAttribute(
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<uint8_t>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(kAttnSmem));
+      cudaFuncSetAttribute(
+          sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<uint8_t>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           100);
       configured_g12[dev] = true;
@@ -1226,23 +1261,43 @@ at::Tensor sm70_grouped_sparse_page4_hmma_g12_fwd(
       static_cast<int>(pages12.size(1)),
       num_g12);
 
-  sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<<<
-      num_g12, 192, kAttnSmem, stream>>>(
-      reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(k_cache.data_ptr<at::Half>()),
-      reinterpret_cast<const __half*>(v_cache.data_ptr<at::Half>()),
-      pages12.data_ptr<int32_t>(),
-      reinterpret_cast<const uint64_t*>(masks12.data_ptr()),
-      lens12.data_ptr<int32_t>(),
-      reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-      lse.data_ptr<float>(),
-      static_cast<int>(pages12.size(1)),
-      k_cache.stride(0),
-      k_cache.stride(1),
-      v_cache.stride(0),
-      v_cache.stride(1),
-      softmax_scale,
-      num_g12);
+  if (k_cache.scalar_type() == at::kByte) {
+    sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<uint8_t><<<
+        num_g12, 192, kAttnSmem, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
+        k_cache.data_ptr<uint8_t>(),
+        v_cache.data_ptr<uint8_t>(),
+        pages12.data_ptr<int32_t>(),
+        reinterpret_cast<const uint64_t*>(masks12.data_ptr()),
+        lens12.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+        lse.data_ptr<float>(),
+        static_cast<int>(pages12.size(1)),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        softmax_scale,
+        num_g12);
+  } else {
+    sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<__half><<<
+        num_g12, 192, kAttnSmem, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(v_cache.data_ptr<at::Half>()),
+        pages12.data_ptr<int32_t>(),
+        reinterpret_cast<const uint64_t*>(masks12.data_ptr()),
+        lens12.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+        lse.data_ptr<float>(),
+        static_cast<int>(pages12.size(1)),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        softmax_scale,
+        num_g12);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

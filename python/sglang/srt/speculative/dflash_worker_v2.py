@@ -129,10 +129,15 @@ class DFlashWorkerV2(DFlashWorker):
     """
 
     def _draft_kv_cache_dtype(self, server_args: ServerArgs) -> str:
-        # Volta has no native FP8 arithmetic. The five-layer draft is small,
-        # and keeping its recurrent KV in FP16 avoids quantize/dequantize noise
-        # in every proposal while the much larger target cache stays FP8.
-        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 7:
+        # On Volta (SM70), fp8_e5m2 is natively supported end-to-end by
+        # sm70_fp8_e5m2_cache_write and sm70_dflash_sliding_verify (zero-LUT
+        # __byte_perm unpack), keeping draft KV aligned with pool_configurator's
+        # FP8 token budget. Keep FP16 fallback only for non-E5M2 FP8 (e.g. E4M3).
+        if (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 7
+            and server_args.kv_cache_dtype != "fp8_e5m2"
+        ):
             return "auto"
         return super()._draft_kv_cache_dtype(server_args)
 

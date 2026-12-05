@@ -1,3 +1,4 @@
+#include <climits>
 // SPDX-License-Identifier: Apache-2.0
 // FP16 QSA cache loading adapted from dg1kjd/sglang-sxm2, commit
 // 73abfe1dd7e7aae7a62b222a201e48f532fb298e (sm70_longctx_decode.cu).
@@ -900,12 +901,30 @@ constexpr int kDfThreads = kDfWarps * 32;
 constexpr int kDfBN = 32;        // 32 KV tokens per tile (2 x 16 WMMA blocks)
 constexpr int kDfStride = 136;   // padded stride for 128-wide FP16 rows
 
-template <int kT>
+template <typename KvT>
+__device__ __forceinline__ uint4 df_load_kv8_as_fp16(const KvT* ptr);
+
+template <>
+__device__ __forceinline__ uint4 df_load_kv8_as_fp16<__half>(const __half* ptr) {
+  return __ldg(reinterpret_cast<const uint4*>(ptr));
+}
+
+template <>
+__device__ __forceinline__ uint4 df_load_kv8_as_fp16<uint8_t>(const uint8_t* ptr) {
+  const uint2 p = __ldg(reinterpret_cast<const uint2*>(ptr));
+  return make_uint4(
+      __byte_perm(p.x, 0u, 0x1404u),
+      __byte_perm(p.x, 0u, 0x3424u),
+      __byte_perm(p.y, 0u, 0x1404u),
+      __byte_perm(p.y, 0u, 0x3424u));
+}
+
+template <int kT, typename KvT>
 __global__ void __launch_bounds__(kDfThreads, 2)
 dflash_sliding_verify_partial_kernel(
     const __half* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const KvT* __restrict__ k_cache,
+    const KvT* __restrict__ v_cache,
     const int* __restrict__ req_to_token,
     const int* __restrict__ req_pool_indices,
     const int* __restrict__ prefix_lens,
@@ -993,10 +1012,8 @@ dflash_sliding_verify_partial_kernel(
       uint4 vv = make_uint4(0, 0, 0, 0);
       if (r < valid_n) {
         const int slot = __ldg(req_row + tb + r);
-        kv = __ldg(reinterpret_cast<const uint4*>(
-            k_cache + (int64_t)slot * kDfDim + c8 * 8));
-        vv = __ldg(reinterpret_cast<const uint4*>(
-            v_cache + (int64_t)slot * kDfDim + c8 * 8));
+        kv = df_load_kv8_as_fp16<KvT>(k_cache + (int64_t)slot * kDfDim + c8 * 8);
+        vv = df_load_kv8_as_fp16<KvT>(v_cache + (int64_t)slot * kDfDim + c8 * 8);
       }
       *reinterpret_cast<uint4*>(k_sm + r * kDfStride + c8 * 8) = kv;
       *reinterpret_cast<uint4*>(v_sm + r * kDfStride + c8 * 8) = vv;
@@ -1654,41 +1671,182 @@ void sm70_dflash_sliding_verify(
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kHalf &&
                   q.dim() == 3 && q.size(0) == B * T && q.size(2) == kDfDim,
               "sm70_dflash_sliding_verify expects FP16 q [B*T, HQ, 128]");
-  TORCH_CHECK(k_cache.scalar_type() == torch::kHalf &&
-                  v_cache.scalar_type() == torch::kHalf &&
+  const bool is_e5m2 = (k_cache.scalar_type() == torch::kUInt8 &&
+                        v_cache.scalar_type() == torch::kUInt8);
+  const bool is_fp16 = (k_cache.scalar_type() == torch::kHalf &&
+                        v_cache.scalar_type() == torch::kHalf);
+  TORCH_CHECK((is_fp16 || is_e5m2) &&
                   k_cache.size(-1) == kDfDim && v_cache.size(-1) == kDfDim,
-              "sm70_dflash_sliding_verify expects FP16 flat KV [slots, 1, 128]");
+              "sm70_dflash_sliding_verify expects FP16 or E5M2 uint8 flat KV [slots, 1, 128]");
   TORCH_CHECK(T == 8 || T == 4,
               "sm70_dflash_sliding_verify supports draft_token_num 4 or 8");
   auto stream = at::cuda::getCurrentCUDAStream();
   const float scale_log2 = (float)softmax_scale * kLog2E;
   const dim3 grid_p((unsigned int)num_splits, (unsigned int)HQ, (unsigned int)B);
-  if (T == 8) {
-    dflash_sliding_verify_partial_kernel<8><<<grid_p, kDfThreads, 0, stream>>>(
-        reinterpret_cast<const __half*>(q.data_ptr()),
-        reinterpret_cast<const __half*>(k_cache.data_ptr()),
-        reinterpret_cast<const __half*>(v_cache.data_ptr()),
-        req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
-        prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
-        (int)sliding_window_size, num_splits, scale_log2,
-        reinterpret_cast<__half*>(partial_o.data_ptr()),
-        partial_lse.data_ptr<float>());
+  if (is_e5m2) {
+    if (T == 8) {
+      dflash_sliding_verify_partial_kernel<8, uint8_t><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          k_cache.data_ptr<uint8_t>(),
+          v_cache.data_ptr<uint8_t>(),
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    } else {
+      dflash_sliding_verify_partial_kernel<4, uint8_t><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          k_cache.data_ptr<uint8_t>(),
+          v_cache.data_ptr<uint8_t>(),
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    }
   } else {
-    dflash_sliding_verify_partial_kernel<4><<<grid_p, kDfThreads, 0, stream>>>(
-        reinterpret_cast<const __half*>(q.data_ptr()),
-        reinterpret_cast<const __half*>(k_cache.data_ptr()),
-        reinterpret_cast<const __half*>(v_cache.data_ptr()),
-        req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
-        prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
-        (int)sliding_window_size, num_splits, scale_log2,
-        reinterpret_cast<__half*>(partial_o.data_ptr()),
-        partial_lse.data_ptr<float>());
+    if (T == 8) {
+      dflash_sliding_verify_partial_kernel<8, __half><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(k_cache.data_ptr()),
+          reinterpret_cast<const __half*>(v_cache.data_ptr()),
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    } else {
+      dflash_sliding_verify_partial_kernel<4, __half><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(k_cache.data_ptr()),
+          reinterpret_cast<const __half*>(v_cache.data_ptr()),
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    }
   }
   const dim3 grid_c((unsigned int)(T * HQ), (unsigned int)B);
   dflash_sliding_verify_combine_kernel<<<grid_c, 32, 0, stream>>>(
       reinterpret_cast<const __half*>(partial_o.data_ptr()),
       partial_lse.data_ptr<float>(), T, HQ, num_splits,
       reinterpret_cast<__half*>(out.data_ptr()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
+__device__ __forceinline__ uint8_t sm70_fp16_bits_to_e5m2_satfinite_rn(
+    const uint16_t bits) {
+  const uint16_t sign = (bits >> 8) & 0x80u;
+  const uint16_t magnitude = bits & 0x7fffu;
+  const uint16_t exponent = magnitude >> 10;
+  const uint16_t mantissa = magnitude & 0x03ffu;
+  if (exponent == 0x1fu) {
+    return mantissa == 0 ? static_cast<uint8_t>(sign | 0x7bu) : 0x7fu;
+  }
+  uint16_t rounded = magnitude >> 8;
+  const uint16_t remainder = magnitude & 0x00ffu;
+  rounded += remainder > 0x80u ||
+             (remainder == 0x80u && (rounded & 1u) != 0u);
+  rounded = rounded > 0x7bu ? 0x7bu : rounded;
+  return static_cast<uint8_t>(sign | rounded);
+}
+
+__device__ __forceinline__ uint16_t sm70_scaled_half_bits(
+    const __half value, const float scale) {
+  if (scale == 1.f) {
+    return __half_as_ushort(value);
+  }
+  return __half_as_ushort(__float2half_rn(__half2float(value) / scale));
+}
+
+__global__ void sm70_fp8_e5m2_cache_write_kernel(
+    const __half* __restrict__ key, const __half* __restrict__ value,
+    uint8_t* __restrict__ key_cache, uint8_t* __restrict__ value_cache,
+    const int64_t* __restrict__ locations, const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale, int row_dim, int64_t key_stride,
+    int64_t value_stride, int64_t key_cache_stride,
+    int64_t value_cache_stride) {
+  const int token = blockIdx.x;
+  const int64_t location = locations[token];
+  if (location < 0) {
+    return;
+  }
+  const float ks = k_scale == nullptr ? 1.f : *k_scale;
+  const float vs = v_scale == nullptr ? 1.f : *v_scale;
+  const __half* key_row = key + static_cast<int64_t>(token) * key_stride;
+  const __half* value_row = value + static_cast<int64_t>(token) * value_stride;
+  uint8_t* key_out = key_cache + location * key_cache_stride;
+  uint8_t* value_out = value_cache + location * value_cache_stride;
+
+  for (int base = threadIdx.x * 8; base < row_dim;
+       base += blockDim.x * 8) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int element = base + i;
+      if (element < row_dim) {
+        key_out[element] = sm70_fp16_bits_to_e5m2_satfinite_rn(
+            sm70_scaled_half_bits(key_row[element], ks));
+        value_out[element] = sm70_fp16_bits_to_e5m2_satfinite_rn(
+            sm70_scaled_half_bits(value_row[element], vs));
+      }
+    }
+  }
+}
+}  // namespace
+
+void sm70_fp8_e5m2_cache_write(
+    torch::Tensor key, torch::Tensor value, torch::Tensor key_cache,
+    torch::Tensor value_cache, torch::Tensor locations,
+    c10::optional<torch::Tensor> k_scale,
+    c10::optional<torch::Tensor> v_scale) {
+  TORCH_CHECK(key.is_cuda() && value.is_cuda() && key_cache.is_cuda() &&
+                  value_cache.is_cuda() && locations.is_cuda(),
+              "E5M2 cache writer tensors must be CUDA tensors");
+  TORCH_CHECK(key.scalar_type() == torch::kFloat16 &&
+                  value.scalar_type() == torch::kFloat16,
+              "E5M2 cache writer inputs must be FP16");
+  TORCH_CHECK(key_cache.scalar_type() == torch::kUInt8 &&
+                  value_cache.scalar_type() == torch::kUInt8,
+              "E5M2 cache writer destinations must be uint8 storage");
+  TORCH_CHECK(locations.scalar_type() == torch::kInt64 && locations.dim() == 1,
+              "E5M2 cache writer locations must be one-dimensional int64");
+  TORCH_CHECK(key.sizes() == value.sizes() && key.size(0) == locations.numel(),
+              "E5M2 cache writer input shape mismatch");
+  TORCH_CHECK(key_cache.sizes() == value_cache.sizes(),
+              "E5M2 cache writer cache shape mismatch");
+  TORCH_CHECK(key.dim() >= 2 && key_cache.dim() >= 2 && key.stride(-1) == 1 &&
+                  value.stride(-1) == 1 && key_cache.stride(-1) == 1 &&
+                  value_cache.stride(-1) == 1,
+              "E5M2 cache writer rows must have contiguous inner dimensions");
+  if (key.size(0) == 0) {
+    return;
+  }
+  const int64_t row_dim64 = key.numel() / key.size(0);
+  const int64_t cache_row_dim = key_cache.numel() / key_cache.size(0);
+  TORCH_CHECK(row_dim64 == cache_row_dim && row_dim64 <= INT_MAX,
+              "E5M2 cache writer row dimensions must match");
+  const int row_dim = static_cast<int>(row_dim64);
+  const int vectors = (row_dim + 7) / 8;
+  const int threads = std::min(512, std::max(32, ((vectors + 31) / 32) * 32));
+  const float* k_scale_ptr = k_scale.has_value()
+      ? k_scale->data_ptr<float>()
+      : nullptr;
+  const float* v_scale_ptr = v_scale.has_value()
+      ? v_scale->data_ptr<float>()
+      : nullptr;
+
+  c10::cuda::CUDAGuard guard(key.device());
+  const auto stream = at::cuda::getCurrentCUDAStream().stream();
+  sm70_fp8_e5m2_cache_write_kernel<<<key.size(0), threads, 0, stream>>>(
+      reinterpret_cast<const __half*>(key.data_ptr()),
+      reinterpret_cast<const __half*>(value.data_ptr()),
+      key_cache.data_ptr<uint8_t>(), value_cache.data_ptr<uint8_t>(),
+      locations.data_ptr<int64_t>(), k_scale_ptr, v_scale_ptr, row_dim,
+      key.stride(0), value.stride(0), key_cache.stride(0),
+      value_cache.stride(0));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1704,5 +1862,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sm70_qsa_indexer_decode_grouped", &sm70_qsa_indexer_decode_grouped,
         "QSA grouped verify indexer decode scoring (H4 D128 FP16, G=4/8)");
   m.def("sm70_dflash_sliding_verify", &sm70_dflash_sliding_verify,
-        "DFlash2 split-KV sliding-window causal verify attention (D128 FP16)");
+        "DFlash2 split-KV sliding-window causal verify attention (D128 FP16/E5M2)");
+  m.def("sm70_fp8_e5m2_cache_write", &sm70_fp8_e5m2_cache_write,
+        "Fused Volta FP16 -> E5M2 KV cache writer");
 }

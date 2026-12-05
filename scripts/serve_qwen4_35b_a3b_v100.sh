@@ -27,7 +27,7 @@ q4_profile=${QWEN4_PROFILE:-auto}
 q4_interconnect_override=${QWEN4_INTERCONNECT:-}
 q4_host=${HOST:-0.0.0.0}
 q4_port=${PORT:-8082}
-q4_kv_cache_dtype=${KV_CACHE_DTYPE:-auto}
+q4_kv_cache_dtype=${KV_CACHE_DTYPE:-fp8_e5m2}
 q4_multimodal=${MULTIMODAL:-1}
 q4_reasoning_parser=${REASONING_PARSER:-qwen4}
 q4_tool_call_parser=${TOOL_CALL_PARSER:-qwen4}
@@ -324,20 +324,29 @@ case "$q4_base_profile" in
     q4_context_len=${CONTEXT_LENGTH:-1048576}
     q4_max_reqs=${MAX_RUNNING_REQUESTS:-16}
     q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-96}
+    q4_chunked_prefill=${CHUNKED_PREFILL_SIZE:-8192}
+    q4_max_prefill_tokens=${MAX_PREFILL_TOKENS:-8192}
     q4_graph_bs=(1 2 4 8 12 16)
     ;;
   4x16)
-    q4_mem_fraction=${MEM_FRACTION:-0.80}
+    q4_mem_fraction=${MEM_FRACTION:-0.78}
     q4_context_len=${CONTEXT_LENGTH:-1048576}
-    q4_max_reqs=${MAX_RUNNING_REQUESTS:-12}
-    q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-64}
-    q4_graph_bs=(1 2 4 8 12)
+    q4_max_reqs=${MAX_RUNNING_REQUESTS:-8}
+    q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-48}
+    q4_chunked_prefill=${CHUNKED_PREFILL_SIZE:-4096}
+    q4_max_prefill_tokens=${MAX_PREFILL_TOKENS:-4096}
+    q4_graph_bs=(1 2 4 8)
+    # 16 GB V100s have ~5 GB post-weight headroom; the default 4.5 GB SM70 JIT reserve
+    # would starve KV on real 16 GB hardware. 3.0 GB leaves full headroom for DFlash2 + ViT.
+    export SGLANG_SM70_JIT_HEADROOM_GB=${SGLANG_SM70_JIT_HEADROOM_GB:-3.0}
     ;;
   2x32)
     q4_mem_fraction=${MEM_FRACTION:-0.86}
     q4_context_len=${CONTEXT_LENGTH:-1048576}
     q4_max_reqs=${MAX_RUNNING_REQUESTS:-12}
     q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-64}
+    q4_chunked_prefill=${CHUNKED_PREFILL_SIZE:-8192}
+    q4_max_prefill_tokens=${MAX_PREFILL_TOKENS:-8192}
     q4_graph_bs=(1 2 4 8 12)
     ;;
 esac
@@ -592,8 +601,8 @@ cmd=(
   --context-length "$q4_context_len"
   --max-running-requests "$q4_max_reqs"
   --max-mamba-cache-size "$q4_max_mamba"
-  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-8192}"
-  --max-prefill-tokens "${MAX_PREFILL_TOKENS:-8192}"
+  --chunked-prefill-size "$q4_chunked_prefill"
+  --max-prefill-tokens "$q4_max_prefill_tokens"
   --cuda-graph-bs "${q4_graph_bs[@]}"
   --mamba-scheduler-strategy extra_buffer
   --mamba-full-memory-ratio 0.2
@@ -615,54 +624,187 @@ fi
 
 # ---------------------------------------------------------------------------
 # 7. Hierarchical pinned Host RAM KV + Mamba + PLE + DFlash2 offload
-#    DEFAULT ON for ALL profiles (giving 1M+ KV capacity everywhere!),
-#    auto-sized safely from /proc/meminfo so it never OOMs or fails host>gpu check.
+#    DEFAULT ON for ALL profiles, smartly auto-sized via --hicache-ratio from
+#    actual available Host RAM (respecting /proc/meminfo, Docker/K8s cgroup v1/v2
+#    memory limits, and ulimit -l memlock limits!).
+#    Using --hicache-ratio scales Target KV, Mamba host pool, and DFlash2 draft
+#    KV proportionally so:
+#      (a) host_kv > device_kv & host_mamba > device_mamba ALWAYS holds,
+#      (b) Mamba host pool never wastes 50+ GiB on low/mid-RAM machines, and
+#      (c) machines with tight RAM gracefully scale down or disable HiCache
+#          instead of triggering OOM-kill.
+#    Overrides: HICACHE=0 | HICACHE_RATIO=<float> | HICACHE_SIZE=<GiB/rank>
 # ---------------------------------------------------------------------------
 q4_hicache=${HICACHE:-1}
 if [[ "$q4_hicache" == "1" ]]; then
   q4_hc_size=${HICACHE_SIZE:-}
-  if [[ -z "$q4_hc_size" ]]; then
-    q4_avail_gb=$(awk '/MemAvailable:/ {printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
-    # Reserve OS + pinned PLE table (4.77 GiB/rank): 16 + 5*tp GiB
-    q4_reserve_gb=$(( 16 + 5 * q4_tp ))
-    q4_budget_gb=$(( q4_avail_gb - q4_reserve_gb ))
-    # Target KV = 1.0x H, Mamba host pool = 1.0x H, DFlash2 draft KV = 0.25x H -> 2.35x with DFlash2, 2.10x without
-    if [[ "$q4_spec" == "dflash2" || "$q4_spec" == "dflash" ]]; then
-      q4_hc_mult=235
+  q4_hc_ratio=${HICACHE_RATIO:-}
+  if [[ -n "$q4_hc_size" ]]; then
+    if [[ "$q4_kv_cache_dtype" == fp8* ]]; then
+      q4_hc_tok_per_gib=195312
     else
-      q4_hc_mult=210
+      q4_hc_tok_per_gib=97656
     fi
-    # Minimum H so host_kv_tokens > device_kv_tokens (required by SGLang HiCache protocol)
-    q4_target_hc=16
-    if [[ "$q4_base_profile" == "4x32" && "$q4_variant" == "fp8" && ( "$q4_spec" == "none" || "$q4_spec" == "0" ) ]]; then
-      q4_min_hc=18
-      q4_target_hc=20
-    elif [[ "$q4_base_profile" == "4x32" && "$q4_variant" == "fp8" ]]; then
-      q4_min_hc=12
-    elif [[ "$q4_base_profile" == "4x32" ]]; then
-      q4_min_hc=10
-    elif [[ "$q4_base_profile" == "2x32" ]]; then
-      q4_min_hc=6
-    else
-      q4_min_hc=4
-    fi
-    q4_per_rank=$(( q4_budget_gb * 100 / (q4_tp * q4_hc_mult) ))
-    if (( q4_per_rank >= q4_target_hc )); then
-      q4_hc_size=$q4_target_hc
-    elif (( q4_per_rank >= q4_min_hc )); then
-      q4_hc_size=$q4_per_rank
-    else
-      q4_hc_size=0
-      echo "[qwen4] WARNING: Host RAM free (${q4_avail_gb} GiB) cannot exceed GPU KV pool (need >=${q4_min_hc} GiB/rank); disabling HiCache automatically." >&2
-    fi
-  fi
-  if (( q4_hc_size > 0 )); then
-    echo "[qwen4] HiCache pinned Host RAM offload ON: --hicache-size ${q4_hc_size} GiB/rank (~$(( q4_hc_size * 97656 )) host KV tokens, ${HICACHE_WRITE_POLICY:-write_back})"
+    echo "[qwen4] HiCache pinned Host RAM offload ON (explicit): --hicache-size ${q4_hc_size} GiB/rank (~$(( q4_hc_size * q4_hc_tok_per_gib )) host KV tokens, kv=${q4_kv_cache_dtype}, ${HICACHE_WRITE_POLICY:-write_back})"
     cmd+=(
       --enable-hierarchical-cache
       --hicache-size "$q4_hc_size"
       --hicache-write-policy "${HICACHE_WRITE_POLICY:-write_back}"
     )
+  elif [[ -n "$q4_hc_ratio" ]]; then
+    echo "[qwen4] HiCache pinned Host RAM offload ON (explicit): --hicache-ratio ${q4_hc_ratio} (kv=${q4_kv_cache_dtype}, ${HICACHE_WRITE_POLICY:-write_back})"
+    cmd+=(
+      --enable-hierarchical-cache
+      --hicache-ratio "$q4_hc_ratio"
+      --hicache-write-policy "${HICACHE_WRITE_POLICY:-write_back}"
+    )
+  else
+    eval "$(python3 - "$q4_tp" "$q4_min_vram_mb" "$q4_mem_fraction" "$q4_variant" "$q4_spec" "$q4_max_mamba" "$q4_kv_cache_dtype" <<'PYHC'
+import math, os, resource, shlex, sys
+
+tp = int(sys.argv[1])
+vram_gib = float(sys.argv[2]) / 1024.0
+vram_cap_str = os.environ.get("SGLANG_V100_VRAM_CAP_GIB", "").strip()
+if vram_cap_str:
+    try:
+        vram_gib = min(vram_gib, float(vram_cap_str))
+    except ValueError:
+        pass
+mem_frac = float(sys.argv[3])
+variant = sys.argv[4]
+spec = sys.argv[5]
+max_mamba = int(sys.argv[6])
+kv_dtype = sys.argv[7]
+
+def read_int(path):
+    try:
+        v = open(path).read().strip()
+        return None if v == "max" else int(v)
+    except Exception:
+        return None
+
+# 1. Read /proc/meminfo (MemTotal, MemAvailable)
+mem_total_gib = 0.0
+mem_avail_gib = 0.0
+try:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                mem_total_gib = int(line.split()[1]) / 1048576.0
+            elif line.startswith("MemAvailable:"):
+                mem_avail_gib = int(line.split()[1]) / 1048576.0
+except Exception:
+    pass
+
+# 2. Respect container cgroup v2 / v1 memory limits (Docker --memory, K8s pods)
+cg_limit_gib = None
+cg_avail_gib = None
+c2_max = read_int("/sys/fs/cgroup/memory.max")
+c2_cur = read_int("/sys/fs/cgroup/memory.current")
+if c2_max is not None and c2_max > 0 and c2_max < (1 << 50):
+    cg_limit_gib = c2_max / (1024.0 ** 3)
+    cg_avail_gib = max(0.0, (c2_max - (c2_cur or 0)) / (1024.0 ** 3))
+else:
+    c1_max = read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    c1_cur = read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if c1_max is not None and c1_max > 0 and c1_max < (1 << 50):
+        cg_limit_gib = c1_max / (1024.0 ** 3)
+        cg_avail_gib = max(0.0, (c1_max - (c1_cur or 0)) / (1024.0 ** 3))
+
+eff_total_gib = min(mem_total_gib, cg_limit_gib) if (cg_limit_gib and mem_total_gib > 0) else (cg_limit_gib or mem_total_gib)
+eff_avail_gib = min(mem_avail_gib, cg_avail_gib) if (cg_avail_gib is not None and mem_avail_gib > 0) else (cg_avail_gib if cg_avail_gib is not None else mem_avail_gib)
+
+# 3. Check ulimit -l (RLIMIT_MEMLOCK) since HiCache uses CUDA pinned memory
+memlock_limited = False
+memlock_gib = None
+try:
+    soft_ml, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    if soft_ml != resource.RLIM_INFINITY and soft_ml >= 0:
+        memlock_gib = soft_ml / (1024.0 ** 3)
+except Exception:
+    pass
+
+# 4. Compute empirically calibrated OS + PLE + Python/CUDA worker reserve:
+#    PLE total is ~19.5 GiB (FP8) / ~38 GiB (BF16) across all TP ranks (sharded by TP),
+#    each TP worker + CUDA/PyTorch host backing uses ~6.0 GiB (TP4) / ~7.5 GiB (TP2),
+#    plus ~3.0 GiB for parent HTTP/tokenizer/detokenizer processes and OS/page-cache headroom.
+has_dflash = spec in ("dflash2", "dflash")
+ple_total_gib = 38.0 if variant == "bf16" else 19.5
+ple_per_rank_gib = ple_total_gib / max(tp, 1)
+worker_rss_per_rank_gib = 7.5 if tp <= 2 else 6.0
+http_overhead_gib = 3.0
+os_floor_gib = max(12.0, min(28.0, eff_total_gib * 0.14))
+reserve_gib = os_floor_gib + http_overhead_gib + ple_total_gib + tp * worker_rss_per_rank_gib
+budget_gib = max(0.0, (eff_avail_gib - reserve_gib) * 0.85)
+
+if memlock_gib is not None:
+    per_rank_ml = max(0.0, memlock_gib - ple_per_rank_gib - 0.5)
+    total_ml_budget = tp * per_rank_ml
+    if total_ml_budget < budget_gib:
+        budget_gib = total_ml_budget
+        memlock_limited = True
+
+# 5. Estimate actual GPU KV + Draft KV + Main Mamba GiB per rank
+if variant == "bf16":
+    w_gib = (18.3 if has_dflash else 17.6) if tp >= 4 else 35.0
+elif tp >= 4:
+    w_gib = 10.5 if has_dflash else 9.6
+else:
+    w_gib = 19.0 if has_dflash else 18.0
+
+mamba_per_slot_gib = 0.008 if tp >= 4 else 0.0165
+mamba_main_gib = max_mamba * mamba_per_slot_gib
+mamba_inter_gib = (0.50 if has_dflash else 0.0) * (1.0 if tp >= 4 else 1.6)
+
+usable_vram_gib = min(vram_gib * mem_frac, max(0.0, vram_gib - 4.5)) if vram_gib >= 24.0 else (vram_gib * mem_frac)
+est_kv_total_gib = max(1.4, usable_vram_gib - w_gib - mamba_main_gib - mamba_inter_gib - 1.5)
+# Account for QSA compressed indexer host pool (~12.5% of E5M2 target KV, ~6.25% of FP16)
+qsa_host_frac = 0.125 if kv_dtype.startswith("fp8") else 0.0625
+gpu_mirrored_gib_per_rank = est_kv_total_gib * (1.0 + qsa_host_frac) + mamba_main_gib
+
+tok_per_gib = 195312.0 if kv_dtype.startswith("fp8") else 97656.0
+target_kv_frac = 0.80 if has_dflash else 1.0
+est_gpu_kv_tokens = est_kv_total_gib * target_kv_frac * tok_per_gib
+
+# Cap target host KV around ~3.2M tokens so huge-RAM servers do not needlessly pin hundreds of GiB
+target_host_tokens = 3_200_000.0
+target_ratio = max(1.5, min(8.0, target_host_tokens / max(est_gpu_kv_tokens, 100_000.0)))
+max_safe_ratio = budget_gib / max(tp * gpu_mirrored_gib_per_rank, 0.1)
+
+min_ratio = 1.25
+if max_safe_ratio < min_ratio:
+    chosen_ratio = 0.0
+else:
+    raw = min(target_ratio, max_safe_ratio)
+    chosen_ratio = math.floor(raw * 10.0) / 10.0
+    if chosen_ratio < min_ratio:
+        chosen_ratio = min_ratio
+
+est_pinned_gib = chosen_ratio * tp * gpu_mirrored_gib_per_rank
+est_host_tokens = int(chosen_ratio * est_gpu_kv_tokens)
+
+print(f"q4_hc_auto_ratio={shlex.quote(f'{chosen_ratio:.2f}' if chosen_ratio > 0 else '0')}")
+print(f"q4_hc_avail_gb={int(eff_avail_gib)}")
+print(f"q4_hc_reserve_gb={int(reserve_gib)}")
+print(f"q4_hc_est_pinned_gb={int(round(est_pinned_gib))}")
+print(f"q4_hc_est_tokens={est_host_tokens}")
+print(f"q4_hc_memlock_limited={1 if memlock_limited else 0}")
+PYHC
+)"
+    if [[ "$q4_hc_auto_ratio" != "0" ]]; then
+      echo "[qwen4] HiCache pinned Host RAM offload ON (auto): --hicache-ratio ${q4_hc_auto_ratio} (~${q4_hc_est_pinned_gb} GiB pinned / ${q4_hc_avail_gb} GiB avail, ~${q4_hc_est_tokens} host KV tokens, kv=${q4_kv_cache_dtype}, ${HICACHE_WRITE_POLICY:-write_back})"
+      cmd+=(
+        --enable-hierarchical-cache
+        --hicache-ratio "$q4_hc_auto_ratio"
+        --hicache-write-policy "${HICACHE_WRITE_POLICY:-write_back}"
+      )
+    else
+      if [[ "$q4_hc_memlock_limited" == "1" ]]; then
+        echo "[qwen4] WARNING: ulimit -l (memlock) too low for pinned HiCache; disabling HiCache automatically (pass --ulimit memlock=-1 to enable)." >&2
+      else
+        echo "[qwen4] Host RAM available (${q4_hc_avail_gb} GiB, reserve ${q4_hc_reserve_gb} GiB) cannot safely fit HiCache (need ratio>=1.25); running GPU-only ${q4_kv_cache_dtype} KV cache." >&2
+      fi
+    fi
   fi
 fi
 

@@ -1767,7 +1767,9 @@ class HiMambaRadixCache(MambaRadixCache):
             prefix_keys,
             extra_pools=extra_pools,
         )
-        mamba_host_protected = extra_pools is not None
+        mamba_host_protected = any(
+            t.name == PoolName.MAMBA for t in (extra_pools or [])
+        )
         self.ongoing_backup[operation_id] = (node, mamba_host_protected)
         self._protect_host_node(node, protect_mamba=mamba_host_protected)
 
@@ -2044,50 +2046,66 @@ class HiMambaRadixCache(MambaRadixCache):
             raise RuntimeError(error_message)
         return indices
 
-    # -- mamba PoolTransfer builders (D↔H↔S) ----------------------------------
+    # -- mamba & QSA indexer PoolTransfer builders (D↔H↔S) --------------------
+
+    def _qsa_indexer_transfer(self) -> Optional[PoolTransfer]:
+        if PoolName.INDEXER in self.host_pool_group.entry_map:
+            return PoolTransfer(
+                name=PoolName.INDEXER,
+                hit_policy=PoolHitPolicy.ALL_PAGES,
+                indices_from_pool=PoolName.KV,
+            )
+        return None
 
     def mamba_backup_transfers(self, node: TreeNode) -> Optional[list[PoolTransfer]]:
-        # build D→H transfer descriptor for mamba state
-        if node.mamba_value is None:
-            return None
-        return [
-            PoolTransfer(
-                name=PoolName.MAMBA,
-                host_indices=node.mamba_host_value,
-                device_indices=node.mamba_value,
+        # build D→H transfer descriptors for mamba state (+ QSA indexer if attached)
+        transfers: list[PoolTransfer] = []
+        if node.mamba_value is not None:
+            transfers.append(
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    host_indices=node.mamba_host_value,
+                    device_indices=node.mamba_value,
+                )
             )
-        ]
+        if (qsa_t := self._qsa_indexer_transfer()) is not None:
+            transfers.append(qsa_t)
+        return transfers or None
 
     def mamba_backup_commit(
         self, node: TreeNode, transfers: list[PoolTransfer]
     ) -> None:
         # store auto-allocated mamba host indices into the node after D→H backup
-        if not transfers:
+        mamba_t = next((t for t in (transfers or []) if t.name == PoolName.MAMBA), None)
+        if mamba_t is None:
             return
-        host_indices = transfers[0].host_indices
+        host_indices = mamba_t.host_indices
         if node.mamba_host_value is None and host_indices is not None:
             node.mamba_host_value = host_indices.clone()
             self.mamba_host_lru_list.insert_mru(node)
 
     def mamba_archive_transfers(self, node: TreeNode) -> Optional[list[PoolTransfer]]:
-        # build H→Storage transfer descriptor for mamba state
-        if node.mamba_host_value is None or not node.hash_value:
-            return None
-        return [
-            PoolTransfer(
-                name=PoolName.MAMBA,
-                host_indices=node.mamba_host_value,
-                keys=[node.hash_value[-1]],
-                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        # build H→Storage transfer descriptors for mamba state (+ QSA indexer if attached)
+        transfers: list[PoolTransfer] = []
+        if node.mamba_host_value is not None and node.hash_value:
+            transfers.append(
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    host_indices=node.mamba_host_value,
+                    keys=[node.hash_value[-1]],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
             )
-        ]
+        if (qsa_t := self._qsa_indexer_transfer()) is not None:
+            transfers.append(qsa_t)
+        return transfers or None
 
     def mamba_prefetch_alloc(
         self,
         token_ids: List[int],
         last_hash: Optional[str],
     ) -> Optional[list[PoolTransfer]]:
-        # allocate a mamba host slot and build Storage→H transfer descriptor
+        # allocate a mamba host slot and build Storage→H transfer descriptors
         if not token_ids:
             return None
         host_indices = self._alloc_with_evict(
@@ -2096,7 +2114,7 @@ class HiMambaRadixCache(MambaRadixCache):
         if host_indices is None:
             return None
         # placeholder key; I/O thread replaces with correct hash after hit query
-        return [
+        transfers = [
             PoolTransfer(
                 name=PoolName.MAMBA,
                 host_indices=host_indices,
@@ -2104,6 +2122,9 @@ class HiMambaRadixCache(MambaRadixCache):
                 hit_policy=PoolHitPolicy.TRAILING_PAGES,
             )
         ]
+        if (qsa_t := self._qsa_indexer_transfer()) is not None:
+            transfers.append(qsa_t)
+        return transfers
 
     def mamba_restore_transfers(
         self,
@@ -2149,6 +2170,8 @@ class HiMambaRadixCache(MambaRadixCache):
                 )
             )
 
+        if (qsa_t := self._qsa_indexer_transfer()) is not None:
+            transfers.append(qsa_t)
         return transfers if transfers else None
 
     def mamba_restore_commit(
@@ -2157,9 +2180,10 @@ class HiMambaRadixCache(MambaRadixCache):
         transfers: Optional[list[PoolTransfer]],
     ) -> None:
         # write back controller-allocated device indices after H→D restore
-        if not restored_nodes or not transfers or transfers[0].device_indices is None:
+        mamba_t = next((t for t in (transfers or []) if t.name == PoolName.MAMBA), None)
+        if not restored_nodes or mamba_t is None or mamba_t.device_indices is None:
             return
-        device_indices = transfers[0].device_indices
+        device_indices = mamba_t.device_indices
         offset = 0
         for node in restored_nodes:
             count = len(node.mamba_host_value)

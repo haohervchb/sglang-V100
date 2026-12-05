@@ -351,7 +351,22 @@ class FlashAttnV100Backend(AttentionBackend):
             return (
                 self.model_runner.spec_algorithm.is_dflash_family()
                 and self.page_size == V100_PAGE_SIZE
-                and not self._uses_sm70_fp8_kv
+                and (
+                    not self._uses_sm70_fp8_kv
+                    or (
+                        self._uses_sm70_e5m2_kv
+                        and self._uses_fast_dflash_sliding_verify(
+                            int(
+                                getattr(
+                                    self.model_runner.server_args,
+                                    "speculative_num_draft_tokens",
+                                    0,
+                                )
+                                or 0
+                            )
+                        )
+                    )
+                )
             )
         native_verify = (
             os.environ.get("SGLANG_V100_NATIVE_LINEAR_VERIFY", "1").strip().lower()
@@ -561,11 +576,16 @@ class FlashAttnV100Backend(AttentionBackend):
         )
         self.forward_metadata = md
         if self._uses_sm70_fp8_kv and (
-            self._uses_native_linear_verify(mode)
+            (
+                self._uses_native_linear_verify(mode)
+                and not self._uses_fast_dflash_sliding_verify(
+                    int(forward_batch.spec_info.draft_token_num)
+                )
+            )
             # Full aligned E5M2 chunks use the native bridge, but the final
             # partial chunk deliberately falls back to Triton. Build both
             # metadata views so a 32K+1 prompt cannot reach Triton with None.
-            or self._uses_sm70_e5m2_kv
+            or (self._uses_sm70_e5m2_kv and not self._uses_native_linear_verify(mode))
         ):
             self._triton.init_forward_metadata(forward_batch)
 
@@ -654,7 +674,9 @@ class FlashAttnV100Backend(AttentionBackend):
                 spec_info,
             )
         if self._uses_native_linear_verify(forward_mode):
-            if self._uses_sm70_fp8_kv:
+            if self._uses_sm70_fp8_kv and not self._uses_fast_dflash_sliding_verify(
+                int(spec_info.draft_token_num)
+            ):
                 self._triton.init_forward_metadata_capture_cuda_graph(
                     bs,
                     num_tokens,
@@ -719,7 +741,9 @@ class FlashAttnV100Backend(AttentionBackend):
                 seq_lens_cpu,
             )
         if self._uses_native_linear_verify(forward_mode):
-            if self._uses_sm70_fp8_kv:
+            if self._uses_sm70_fp8_kv and not self._uses_fast_dflash_sliding_verify(
+                int(spec_info.draft_token_num)
+            ):
                 self._triton.init_forward_metadata_replay_cuda_graph(
                     bs,
                     req_pool_indices,
@@ -770,7 +794,7 @@ class FlashAttnV100Backend(AttentionBackend):
     def _uses_fast_dflash_sliding_verify(self, draft_token_num: int) -> bool:
         if (
             not self.model_runner.is_draft_worker
-            or self._uses_sm70_fp8_kv
+            or self._uses_sm70_e4m3_kv
             or draft_token_num not in (4, 8)
             or not torch.cuda.is_available()
             or torch.cuda.get_device_capability(self.device) != (7, 0)
@@ -1217,9 +1241,12 @@ class FlashAttnV100Backend(AttentionBackend):
             and layer.head_dim == 128
             and layer.tp_k_head_num == 1
             and layer.tp_q_head_num in (4, 8)
+            and prefill_page_table is None
+            and prefill_k_scale == 1.0
+            and prefill_v_scale == 1.0
             and q3.dtype == torch.float16
-            and k_cache.dtype == torch.float16
-            and v_cache.dtype == torch.float16
+            and k_cache.dtype in (torch.float16, torch.float8_e5m2)
+            and v_cache.dtype == k_cache.dtype
             and os.environ.get("SGLANG_SM70_DFLASH_WMMA_VERIFY", "1") == "1"
         ):
             bs_lv = int(md.prefix_kv_lens.numel())

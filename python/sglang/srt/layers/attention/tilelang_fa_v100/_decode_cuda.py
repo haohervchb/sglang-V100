@@ -372,8 +372,8 @@ def sm70_cuda_dflash_sliding_verify(
     partial_lse = torch.empty((B, num_splits, T, HQ), dtype=torch.float32, device=q.device)
     ext.sm70_dflash_sliding_verify(
         q.contiguous(),
-        k_cache.view(-1, 1, 128).contiguous(),
-        v_cache.view(-1, 1, 128).contiguous(),
+        _qsa_cache_view(k_cache).view(-1, 1, 128),
+        _qsa_cache_view(v_cache).view(-1, 1, 128),
         req_to_token,
         req_pool_indices.to(dtype=torch.int32).contiguous(),
         prefix_lens.to(dtype=torch.int32).contiguous(),

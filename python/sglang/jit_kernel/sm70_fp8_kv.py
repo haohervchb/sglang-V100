@@ -19,14 +19,23 @@ def _get_op():
     namespace = getattr(torch.ops, "sglang_sm70_turbomind", None)
     if namespace is None or not hasattr(namespace, "fp8_e5m2_cache_write"):
         library = Path(__file__).with_name("_sm70_turbomind_v100.so")
-        if not library.is_file():
-            return None
+        if library.is_file():
+            try:
+                torch.ops.load_library(str(library))
+                namespace = torch.ops.sglang_sm70_turbomind
+            except (OSError, RuntimeError):
+                namespace = None
+    op = getattr(namespace, "fp8_e5m2_cache_write", None) if namespace is not None else None
+    if op is None:
         try:
-            torch.ops.load_library(str(library))
-        except (OSError, RuntimeError):
-            return None
-        namespace = torch.ops.sglang_sm70_turbomind
-    _OP = getattr(namespace, "fp8_e5m2_cache_write", None)
+            from sglang.srt.layers.attention.tilelang_fa_v100 import _decode_cuda
+
+            ext = _decode_cuda._load_sm70_cuda_decode_ops()
+            if ext is not None:
+                op = getattr(ext, "sm70_fp8_e5m2_cache_write", None)
+        except Exception:
+            op = None
+    _OP = op
     return _OP
 
 

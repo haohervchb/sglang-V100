@@ -110,6 +110,7 @@ for label, fn in [
     assert ext is not None, f"Failed to prebuild {label}"
     if label == "longctx_decode":
         assert hasattr(ext, "sm70_dflash_sliding_verify"), "missing sm70_dflash_sliding_verify"
+        assert hasattr(ext, "sm70_fp8_e5m2_cache_write"), "missing sm70_fp8_e5m2_cache_write"
         assert hasattr(ext, "sm70_qsa_indexer_decode_grouped"), "missing sm70_qsa_indexer_decode_grouped"
     elif label == "nv2_p2p":
         assert hasattr(ext, "nv2_local_top1_f16"), "missing nv2_local_top1_f16"

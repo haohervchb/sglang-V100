@@ -12,11 +12,20 @@ both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
   fused MoE ReduceScatter + custom all-reduce** when NVLink is present, and
   automatically switches to **PCIe-safe NCCL collectives** (disabling NV2 P2P
   and custom all-reduce) on PCIe rigs so PCIe cards never hang or break.
-- **1M native context (`1,048,576`) + HiCache Host RAM offload DEFAULT ON:**
-  `HiMambaRadixCache` (`KV + MAMBA + DFlash2 draft KV`, `write_back` — zero decode DMA stalls) is
-  enabled by default on **every** profile (`4×32`, `4×16`, `2×32`, NVLink &
-  PCIe), giving every rig **`1.56M` host KV tokens** (`40.4K–52.4K tok/s` evicted
-  prefix reload) with OOM-proof auto-sizing from `/proc/meminfo`.
+- **FP8 E5M2 KV cache (`--kv-cache-dtype fp8_e5m2`) DEFAULT ON across ALL profiles:**
+  native SM70 E5M2 kernels (`sm70_fp8_e5m2_cache_write`, `sm70_dflash_sliding_verify`,
+  `sm70_grouped_qsa_hmma` Page4 prefill, and grouped split-KV decode) nearly **double**
+  hot GPU KV capacity on every rig — **`1,915,456` tokens** on `4×32`, **`752,224` tokens**
+  on `2×32`, and **`137,456` / `108,672` tokens** inside strict `15.75 GiB` `4×16`
+  (NVLink / PCIe) — with zero decode speed regression (`293–299 tok/s` C1 Math wall,
+  `338 tok/s` steady) and exact long-context needle & multimodal accuracy.
+- **1M native context (`1,048,576`) + Smart RAM/cgroup-aware HiCache Host RAM offload DEFAULT ON:**
+  `HiMambaRadixCache` (`KV + MAMBA + QSA_INDEXER + DFlash2 draft KV`, `write_back` — zero
+  decode DMA stalls) auto-sizes via `--hicache-ratio` from `/proc/meminfo`, Docker/K8s
+  cgroup v1/v2 memory limits (`--memory`), and `ulimit -l` (`RLIMIT_MEMLOCK`), scaling
+  Target KV, Mamba, QSA compressed indexer (`QSAIndexerPoolHost`), and DFlash2 draft KV
+  proportionally (`1.1M–2.95M` Host KV tokens on 96–256 GB rigs, and cleanly running
+  GPU-only FP8 E5M2 KV on tight 64 GB rigs without OOM-kill).
 - **`.v100w` instant warm startup DEFAULT ON:** streams pre-sharded FP8 target
   weights in **`3.97–4.08 s` (`3.41–3.50 GiB/s`)** and DFlash2 draft weights in
   **`0.73–0.76 s`**.
@@ -33,8 +42,8 @@ both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
 
 > **Why FP8 + DFlash2-4 is the default:** On 4× V100 32 GB NVLink,
 > `Qwen4-35B-A3B-FP8` with `RadixArk/Qwen4-35B-A3B-Dflash2` (`DFLASH_BLOCK_SIZE=4`)
-> uses **42% less VRAM** (`10.48 GB/GPU` vs `18.31 GB/GPU`), provides **2.12×
-> larger GPU KV cache** (`1.04M` vs `492K` tokens), and decisively beats
+> uses **42% less VRAM** (`10.48 GB/GPU` vs `18.31 GB/GPU`), provides **~3.9×
+> larger GPU KV cache** with default FP8 E5M2 KV (`1.92M` vs `492K` FP16 BF16-weight tokens), and decisively beats
 > non-speculative decoding across **every** workload — Math (`297–308` vs `150–154 tok/s`),
 > Code (`208–239` vs `155 tok/s`), Prose (`184–199` vs `150–155 tok/s`), 52.5K–103K
 > long context (`191–221` vs `145 tok/s`), default non-greedy sampling (`T=1.0, top_k=20, top_p=0.95`),
@@ -49,22 +58,27 @@ both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
 GPU, and NVLink vs PCIe topology. You can also override explicitly with
 `--profile <profile>` or `QWEN4_PROFILE=<profile>`:
 
-| Profile | Hardware | TP | Interconnect | Context / GPU KV Tokens | Host RAM Offload (`HiMambaRadixCache`, Default ON) | Weight VRAM/GPU |
+| Profile | Hardware | TP | Interconnect | Context / Hot GPU KV (`fp8_e5m2`, Default) | Smart Auto Host RAM Offload (`HiMambaRadixCache` + `QSAIndexerPoolHost`) | Weight VRAM/GPU |
 | --- | --- | ---: | --- | --- | --- | ---: |
-| `nvlink-4x32` *(auto)* | 4× V100 32 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / **1,043,136** *(DFlash2)* · **1,624,816** *(Target)* | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.48–10.84 GB** |
-| `pcie-4x32` *(auto)* | 4× V100 32 GB PCIe | 4 | PCIe NCCL | **1M** / **~1,043K** | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.48–10.84 GB** |
-| `nvlink-4x16` *(auto)* | 4× V100 16 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / `150,896–168,592` | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.84–10.96 GB** |
-| `pcie-4x16` *(auto)* | 4× V100 16 GB PCIe | 4 | PCIe NCCL | **1M** / `168,592` | **`+1,562,512` Host KV** + `1,944` Mamba + `1,562,528` Draft KV | **10.96 GB** |
-| `nvlink-2x32` *(auto)* | 2× V100 32 GB SXM2 | 2 | NVLink | **1M** / `378,128–381,760` | **`+1,562,512` Host KV** + `972` Mamba + `1,562,528` Draft KV | **19.87 GB** *(18.87 Target)* |
-| `pcie-2x32` *(auto)* | 2× V100 32 GB PCIe | 2 | PCIe NCCL | **1M** / `378,128` | **`+1,562,512` Host KV** + `972` Mamba + `1,562,528` Draft KV | **19.87 GB** |
-| `nvlink-4x32` *(BF16)* | 4× V100 32 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / `492,496` *(DFlash2)* · `841,664` *(Target)* | **`+1,562,512` Host KV** + Mamba + Draft KV | 18.31 GB *(17.56 Target)* |
+| `nvlink-4x32` *(auto)* | 4× V100 32 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / **1,915,456** *(DFlash2)* | **`+2,873,200` Host KV** (`ratio 1.50` @ 256 GB) + `145` Mamba + QSA Indexer + Draft KV | **10.48 GB** |
+| `pcie-4x32` *(auto)* | 4× V100 32 GB PCIe | 4 | PCIe NCCL | **1M** / **1,888,576** *(DFlash2)* | **`+2,832,880` Host KV** (`ratio 1.50` @ 256 GB) + `145` Mamba + QSA Indexer + Draft KV | **10.87 GB** |
+| `nvlink-4x16` *(auto)* | 4× V100 16 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / **137,456** *(strict 15.75 GiB cap)* | **`+1,099,648` Host KV** (`ratio 8.00` @ 128–256 GB; `~750K` @ 96 GB) + `385` Mamba + QSA Indexer | **10.48 GB** |
+| `pcie-4x16` *(auto)* | 4× V100 16 GB PCIe | 4 | PCIe NCCL | **1M** / **108,672** *(strict 15.75 GiB cap)* | **`+869,376` Host KV** (`ratio 8.00` @ 128–256 GB) + `385` Mamba + QSA Indexer + Draft KV | **10.87 GB** |
+| `nvlink-2x32` *(auto)* | 2× V100 32 GB SXM2 | 2 | NVLink | **1M** / **752,224** *(DFlash2)* | **`+2,933,680` Host KV** (`ratio 3.90` @ 128–256 GB; **`+2,031,008` @ 96 GB**; GPU-only @ 64 GB) | **19.87 GB** *(18.87 Target)* |
+| `pcie-2x32` *(auto)* | 2× V100 32 GB PCIe | 2 | PCIe NCCL | **1M** / **755,760** *(DFlash2)* | **`+2,947,472` Host KV** (`ratio 3.90` @ 128–256 GB) + `250` Mamba + QSA Indexer + Draft KV | **19.87 GB** |
+| `nvlink-4x32` *(BF16)* | 4× V100 32 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / `~900K+` *(E5M2)* · `492K` *(FP16)* | Auto `--hicache-ratio` (`KV + MAMBA + QSA_INDEXER + Draft KV`) | 18.31 GB *(17.56 Target)* |
 
-- **OOM-proof Host RAM auto-sizing:** `serve_qwen4_35b_a3b_v100.sh` inspects
-  `/proc/meminfo`, reserves `16 + 5*TP GiB` for the OS and pinned PLE table,
-  accounts for the full `2.35×` per-rank HiCache footprint (`1.0×` KV + `1.0×`
-  Mamba + `0.25×` DFlash2 draft KV), and automatically sizes `--hicache-size`
-  (capped at `16 GiB/rank` for DFlash2 / `20 GiB/rank` for 4×32 FP8 target-only;
-  override with `HICACHE_SIZE=<GiB>` or `HICACHE=0`).
+- **Smart RAM / cgroup / `ulimit -l` HiCache auto-sizing:** `serve_qwen4_35b_a3b_v100.sh`
+  reads `min(/proc/meminfo MemAvailable, cgroup v2/v1 memory limit)` and caps by
+  `RLIMIT_MEMLOCK` (`ulimit -l`). Using empirically calibrated reserves for the
+  sharded host PLE table (`~19.5 GiB` FP8 / `~38 GiB` BF16 total across TP),
+  per-rank worker/CUDA host backing, HTTP/tokenizer overhead, and OS headroom, it
+  automatically selects `--hicache-ratio` (clamped `[1.25, 8.0]`, targeting
+  `~3.2M` Host KV tokens max) so Target KV, Mamba, QSA compressed indexer
+  (`QSAIndexerPoolHost`), and DFlash2 draft KV scale proportionally — cleanly
+  running GPU-only FP8 E5M2 KV on tight-RAM boxes (e.g., 64 GB) or low `ulimit -l`
+  containers instead of OOM-killing. Override anytime with `HICACHE_RATIO=<float>`,
+  `HICACHE_SIZE=<GiB/rank>`, `HICACHE=0`, or `KV_CACHE_DTYPE=auto` (FP16).
 
 ---
 
@@ -145,6 +159,28 @@ On a simulated **4×16 GB** setup (`150,896` GPU KV tokens, `--enable-hierarchic
 - Attached full hybrid state pool: **`KV + MAMBA (40 layers) + DFlash2 draft KV`** (`1,562,512` host KV slots, `1,944` host Mamba/PLE slots, `1,562,528` host DFlash2 draft KV slots).
 - Filled **6 distinct 32K documents (`6 × 32,235 = 193,410 tokens > 150,896 GPU KV`)** at full **`10,815–11,186 tok/s`** write-through speed (zero prefill slowdown), evicting Document 0 from GPU VRAM into pinned Host RAM.
 - Re-queried evicted Document 0 (`32,232` tokens) from Host RAM in **`0.80 s` (`40,440 tok/s` effective TTFT — ~4× faster than re-prefill)** while keeping tool calling (`0.47 s`) and DFlash2 math (`257–307 tok/s`) at full speed.
+
+#### Verified Repo-Free Clean-User 6-Topology Matrix (`v5.7`, FP8 E5M2 KV + `QSAIndexerPoolHost` + Multimodal)
+
+Tested strictly repo-free (extracting `/usr/local/bin/qwen4_35b.sh` directly from
+`geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7` into `/tmp` with a fresh
+JIT volume and zero repo bind-mounts). Every topology passed greedy math, non-greedy
+prose, `qwen4` tool calling, **6 multimodal vision workloads** (single red/blue, 2×2
+quadrant 4/4, 3-image multi-image, prefix-cached + non-greedy vision, `1280×960`
+high-res + 16K needle, and eviction churn), 32K–97.5K needle retrieval, C8 concurrent
+mixed + mid-stream TCP abort storms, over-length HTTP 400 guards, and `on_idle()`
+`sanity_check()` audits with zero errors:
+
+| Clean-User Profile (`v5.7`) | Hot GPU KV (`fp8_e5m2`) | Host RAM KV (`QSAIndexerPoolHost`) | Peak VRAM / Container RAM | C1 Math Wall | Multimodal (6/6) & Needle | C8 Mixed + Abort / HiCache Overflow `load_back` |
+| --- | ---: | ---: | --- | ---: | --- | --- |
+| **`nvlink-4x32`** *(auto)* | **1,915,456** | **2,873,200** (`ratio 1.50`) | `30.5 GiB` / `125.9 GiB` | **293.0 tok/s** *(338 steady)* | **6/6 PASS** · 48.9K (`3.96s`) & 97.5K (`7.83s`) | **8/8 PASS** (`3.98s`, **849.8 tok/s** C7) · 1.8M HTTP 400 |
+| **`pcie-4x32`** *(PCIe)* | **1,888,576** | **2,832,880** (`ratio 1.50`) | `30.2 GiB` / `130.6 GiB` | **207.1 tok/s** | **6/6 PASS** · 32.6K (`3.38s`) | **8/8 PASS** (`5.07s`, **760.2 tok/s** C7) |
+| **`nvlink-4x16`** *(hard 15.75 GiB cap)* | **137,456** | **1,099,648** (`ratio 8.00`) | `16.2 GiB` / `86.3 GiB` | **299.4 tok/s** | **6/6 PASS** · 32.6K (`2.92s`) | **8/8 PASS** (`4.25s`) · **332K overflow -> `1.08s` `load_back` needle PASS** |
+| **`pcie-4x16`** *(hard 15.75 GiB cap)* | **108,672** | **869,376** (`ratio 8.00`) | `15.8 GiB` / `80.5 GiB` | **208.0 tok/s** | **6/6 PASS** · 32.6K (`3.63s`) | **8/8 PASS** (`4.93s`) · **291K overflow -> `1.16s` `load_back` needle PASS** |
+| **`nvlink-2x32`** *(256 GB host)* | **752,224** | **2,933,680** (`ratio 3.90`) | `31.5 GiB` / `86.2 GiB` | **207.4 tok/s** | **6/6 PASS** · 48.9K (`6.81s`) | **8/8 PASS** (`5.31s`, **579.0 tok/s** C5) · 1.37M HTTP 400 |
+| **`pcie-2x32`** *(256 GB host)* | **755,760** | **2,947,472** (`ratio 3.90`) | `31.0 GiB` / `86.4 GiB` | **180.4 tok/s** | **6/6 PASS** · 32.6K (`4.76s`) | **8/8 PASS** (`5.49s`, **533.3 tok/s** C4) |
+| **`nvlink-2x32`** *(`--memory=64g` live)* | **752,224** | Auto GPU-only (`OOMKilled=false`) | `39.8 / 64.0 GiB` RAM | **211.0 tok/s** | **6/6 PASS** · 32.6K (`4.56s`) | **8/8 PASS** (`5.41s`) — cleanly skips HiCache on 64 GB RAM |
+| **`nvlink-2x32`** *(`--memory=96g` live)* | **752,224** | **2,031,008** (`ratio 2.70`) | `71.9 / 96.0 GiB` RAM | **209.9 tok/s** | **6/6 PASS** · 32.6K (`4.43s`) | **8/8 PASS** (`5.34s`, `OOMKilled=false`) |
 
 ### 3. `.v100w` Instant Pre-Packed Rank Weight Loader
 
@@ -363,7 +399,22 @@ curl -sS http://127.0.0.1:8082/v1/chat/completions \
      - **Tier A Distributed Sparse Top-K + Sparse Chain Speculative Sampling** (`sparse_chain_speculative_sampling_triton`, `5.0 us` vs `333 us` dense scan, with rank-0 NV2-broadcast uniforms for 100% TP4-consistent non-greedy sampling) + **Tier B** `nv2_all_gather_dim1_f16_to_f32` (`51 us` vs `380 us` NCCL).
      - **PLE & Draft/Verify Fusions:** CTA-capped masked `_gather_ple_embedding_from_pinned_kernel` (`124.9 -> 12.8 us`), fused `fused_qwen4_kq_gate_value` & `fused_qwen4_verify_short_conv_silu` (`460 -> 6.7 us`), native Triton `_dflash_grouped_conv_taps2_kernel` (`2.6 us`, zero `torch.compile` stalls), and single-kernel `_compute_mamba_verify_indices_kernel` (`2.9 us`).
      - **15,037 tok/s 8K Prefill Fusions:** `int4` vectorized Page4 QSA + `exp2f`, fused `nv2_hc_sig_mul_mean_push_ag_f16` (`367 -> 275 us`, bit-exact), `hc_combine_norm_large_m_f16` + `hc_gate_dot4_f16_kernel` (`238 -> 192 us`, NVLink & PCIe), and NV2 `all_gather_f16` for QSA `int32` block indices (`-1.9 ms/chunk`).
-5. **Known caveat — FP8 + native MTP-3/4 (`QWEN4_SPEC=mtp`):**
+5. **Native Volta FP8 E5M2 KV Cache + `QSAIndexerPoolHost` HiCache Offload:**
+   - **Zero-LUT SM70 E5M2 unpack (`__byte_perm`) across all Qwen4 attention & draft kernels:**
+     fused `sm70_fp8_e5m2_cache_write` (round-to-nearest-even + satfinite inside
+     `sm70_longctx_decode.cu`), templated E5M2 `dflash_sliding_verify_partial_kernel`
+     (`T={4,8}`, `HQ={4,8}`, bit-exact vs dequantized FP16, skipping redundant Triton
+     verify metadata to save `1.64 GB` draft graph VRAM), templated E5M2
+     `sm70_grouped_qsa_hmma.cu` Page4 prefill (`HQ=6` & `grouped-12`, within `+0.21 ms/layer`),
+     and native SM70 E5M2 draft KV cache (`dflash_worker_v2.py`) + exact QSA compressed
+     indexer VRAM accounting in `pool_configurator.py`.
+   - **`QSAIndexerPoolHost` (`PoolName.INDEXER` sidecar in `HiMambaRadixCache`):**
+     backs up and restores `QSATokenToKVPool.qsa_compressed_k_buffer_pool` (and
+     `QwenDSATokenToKVPool.dsa_index_k_buffer_pool`) in lockstep with `PoolName.KV`
+     across layer-pipelined D2H/H2D transfers (`sgl_kernel.kvcacheio`, bit-exact
+     `max_diff = 0.0` for `layer_first` & `page_first`), guaranteeing exact long-context
+     needle retrieval after GPU→Host eviction and Host→GPU `load_back`.
+6. **Known caveat — FP8 + native MTP-3/4 (`QWEN4_SPEC=mtp`):**
    - `Qwen4-35B-A3B-FP8` with `--speculative-algorithm EAGLE` (MTP-3/4) can
      occasionally emit malformed tool-call XML specifically under
      `reasoning_effort="low"`. Use the default **DFlash2 block-4**

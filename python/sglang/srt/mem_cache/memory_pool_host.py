@@ -2897,3 +2897,315 @@ class DSAIndexerPoolHost(HostKVCache):
             page_index = int(indices[i]) // self.page_size
             ptr_list.append(base_ptr + page_index * page_stride_bytes)
         return ptr_list, [page_stride_bytes] * len(ptr_list)
+
+
+class QSAIndexerPoolHost(HostKVCache):
+    """Host-side QSA sparse-attention indexer buffers (compressed Qwen4 & tokenwise QSA).
+
+    Slot/page addressing mirrors the anchor full-KV host pool 1-to-1:
+    each full-KV page of ``page_size`` tokens maps to ``page_size // compress_ratio``
+    contiguous compressed indexer slots (``compressed_slot = full_slot // compress_ratio``).
+    """
+
+    def __init__(
+        self,
+        device_pool,
+        anchor_host: HostKVCache,
+        layout: str,
+        pin_memory: bool = True,
+        device: str = "cpu",
+        allocator_type: str = "default",
+    ):
+        self.device_pool = device_pool
+        self.page_size = int(anchor_host.page_size)
+        self.layout = layout
+        self.pin_memory = pin_memory
+        self.device = device
+        self.allocator = get_allocator_from_storage(allocator_type)
+
+        if hasattr(device_pool, "qsa_compressed_k_buffer_pool"):
+            self.device_buffers = device_pool.qsa_compressed_k_buffer_pool
+        elif hasattr(device_pool, "dsa_index_k_buffer_pool"):
+            self.device_buffers = device_pool.dsa_index_k_buffer_pool
+        else:
+            raise ValueError(
+                f"Unsupported QSA device pool type for QSAIndexerPoolHost: {type(device_pool).__name__}"
+            )
+
+        self.start_layer = anchor_host.start_layer
+        self.end_layer = anchor_host.end_layer
+        self.layer_num = len(self.device_buffers)
+        self.compress_ratio = int(device_pool.qsa_compress_ratio)
+        if self.page_size % self.compress_ratio != 0:
+            raise ValueError(
+                f"QSAIndexerPoolHost requires page_size ({self.page_size}) divisible by "
+                f"qsa_compress_ratio ({self.compress_ratio})."
+            )
+        self.compressed_page_size = self.page_size // self.compress_ratio
+        self.index_kv_heads = int(device_pool.qsa_index_kv_heads)
+        self.index_head_dim = int(device_pool.qsa_index_head_dim)
+        self.indexer_dtype = device_pool.index_state_dtype
+        self.dtype = self.indexer_dtype
+
+        self.size = anchor_host.size
+        self.page_num = anchor_host.page_num
+        self.indexer_page_num = (self.size + self.page_size + 1) // self.page_size
+
+        self.indexer_elems_per_page = (
+            self.compressed_page_size * self.index_kv_heads * self.index_head_dim
+        )
+        self.indexer_page_stride_bytes = (
+            self.indexer_elems_per_page * self.indexer_dtype.itemsize
+        )
+        self.indexer_layout_dim = self.indexer_page_stride_bytes * self.layer_num
+        self.size_per_token = (
+            self.indexer_page_stride_bytes * self.layer_num
+        ) // self.page_size
+
+        requested_bytes = (
+            self.indexer_page_num * self.layer_num * self.indexer_page_stride_bytes
+        )
+        host_mem = psutil.virtual_memory()
+        available_bytes = host_mem.available - HICACHE_HOST_MEMORY_RESERVE_BYTES
+        if requested_bytes > available_bytes:
+            raise ValueError(
+                f"Not enough host memory for QSA indexer hierarchical cache. "
+                f"Requesting {requested_bytes / 1e9:.2f} GB but only have "
+                f"{available_bytes / 1e9:.2f} GB free."
+            )
+        logger.info(
+            "Allocating %.2f GB host memory for QSA indexer (layout=%s, dtype=%s, ratio=%d).",
+            requested_bytes / 1e9,
+            layout,
+            self.indexer_dtype,
+            self.compress_ratio,
+        )
+        self.init_kv_buffer()
+        self.lock = threading.RLock()
+        self.clear()
+
+    def get_size_per_token(self):
+        return self.size_per_token
+
+    def get_ksize_per_token(self):
+        return self.size_per_token
+
+    def init_kv_buffer(self):
+        alloc_func = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        self.index_k_device_ptrs = torch.tensor(
+            [x.data_ptr() for x in self.device_buffers],
+            dtype=torch.uint64,
+            device=self.device_pool.device,
+        )
+        # Page-grouped views for direct-copy backend
+        self.device_page_views = [
+            x[: (x.shape[0] // self.compressed_page_size) * self.compressed_page_size]
+            .view(-1, self.indexer_elems_per_page)
+            for x in self.device_buffers
+        ]
+        if self.layout == "layer_first":
+            self.index_k_buffer = alloc_func(
+                (self.layer_num, self.indexer_page_num, self.indexer_elems_per_page),
+                dtype=self.indexer_dtype,
+                device=self.device,
+                pin_memory=self.pin_memory,
+                allocator=self.allocator,
+            )
+            self.index_k_data_refs = [
+                self.index_k_buffer[i] for i in range(self.layer_num)
+            ]
+            self.index_k_data_ptrs = torch.tensor(
+                [x.data_ptr() for x in self.index_k_data_refs],
+                dtype=torch.uint64,
+                device=self.device_pool.device,
+            )
+        elif self.layout in ["page_first", "page_first_direct"]:
+            self.index_k_buffer = alloc_func(
+                (
+                    self.indexer_page_num,
+                    self.layer_num,
+                    1,
+                    self.indexer_elems_per_page,
+                ),
+                dtype=self.indexer_dtype,
+                device=self.device,
+                pin_memory=self.pin_memory,
+                allocator=self.allocator,
+            )
+        else:
+            raise ValueError(f"Unsupported layout for QSAIndexerPoolHost: {self.layout}")
+
+    def get_hybrid_pool_buffer(self):
+        return [self.index_k_buffer]
+
+    def _get_indexer_page_indices(self, host_indices, device_indices):
+        if host_indices is None or host_indices.numel() == 0:
+            return host_indices, device_indices
+        if host_indices.numel() % self.page_size != 0:
+            raise ValueError(
+                f"QSA indexer transfer expects page-aligned indices (page_size={self.page_size}, "
+                f"got {host_indices.numel()})."
+            )
+        host_page_indices = (
+            host_indices.reshape(-1, self.page_size)[:, 0] // self.page_size
+        )
+        device_page_indices = (
+            device_indices.reshape(-1, self.page_size)[:, 0] // self.page_size
+        )
+        return host_page_indices, device_page_indices
+
+    def load_to_device_per_layer(
+        self, device_pool, host_indices, device_indices, layer_id, io_backend
+    ):
+        host_page_indices, device_page_indices = self._get_indexer_page_indices(
+            host_indices, device_indices
+        )
+        if host_page_indices is None or host_page_indices.numel() == 0:
+            return
+        use_kernel = (
+            io_backend == "kernel" and self.indexer_page_stride_bytes % 8 == 0
+        )
+        if use_kernel:
+            if self.layout == "layer_first":
+                transfer_kv_per_layer_mla(
+                    src=self.index_k_buffer[layer_id],
+                    dst=self.device_buffers[layer_id],
+                    src_indices=host_page_indices,
+                    dst_indices=device_page_indices,
+                    item_size=self.indexer_page_stride_bytes,
+                )
+            elif self.layout == "page_first":
+                transfer_kv_per_layer_mla_pf_lf(
+                    src=self.index_k_buffer,
+                    dst=self.device_buffers[layer_id],
+                    src_indices=host_page_indices,
+                    dst_indices=device_page_indices,
+                    layer_id=layer_id,
+                    item_size=self.indexer_page_stride_bytes,
+                    src_layout_dim=self.indexer_layout_dim,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        elif io_backend == "direct":
+            if self.layout == "layer_first":
+                transfer_kv_direct(
+                    src_layers=[self.index_k_buffer[layer_id]],
+                    dst_layers=[self.device_page_views[layer_id]],
+                    src_indices=host_page_indices,
+                    dst_indices=device_page_indices,
+                    page_size=1,
+                )
+            elif self.layout == "page_first_direct":
+                transfer_kv_per_layer_direct_pf_lf(
+                    src_ptrs=[self.index_k_buffer],
+                    dst_ptrs=[self.device_page_views[layer_id]],
+                    src_indices=host_page_indices,
+                    dst_indices=device_page_indices,
+                    layer_id=layer_id,
+                    page_size=1,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        else:
+            raise ValueError(f"Unsupported IO backend: {io_backend}")
+
+    def backup_from_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend
+    ):
+        host_page_indices, device_page_indices = self._get_indexer_page_indices(
+            host_indices, device_indices
+        )
+        if host_page_indices is None or host_page_indices.numel() == 0:
+            return
+        use_kernel = (
+            io_backend == "kernel" and self.indexer_page_stride_bytes % 8 == 0
+        )
+        if use_kernel:
+            if self.layout == "layer_first":
+                transfer_kv_all_layer_mla(
+                    src_layers=self.index_k_device_ptrs,
+                    dst_layers=self.index_k_data_ptrs,
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    item_size=self.indexer_page_stride_bytes,
+                    num_layers=self.layer_num,
+                )
+            elif self.layout == "page_first":
+                transfer_kv_all_layer_mla_lf_pf(
+                    src_layers=self.index_k_device_ptrs,
+                    dst=self.index_k_buffer,
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    item_size=self.indexer_page_stride_bytes,
+                    dst_layout_dim=self.indexer_layout_dim,
+                    num_layers=self.layer_num,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        elif io_backend == "direct":
+            if self.layout == "layer_first":
+                transfer_kv_direct(
+                    src_layers=self.device_page_views,
+                    dst_layers=self.index_k_data_refs,
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    page_size=1,
+                )
+            elif self.layout == "page_first_direct":
+                transfer_kv_all_layer_direct_lf_pf(
+                    src_ptrs=self.device_page_views,
+                    dst_ptrs=[self.index_k_buffer],
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    page_size=1,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+        else:
+            raise ValueError(f"Unsupported IO backend: {io_backend}")
+
+    def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
+        page_idx = int(index) // self.page_size
+        if self.layout == "layer_first":
+            data_page = self.index_k_buffer[:, page_idx : page_idx + 1, :]
+        elif self.layout in ["page_first", "page_first_direct"]:
+            data_page = self.index_k_buffer[page_idx : page_idx + 1, :, :, :]
+        else:
+            raise ValueError(f"Unsupported layout: {self.layout}")
+        if flat:
+            data_page = data_page.flatten()
+        return data_page
+
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+        return torch.zeros(
+            (self.layer_num, self.indexer_elems_per_page),
+            dtype=self.indexer_dtype,
+            device=self.device,
+            pin_memory=self.pin_memory,
+        ).flatten()
+
+    def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
+        page_idx = int(index) // self.page_size
+        if self.layout == "layer_first":
+            self.index_k_buffer[:, page_idx : page_idx + 1, :] = data_page.reshape(
+                self.layer_num, 1, self.indexer_elems_per_page
+            )
+        elif self.layout in ["page_first", "page_first_direct"]:
+            self.index_k_buffer[page_idx : page_idx + 1, :, :, :] = data_page.reshape(
+                1, self.layer_num, 1, self.indexer_elems_per_page
+            )
+        else:
+            raise ValueError(f"Unsupported layout: {self.layout}")
+
+    def get_page_buffer_meta(self, indices):
+        assert len(indices) % self.page_size == 0
+        if self.layout not in ["page_first", "page_first_direct"]:
+            raise ValueError(f"Unsupported layout: {self.layout}")
+        ptr_list = []
+        indices = indices.tolist()
+        page_stride_bytes = self.layer_num * self.indexer_page_stride_bytes
+        base_ptr = self.index_k_buffer.data_ptr()
+        for i in range(0, len(indices), self.page_size):
+            page_index = int(indices[i]) // self.page_size
+            ptr_list.append(base_ptr + page_index * page_stride_bytes)
+        return ptr_list, [page_stride_bytes] * len(ptr_list)

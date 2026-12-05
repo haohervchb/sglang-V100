@@ -197,6 +197,37 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     (n * k * num_layers * 2 * kv_size) // scale_block_size
                 )
 
+            # Account for Qwen QSA indexer K-cache overhead (stays FP16/BF16 even
+            # when full-attention KV uses FP8, so neglecting it under-budgets VRAM
+            # by ~1.3 GB on 2M-token FP8 pools).
+            if not mr.is_draft_worker:
+                from sglang.srt.layers.attention.qsa.config import (
+                    QSA_VARIANT_COMPRESSED,
+                    QSA_VARIANT_TOKENWISE,
+                    parse_qsa_profile,
+                )
+
+                qsa_profile = parse_qsa_profile(model_config.hf_config)
+                if qsa_profile is not None:
+                    from sglang.srt.mem_cache.qsa_kv_pool import (
+                        QSATokenToKVPool,
+                        QwenDSATokenToKVPool,
+                    )
+
+                    if qsa_profile.variant == QSA_VARIANT_COMPRESSED:
+                        cell_size += QSATokenToKVPool.qsa_bytes_per_token(
+                            kv_heads=qsa_profile.kv_heads,
+                            head_dim=qsa_profile.head_dim,
+                            compress_ratio=qsa_profile.compress_ratio,
+                            num_layers=num_layers,
+                        )
+                    elif qsa_profile.variant == QSA_VARIANT_TOKENWISE:
+                        cell_size += QwenDSATokenToKVPool.qsa_bytes_per_token(
+                            kv_heads=qsa_profile.kv_heads,
+                            head_dim=qsa_profile.head_dim,
+                            num_layers=num_layers,
+                        )
+
         return cell_size
 
     def calculate_pool_sizes(
