@@ -109,7 +109,7 @@ multimodal image understanding (`Red`).
 
 #### Repo-Free Head-to-Head: DFlash2-4 (Default) vs Non-Spec (`QWEN4_SPEC=none`, `v5.7`)
 
-Measured directly from the repo-free `geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7`
+Measured directly from the repo-free `geesegeesegeese/sglang-v100:v5.7`
 Docker image (zero repo bind-mounts) across greedy (`temperature=0`) and default
 non-greedy sampling (`temperature=1.0, top_k=20, top_p=0.95`):
 
@@ -163,7 +163,7 @@ On a simulated **4×16 GB** setup (`150,896` GPU KV tokens, `--enable-hierarchic
 #### Verified Repo-Free Clean-User 6-Topology Matrix (`v5.7`, FP8 E5M2 KV + `QSAIndexerPoolHost` + Multimodal)
 
 Tested strictly repo-free (extracting `/usr/local/bin/qwen4_35b.sh` directly from
-`geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7` into `/tmp` with a fresh
+`geesegeesegeese/sglang-v100:v5.7` into `/tmp` with a fresh
 JIT volume and zero repo bind-mounts). Every topology passed greedy math, non-greedy
 prose, `qwen4` tool calling, **6 multimodal vision workloads** (single red/blue, 2×2
 quadrant 4/4, 3-image multi-image, prefix-cached + non-greedy vision, `1280×960`
@@ -200,11 +200,11 @@ HBM + pinned host PLE memory:
 
 ## Start Docker (Recommended, Zero-Config, No Repo Checkout Needed)
 
-Pull `geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7` (or `:latest`),
+Pull `geesegeesegeese/sglang-v100:v5.7` (or `:latest`),
 extract `qwen4_35b.sh`, and launch with your desired port:
 
 ```bash
-export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v5.7
 docker pull "$QWEN4_IMAGE"
 docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
@@ -249,7 +249,7 @@ docker run --rm --init --gpus all --network host --ipc host \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
   -v qwen4-v100-jit:/root/sglang-v100-jit \
   -e CUDA_VISIBLE_DEVICES= \
-  geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7 \
+  geesegeesegeese/sglang-v100:v5.7 \
   /usr/local/bin/serve-qwen4 --port 8082
 ```
 

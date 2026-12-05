@@ -7,15 +7,15 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 [Community reports](#community-field-reports) · [Archived models](docs/v100/legacy-models.md) ·
 [Attribution](#references-and-attribution)
 
-**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v100-qwen38-flash-next-v5.7`)
+**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v5.7`)
 
 ### Quick Start — Pull the Docker Image and Play (No Repo Needed)
 
 Everything is pre-compiled inside the container (all 12 SM70 CUDA/C++ kernels, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-sizes Host RAM HiCache, and auto-downloads weights from HuggingFace):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:latest
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:latest /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+docker pull geesegeesegeese/sglang-v100:v5.7
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v5.7 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
 ```
 
@@ -91,7 +91,7 @@ docker pull geesegeesegeese/sglang-v100:latest
 For a reproducible deployment, pin the tested `v5.7` release (includes Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 12 SM70 C++/CUDA extensions pre-compiled):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7
+docker pull geesegeesegeese/sglang-v100:v5.7
 ```
 
 Build the current checkout:
@@ -140,7 +140,7 @@ loading, and automatic HuggingFace Hub weight downloads are all ON**.
 **No repository checkout is needed.** Extract `qwen4_35b.sh` from the image and pass your port:
 
 ```bash
-export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v5.7
 docker pull "$QWEN4_IMAGE"
 docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
