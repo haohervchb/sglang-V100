@@ -31,33 +31,21 @@ Real-world deployments contributed by V100 users:
 
 ## Current V100 performance
 
-Active models are grouped newest to oldest below. Unless a row says otherwise,
-LLM results use 4× V100 32 GB NVLink (TP4), one cold request, and 256 greedy
-output tokens; prefill is input length divided by client time to first token,
-and decode excludes first-token time. MiniMax-H3 reports wall-clock video
-generation time. Earlier model benchmarks (`Qwen3.6`, `Laguna-S-2.1`,
-`Qwen3.5-122B`) and superseded `Qwen3.8-Flash-Next` Docker v2/v4 milestones are
-archived in [docs/v100/legacy-models.md](docs/v100/legacy-models.md).
+Showing the **3 latest models** on 4× V100 32 GB NVLink (TP4), grouped newest to
+oldest. Older models (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen3.6`, `Laguna-S-2.1`,
+`Qwen3.5-122B`), BF16 Qwen4 rows, and earlier Flash-Next v2/v4 milestones are
+archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
-| Model checkpoint | Measured configuration | 1K prefill | 1K decode | 25K prefill | 25K decode | Results |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-4, FP8 E5M2 KV, Docker/host v5.7 (**default**) | **15,037 tok/s** 8K chunks (`13.6K` E2E @ 52.5K; `209.9K` HiCache hit) | **198.5–307.8 tok/s** (Prose/Code/Math; **184–308** non-greedy `T=1,k=20,p=.95`) | **13,557–13,813 tok/s** E2E (52.5K–103K; `14.5K–15.0K` chunks) | **220.8 tok/s** @ 52.5K (`191.3` NG; **`195.8`** @ 103K) | **10.48 GB/GPU; 1.92M GPU KV (FP8 E5M2; 752K on 2×32, 137K/109K on strict 15.75 GiB 4×16) + smart RAM/cgroup-aware 2.87M RAM KV (`KV + MAMBA + QSA_INDEXER + Draft KV`, 1M ctx, `write_back`); 12 prebuilt SM70 CUDA/C++ kernels (Volta `hmma.884` Branch-HC, fused `nv2_hc_sig_mul_mean_push_ag` & `hc_combine_norm`, distributed sparse non-greedy speculative sampler, WMMA GDN/DFlash2/QSA, FP8 MoE v4b, QSA HMMA G12 `int4`); C4: 586–616 stream (708 peak); C8: 1,028–1,030 stream (1,152 peak); C16: 1,564–1,671 stream (1,633 steady); 4×16 HiCache: 289.9 Math / 186.9 Prose NG; PCIe 4×32: 216.7 Math / 163.9 8K; `DFLASH_BLOCK_SIZE=8` optional for pure math.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md); [Docker command](#serve-qwen4-35b-a3b-from-docker) |
-| `Qwen/Qwen4-35B-A3B-FP8` | Target only, FP16 KV, Docker/host v5.7 | **15,037 tok/s** 8K chunks (`13.4K` E2E @ 52.5K) | **154.7 tok/s** greedy (**149.7** non-greedy) | **13,437–14,406 tok/s** E2E (`14.0K` @ 153K) | **144.9 tok/s** @ 52.5K (`137.6` @ 75K; `129.1` @ 153K) | **9.57 GB/GPU; 1.67M GPU KV + 1.95M RAM KV; 100% pure FP16 weights; C4: 438.8 wall (502.5 stream / 515 steady); C8: 659–691 wall (770–790 stream / 800 steady); C16: 1,059.0 (1,131.7 steady / 1,165.5 peak); 2×32 TP2: 98.0 / 327.4 / 519.1 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
-| `Qwen/Qwen4-35B-A3B` | DFlash2-8, BF16→FP16, Docker/host v5.7 | 11,807 tok/s (8K; 19.4K peak) | **268.8 tok/s** (Math wall; 215.9 Code steady) | **12,867 tok/s** (12,885 @ 64K) | — | **18.31 GB/GPU; 492K GPU KV; C1 Math: 268.8 (`AL=5.53`); Code C4: 420.6; C8: 695.4; C16: 956.8 steady; MTP-3/4: 214.0 Math / 1,018.8 C16 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
-| `Qwen/Qwen4-35B-A3B` | Target only, BF16→FP16, Docker/host v5.7 | **11,807 tok/s** (8K; 19.4K peak) | **139.6 tok/s** steady | **12,867 tok/s** (12,885 @ 64K) | — | **17.56 GB/GPU; 842K GPU KV; C4: 283.4 (388.4 steady); C8: 488.0 (609.2 steady); C16: 649.1 (860.7 steady).** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
-| `thinkingmachines/Inkling-2-Mini` | DSPARK-7, FP16 KV, Docker/host | 6,495 tok/s (10,482 @ 8K; 12,715 steady) | **233.6 tok/s** (Math) | 10,420 tok/s | — | **C1 Math: 233.6 tok/s (`acc=4.20`); C8: 472.3; C16: 768.0 dec; 4×16 (13.5 GB): 230.4 / 756.9; 2×32 & 2×16 NVLink: 188.8–194.4 / 504.1; PCIe 2×32 & 2×16: 160.6–161.7 / 384.2; 1×32: 157.2 / 325.9 dec.** [7-profile V100 guide](docs/v100/models/inkling-2-mini.md); [Docker command](#serve-inkling-2-mini-from-docker) |
-| `thinkingmachines/Inkling-2-Mini` | Target only, FP16 KV, Docker/host | **6,842 tok/s** (**10,651 @ 8K**; 12,820 steady) | **130.1 tok/s** (139.6 steady) | **10,591 tok/s** | — | **C4: 385.7 (428.7 steady); C8: 592.2 (639.8 steady); C16: 1,015.7 (1,133.2 steady) dec; 4×16 (11.9 GB): 1,001.8 (1,120.7); 2×32 & 2×16 NVLink: 745.2–765.4 (861.9); PCIe 2×32 & 2×16: 582.9 (640.9–659.5); 1×32: 567.3 (623.9) dec.** [7-profile V100 guide](docs/v100/models/inkling-2-mini.md) |
-| `RadixArk/Qwen3.8-Flash-Next-NVFP4` | MTP-3/4, FP16 KV, Docker/host v5.6; 1K output | 7,503 tok/s (8K) | 149.2 tok/s | 8,092 tok/s | — | **C4: 403/449 dec; C8: 636/701 dec; C16: 875/938 dec (peak 1,065); 160K TTFT: 20.21s (7,918 tok/s); ~92s `.v100w` warm boot.** [v5.6 guide](docs/v100/models/qwen38-flash-next-nvfp4.md); [Docker command](#serve-qwen38-flash-next-nvfp4-from-docker) |
-| `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Target only, FP16 KV, Docker/host v5.6; 1K output | 7,503 tok/s (8K) | 96.1 tok/s | 8,092 tok/s | — | **C4: 269/278 dec; C8: 475/499 dec; C16: 744/770 dec; C64: 1,302/1,452 dec; ~82s `.v100w` warm boot.** [v5.6 guide](docs/v100/models/qwen38-flash-next-nvfp4.md) |
-| `Qwen/Qwen3.8-27B-FP8` | Target only, E5M2 KV | 2,992 tok/s | 60.9 tok/s | 3,714 tok/s | 56.3 tok/s | **4K prefill/decode: 4,224/63.2; 70K decode: 59.1; 200K decode: 49.6 tok/s** with the SM70 CUDA split-KV decode partial and fused QPN8 gate/up path; [audited FP8 sweep](benchmark/qwen38_27b_fp8_target_e5m2_v100_20260822/README.md) |
-| `Qwen/Qwen3.8-27B-FP8` | DFlash2-8, E5M2 KV | 1,803 tok/s | 136.6 tok/s | 2,701 tok/s | 102.3 tok/s | 118.1 tok/s warm short decode; **cold 150K: 134; cold 200K: 112 tok/s**; 79.2 tok/s at 70K (warm); [docker 1K/25K runs](benchmark/qwen38_27b_fp8_dflash2_e5m2_v100_20260821/README.md)‡ |
-| `Qwen/Qwen3.8-27B` | DFlash2-8, FP16 KV | 2,094 tok/s | 86.7 tok/s | 2,992 tok/s | 68.6 tok/s | [docker 1K/25K runs](benchmark/qwen38_27b_fp16_dflash2_v100_20260821/README.md) |
-| `Qwen/Qwen3.8-27B` | DSpark-7, FP16 KV | 2,020 tok/s | 73.6 tok/s | 3,001 tok/s | 74.5 tok/s | [docker 1K/25K runs](benchmark/qwen38_27b_fp16_dspark_v100_20260821/README.md) |
-| `MiniMaxAI/MiniMax-H3` | TP4 W4A16, 960×544, 15 s clip, 10 steps | — | — | — | — | ~500 s/video |
+| Model checkpoint | Mode (`v5.7`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
+| --- | --- | ---: | ---: | --- | --- |
+| **`Qwen/Qwen4-35B-A3B-FP8`** | **DFlash2-4, FP8 E5M2 KV** *(default)* | **15.0K tok/s** 8K chunks (`13.6K–13.8K` E2E @ 52K–103K) | **199–308 tok/s** *(184–308 non-greedy)* | **1.92M GPU KV** (+2.87M RAM HiCache, 1M ctx); **221 tok/s** @ 52.5K; **C4 616 / C8 1,030 / C16 1,671 tok/s**; 4×16/2×32/PCIe + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
+| `Qwen/Qwen4-35B-A3B-FP8` | Target only (`--spec none`) | **15.0K tok/s** (`14.0K` @ 153K) | **155 tok/s** *(150 non-greedy)* | `9.57 GB/GPU`; **145 tok/s** @ 52.5K; **C4 503 / C8 790 / C16 1,132 tok/s** | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
+| **`thinkingmachines/Inkling-2-Mini`** | **DSPARK-7**, FP16 KV | 10.5K tok/s (8K/25K) | **233.6 tok/s** (Math) | **C8 472 / C16 768 tok/s**; 7 V100 profiles (`4×32` down to `1×32` & `2×16`) | [Guide](docs/v100/models/inkling-2-mini.md) · [Docker](#serve-inkling-2-mini-from-docker) |
+| `thinkingmachines/Inkling-2-Mini` | Target only, FP16 KV | **10.7K tok/s** (8K/25K) | **130–140 tok/s** | **C4 429 / C8 640 / C16 1,133 tok/s** steady; `4×16`: 1,121 tok/s | [Guide](docs/v100/models/inkling-2-mini.md) |
+| **`RadixArk/Qwen3.8-Flash-Next-NVFP4`** | **MTP-3/4**, FP16 KV | 7.5K–8.1K tok/s | **149.2 tok/s** | **C4 449 / C8 701 / C16 938 tok/s** (1,065 peak); 160K TTFT `20.2s` | [Guide](docs/v100/models/qwen38-flash-next-nvfp4.md) · [Docker](#serve-qwen38-flash-next-nvfp4-from-docker) |
+| `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Target only, FP16 KV | 7.5K–8.1K tok/s | **96.1 tok/s** | **C4 278 / C8 499 / C16 770 / C64 1,452 tok/s** | [Guide](docs/v100/models/qwen38-flash-next-nvfp4.md) |
 
-‡The DFlash2 1K/25K figures are Docker single-request measurements; the 150K and
-200K figures are clean cold-cache host runs (freshly restarted server, zero
-cached prompt tokens), while the 70K figure is from the earlier warm bring-up.
+*Older models & full historical sweeps (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen4` BF16, `Qwen3.6`, `Laguna-S-2.1`, `Qwen3.5-122B`): see [Archived V100 models & benchmarks](docs/v100/legacy-models.md).*
 
 ## Install on the host
 
