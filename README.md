@@ -7,7 +7,19 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 [Community reports](#community-field-reports) · [Archived models](docs/v100/legacy-models.md) ·
 [Attribution](#references-and-attribution)
 
-**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags)
+**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v100-qwen38-flash-next-v5.7`)
+
+### Quick Start — Pull the Docker Image and Play (No Repo Needed)
+
+Everything is pre-compiled inside the container (all 12 SM70 CUDA/C++ kernels, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-sizes Host RAM HiCache, and auto-downloads weights from HuggingFace):
+
+```bash
+docker pull geesegeesegeese/sglang-v100:latest
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:latest /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+bash qwen4_35b.sh --port 8082
+```
+
+Then point any OpenAI-compatible client (or `curl`) at `http://127.0.0.1:8082/v1` — with **Qwen4-35B-A3B-FP8**, **DFlash2-4**, **FP8 E5M2 KV**, **1M context + HiCache**, **multimodal vision**, **reasoning**, and **tool calling** ready out of the box. (See [Docker](#docker) below for Inkling-2-Mini and Qwen3.8 Flash Next launchers.)
 
 ## Community field reports
 
@@ -91,9 +103,12 @@ DOCKER_BUILDKIT=1 docker build --network=host \
   -t sglang-v100:latest .
 ```
 
-For a first run without a repository checkout, use the
-[Qwen3.8 Flash Next Docker command](#serve-qwen38-flash-next-nvfp4-from-docker)
-below. Docker creates named cache volumes automatically.
+No repository checkout is needed — extract the launcher straight from the image and run:
+- **Qwen4-35B-A3B (recommended):** [Serve Qwen4-35B-A3B from Docker](#serve-qwen4-35b-a3b-from-docker)
+- **Inkling-2-Mini:** [Serve Inkling-2-Mini from Docker](#serve-inkling-2-mini-from-docker)
+- **Qwen3.8 Flash Next:** [Serve Qwen3.8 Flash Next from Docker](#serve-qwen38-flash-next-nvfp4-from-docker)
+
+Docker creates named JIT/cache volumes and downloads missing HuggingFace checkpoints automatically.
 
 ## Latest model serving guides
 
