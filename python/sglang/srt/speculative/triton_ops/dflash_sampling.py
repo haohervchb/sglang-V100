@@ -181,3 +181,220 @@ def chain_speculative_sampling_triton(
         vocab_size=vocab_size,
         block_v=4096,
     )
+
+
+@triton.jit
+def _sparse_chain_speculative_sampling_kernel(
+    correct_len_out_ptr,
+    bonus_out_ptr,
+    candidates_ptr,
+    uniform_samples_ptr,
+    uniform_final_ptr,
+    target_ids_ptr,
+    target_probs_ptr,
+    draft_ids_ptr,
+    draft_probs_ptr,
+    stride_cand_b,
+    stride_cand_s,
+    stride_u_b,
+    stride_u_s,
+    stride_tid_b,
+    stride_tid_s,
+    stride_tid_k,
+    stride_tp_b,
+    stride_tp_s,
+    stride_tp_k,
+    stride_did_b,
+    stride_did_s,
+    stride_did_k,
+    stride_dp_b,
+    stride_dp_s,
+    stride_dp_k,
+    NUM_SLOTS: tl.constexpr,
+    K_T: tl.constexpr,
+    BK_T: tl.constexpr,
+    K_D: tl.constexpr,
+    BK_D: tl.constexpr,
+):
+    """Exact lossless speculative sampling directly on sparse target/draft supports.
+
+    Because p(v) == 0 for every token outside target_ids[b, row, :K_T], the
+    rejection probability p(draft_tok)/q(draft_tok) and the residual
+    relu(p(v) - q(v)) depend exclusively on target_ids and draft_ids — zero
+    full-vocabulary tensor or scan is ever needed.
+    """
+    batch = tl.program_id(0)
+    offs_t = tl.arange(0, BK_T)
+    mask_t = offs_t < K_T
+    offs_d = tl.arange(0, BK_D)
+    mask_d = offs_d < K_D
+
+    current_row = 0
+    num_accepted = 0
+    slot = 1
+    keep_verifying = 1
+    while (slot < NUM_SLOTS) and (keep_verifying == 1):
+        draft_tok = tl.load(
+            candidates_ptr + batch * stride_cand_b + slot * stride_cand_s
+        )
+        t_ids = tl.load(
+            target_ids_ptr
+            + batch * stride_tid_b
+            + current_row * stride_tid_s
+            + offs_t * stride_tid_k,
+            mask=mask_t,
+            other=-1,
+        )
+        t_probs = tl.load(
+            target_probs_ptr
+            + batch * stride_tp_b
+            + current_row * stride_tp_s
+            + offs_t * stride_tp_k,
+            mask=mask_t,
+            other=0.0,
+        )
+        p_val = tl.sum(tl.where((t_ids == draft_tok) & mask_t, t_probs, 0.0), axis=0)
+
+        d_ids = tl.load(
+            draft_ids_ptr
+            + batch * stride_did_b
+            + current_row * stride_did_s
+            + offs_d * stride_did_k,
+            mask=mask_d,
+            other=-1,
+        )
+        d_probs = tl.load(
+            draft_probs_ptr
+            + batch * stride_dp_b
+            + current_row * stride_dp_s
+            + offs_d * stride_dp_k,
+            mask=mask_d,
+            other=0.0,
+        )
+        d_probs = tl.where(d_probs == d_probs, d_probs, 0.0)
+        q_val = tl.sum(tl.where((d_ids == draft_tok) & mask_d, d_probs, 0.0), axis=0)
+
+        coin = tl.load(
+            uniform_samples_ptr + batch * stride_u_b + (slot - 1) * stride_u_s
+        )
+        if coin * q_val < p_val:
+            num_accepted += 1
+            current_row = slot
+            slot += 1
+        else:
+            keep_verifying = 0
+
+    tl.store(correct_len_out_ptr + batch, num_accepted)
+
+    all_drafts_accepted = keep_verifying
+    t_row_ids_base = target_ids_ptr + batch * stride_tid_b + current_row * stride_tid_s
+    t_ids = tl.load(t_row_ids_base + offs_t * stride_tid_k, mask=mask_t, other=-1)
+    t_probs = tl.load(
+        target_probs_ptr
+        + batch * stride_tp_b
+        + current_row * stride_tp_s
+        + offs_t * stride_tp_k,
+        mask=mask_t,
+        other=0.0,
+    )
+    if all_drafts_accepted == 1:
+        residual = tl.where(mask_t, t_probs, 0.0)
+    else:
+        d_ids = tl.load(
+            draft_ids_ptr
+            + batch * stride_did_b
+            + current_row * stride_did_s
+            + offs_d * stride_did_k,
+            mask=mask_d,
+            other=-1,
+        )
+        d_probs = tl.load(
+            draft_probs_ptr
+            + batch * stride_dp_b
+            + current_row * stride_dp_s
+            + offs_d * stride_dp_k,
+            mask=mask_d,
+            other=0.0,
+        )
+        d_probs = tl.where(d_probs == d_probs, d_probs, 0.0)
+        match_2d = (
+            (t_ids[:, None] == d_ids[None, :]) & mask_t[:, None] & mask_d[None, :]
+        )
+        q_for_t = tl.sum(tl.where(match_2d, d_probs[None, :], 0.0), axis=1)
+        residual = tl.where(mask_t, tl.maximum(t_probs - q_for_t, 0.0), 0.0)
+
+    normalizer = tl.sum(residual, axis=0)
+    if normalizer > 0.0:
+        target_uniform = tl.load(uniform_final_ptr + batch) * normalizer
+        cdf = tl.cumsum(residual, axis=0)
+        matches = (cdf > target_uniform) & mask_t
+        if tl.max(matches.to(tl.int32), axis=0) > 0:
+            pick_idx = tl.min(tl.where(matches, offs_t, BK_T), axis=0)
+        else:
+            pick_idx = tl.max(
+                tl.where((residual > 0.0) & mask_t, offs_t, 0), axis=0
+            )
+    else:
+        pick_idx = tl.argmax(tl.where(mask_t, t_probs, -1.0), axis=0)
+
+    final_token = tl.load(t_row_ids_base + pick_idx * stride_tid_k)
+    tl.store(bonus_out_ptr + batch, final_token)
+
+
+def sparse_chain_speculative_sampling_triton(
+    *,
+    candidates: torch.Tensor,
+    uniform_samples: torch.Tensor,
+    uniform_samples_for_final_sampling: torch.Tensor,
+    target_ids: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_ids: torch.Tensor,
+    draft_probs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Verify a DFlash2 chain directly on sparse top-k target & draft supports."""
+    batch_size, num_slots = candidates.shape
+    k_t = int(target_ids.shape[-1])
+    k_d = int(draft_ids.shape[-1])
+    if k_t <= 0 or k_t > 128 or k_d <= 0 or k_d > 64:
+        raise ValueError(
+            f"sparse_chain_speculative_sampling_triton supports K_T<=128, K_D<=64; got {k_t}, {k_d}"
+        )
+    device = candidates.device
+    correct_len = torch.empty((batch_size,), dtype=torch.int32, device=device)
+    bonus = torch.empty((batch_size,), dtype=torch.int64, device=device)
+    bk_t = max(16, triton.next_power_of_2(k_t))
+    bk_d = max(16, triton.next_power_of_2(k_d))
+    _sparse_chain_speculative_sampling_kernel[(batch_size,)](
+        correct_len,
+        bonus,
+        candidates,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_ids,
+        target_probs,
+        draft_ids,
+        draft_probs,
+        candidates.stride(0),
+        candidates.stride(1),
+        uniform_samples.stride(0),
+        uniform_samples.stride(1),
+        target_ids.stride(0),
+        target_ids.stride(1),
+        target_ids.stride(2),
+        target_probs.stride(0),
+        target_probs.stride(1),
+        target_probs.stride(2),
+        draft_ids.stride(0),
+        draft_ids.stride(1),
+        draft_ids.stride(2),
+        draft_probs.stride(0),
+        draft_probs.stride(1),
+        draft_probs.stride(2),
+        NUM_SLOTS=num_slots,
+        K_T=k_t,
+        BK_T=bk_t,
+        K_D=k_d,
+        BK_D=bk_d,
+        num_warps=4,
+    )
+    return correct_len, bonus

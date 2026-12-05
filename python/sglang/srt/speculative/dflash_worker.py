@@ -35,7 +35,70 @@ from sglang.srt.utils import is_cuda, is_npu
 _is_npu = is_npu()
 
 
+import triton
+import triton.language as tl
+
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _compute_mamba_verify_indices_kernel(
+    commit_lens_ptr,
+    seq_lens_pre_ptr,
+    last_correct_out_ptr,
+    steps_to_track_out_ptr,
+    bs,
+    interval,
+    HAS_TRACK: tl.constexpr,
+    BLOCK_BS: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_BS + tl.arange(0, BLOCK_BS)
+    mask = offs < bs
+    cl = tl.load(commit_lens_ptr + offs, mask=mask, other=0).to(tl.int64)
+    tl.store(last_correct_out_ptr + offs, cl - 1, mask=mask)
+    if HAS_TRACK:
+        pre = tl.load(seq_lens_pre_ptr + offs, mask=mask, other=0).to(tl.int64)
+        post = pre + cl
+        q_pre = pre // interval
+        q_post = post // interval
+        to_track = q_pre != q_post
+        track_pt = q_post * interval
+        ith = tl.maximum(track_pt - pre - 1, 0)
+        can_track = to_track & (ith < cl)
+        res = tl.where(can_track, ith, -1)
+        tl.store(steps_to_track_out_ptr + offs, res, mask=mask)
+
+
+def _compute_mamba_verify_indices_triton(
+    *,
+    commit_lens: torch.Tensor,
+    seq_lens_pre_verify: torch.Tensor,
+    mamba_track_interval: int,
+    has_track: bool,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    cl = commit_lens.contiguous()
+    bs = int(cl.numel())
+    last_correct = torch.empty((bs,), dtype=torch.int64, device=cl.device)
+    if has_track:
+        pre = seq_lens_pre_verify.contiguous()
+        steps_to_track = torch.empty((bs,), dtype=torch.int64, device=cl.device)
+    else:
+        pre = cl
+        steps_to_track = None
+    block_bs = min(max(triton.next_power_of_2(bs), 32), 1024)
+    grid = (triton.cdiv(bs, block_bs),)
+    _compute_mamba_verify_indices_kernel[grid](
+        cl,
+        pre,
+        last_correct,
+        steps_to_track if steps_to_track is not None else last_correct,
+        bs,
+        int(mamba_track_interval),
+        HAS_TRACK=has_track,
+        BLOCK_BS=block_bs,
+        num_warps=1,
+    )
+    return last_correct, steps_to_track
 
 _FusedKVMaterializeHelper = None
 
@@ -1466,30 +1529,42 @@ class DFlashWorker:
         if not hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
             return
 
-        last_correct_step_indices = commit_lens.to(torch.int64) - 1
-        mamba_steps_to_track = None
+        bs = int(commit_lens.numel())
+        has_track = batch.mamba_track_indices is not None
+        if bs > 0 and commit_lens.is_cuda and (not has_track or seq_lens_pre_verify.is_cuda):
+            last_correct_step_indices, mamba_steps_to_track = (
+                _compute_mamba_verify_indices_triton(
+                    commit_lens=commit_lens,
+                    seq_lens_pre_verify=seq_lens_pre_verify,
+                    mamba_track_interval=int(self.server_args.mamba_track_interval),
+                    has_track=has_track,
+                )
+            )
+        else:
+            last_correct_step_indices = commit_lens.to(torch.int64) - 1
+            mamba_steps_to_track = None
 
-        if batch.mamba_track_indices is not None:
-            mamba_track_interval = self.server_args.mamba_track_interval
-            seq_lens_post_verify = seq_lens_pre_verify + commit_lens.to(
-                seq_lens_pre_verify.dtype
-            )
-            to_track_mask = (
-                seq_lens_pre_verify // mamba_track_interval
-                != seq_lens_post_verify // mamba_track_interval
-            )
-            tracking_point = (
-                seq_lens_post_verify // mamba_track_interval * mamba_track_interval
-            )
-            to_track_ith = torch.clamp(tracking_point - seq_lens_pre_verify - 1, min=0)
-            can_track_mask = to_track_mask & (
-                to_track_ith < commit_lens.to(to_track_ith.dtype)
-            )
-            mamba_steps_to_track = torch.where(
-                can_track_mask,
-                to_track_ith.to(torch.int64),
-                torch.full_like(to_track_ith, -1, dtype=torch.int64),
-            )
+            if has_track:
+                mamba_track_interval = self.server_args.mamba_track_interval
+                seq_lens_post_verify = seq_lens_pre_verify + commit_lens.to(
+                    seq_lens_pre_verify.dtype
+                )
+                to_track_mask = (
+                    seq_lens_pre_verify // mamba_track_interval
+                    != seq_lens_post_verify // mamba_track_interval
+                )
+                tracking_point = (
+                    seq_lens_post_verify // mamba_track_interval * mamba_track_interval
+                )
+                to_track_ith = torch.clamp(tracking_point - seq_lens_pre_verify - 1, min=0)
+                can_track_mask = to_track_mask & (
+                    to_track_ith < commit_lens.to(to_track_ith.dtype)
+                )
+                mamba_steps_to_track = torch.where(
+                    can_track_mask,
+                    to_track_ith.to(torch.int64),
+                    torch.full_like(to_track_ith, -1, dtype=torch.int64),
+                )
 
         attn_backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_correct_step_indices,

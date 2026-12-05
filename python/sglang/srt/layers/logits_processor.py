@@ -624,6 +624,17 @@ class LogitsProcessor(nn.Module):
     ) -> torch.Tensor:
         """Materialize full FP32 vocabulary logits on demand for non-greedy/logprob/penalty batches."""
         if self.do_tensor_parallel_all_gather:
+            if (
+                local_logits.is_cuda
+                and local_logits.dtype == torch.float16
+                and get_tensor_model_parallel_world_size() == 4
+            ):
+                from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+                if _nv2.can_all_gather_dim1_f16_to_f32(local_logits, self.vocab_size):
+                    return _nv2.all_gather_dim1_f16_to_f32(
+                        local_logits, self.vocab_size
+                    )
             logits = tensor_model_parallel_all_gather(local_logits)
         else:
             logits = local_logits

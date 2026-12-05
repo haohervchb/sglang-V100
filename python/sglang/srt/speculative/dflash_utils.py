@@ -19,6 +19,7 @@ from sglang.srt.sampling.penaltylib.repetition_penalty import (
 )
 from sglang.srt.speculative.triton_ops.dflash_sampling import (
     chain_speculative_sampling_triton,
+    sparse_chain_speculative_sampling_triton,
 )
 from sglang.srt.utils import is_cuda, is_musa
 
@@ -31,6 +32,8 @@ _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = 
 _DFLASH_SELECTOR_PROB_BUFFERS: dict[
     tuple[Optional[int], int, int, torch.dtype], dict[str, Any]
 ] = {}
+_DFLASH_SPARSE_NV2_BUFFERS: dict[tuple[Optional[int], int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_DFLASH_SYNC_PACK_BUFFERS: dict[tuple[Optional[int], int], torch.Tensor] = {}
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
         "FlashInferAttnBackend",
@@ -945,6 +948,25 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
                 )
                 topk_probs = _min_p_renorm_prob(topk_probs, repeated_min_ps)
 
+            if (
+                selector_candidate_ids is not None
+                and max_top_k <= 128
+                and int(selector_candidate_ids.shape[-1]) <= 64
+            ):
+                candidates_i64 = (
+                    candidates
+                    if candidates.dtype == torch.int64
+                    else candidates.to(torch.int64)
+                )
+                return sparse_chain_speculative_sampling_triton(
+                    candidates=candidates_i64,
+                    uniform_samples=uniform_samples[:, :-1].contiguous(),
+                    uniform_samples_for_final_sampling=uniform_samples_for_final_sampling,
+                    target_ids=topk_indices.view(bs, draft_token_num, max_top_k),
+                    target_probs=topk_probs.view(bs, draft_token_num, max_top_k),
+                    draft_ids=selector_candidate_ids.to(device=device, dtype=torch.int64),
+                    draft_probs=selector_q_rows.to(device=device, dtype=torch.float32),
+                )
             target_probs = torch.zeros_like(scaled_logits, dtype=topk_probs.dtype)
             target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True
@@ -1052,6 +1074,143 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     return correct_len, bonus
 
 
+def compute_dflash_sparse_tp_sampling_correct_drafts_and_bonus(
+    *,
+    candidates: torch.Tensor,
+    local_logits: torch.Tensor,
+    valid_vocab_cols: int,
+    shard_vocab_start: int,
+    sampling_info: Any,
+    max_top_k: int,
+    uniform_top_k_value: Optional[int],
+    sampling_positions: Optional[torch.Tensor],
+    selector_candidate_ids: torch.Tensor,
+    selector_q_rows: torch.Tensor,
+    tp_group: Any,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Distributed sparse top-k + sparse speculative sampling without full-vocab AllGather.
+
+    When all batch requests have 1 <= top_k <= 128 and no full-vocab logit
+    penalties/masks/biases are active, each TP rank extracts only its local top-k
+    from rank-local FP16 logits [M, V_shard], gathers the tiny [4, M, 2*k] payload
+    over NVLink P2P, computes softmax/top-p/min-p on k entries, and verifies via
+    `sparse_chain_speculative_sampling_triton` — eliminating the full-vocab AllGather,
+    full-vocab FP32 cast, full-vocab topk, and 248K-element rejection scan.
+    """
+    bs, draft_token_num = candidates.shape
+    device = local_logits.device
+    k = int(max_top_k)
+    m_rows = bs * draft_token_num
+
+    sampling_seed = getattr(sampling_info, "sampling_seed", None)
+    if sampling_seed is not None:
+        if sampling_positions is None:
+            raise ValueError(
+                "sampling_positions is required when deterministic sampling is enabled."
+            )
+        seeded = _dflash_seeded_uniform_samples(
+            sampling_seed=sampling_seed.to(device=device),
+            sampling_positions=sampling_positions.to(device=device),
+            num_samples=draft_token_num + 1,
+        )
+        uniform_samples = seeded[:, : draft_token_num - 1].contiguous()
+        uniform_final = seeded[:, draft_token_num].contiguous()
+    else:
+        uniform_samples = torch.rand(
+            (bs, draft_token_num - 1), dtype=torch.float32, device=device
+        )
+        uniform_final = torch.rand((bs,), dtype=torch.float32, device=device)
+
+    local_slice = local_logits[:, :valid_vocab_cols]
+    vals, ids = torch.topk(local_slice, k=k, dim=-1)
+
+    tp_size = int(tp_group.world_size)
+    if tp_size == 1:
+        topk_vals = vals.float()
+        topk_ids = ids.to(torch.int64) + int(shard_vocab_start)
+    else:
+        gathered_done = False
+        if tp_size == 4 and vals.is_cuda:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if _nv2.is_initialized():
+                bkey = (device.index, m_rows, k)
+                bufs = _DFLASH_SPARSE_NV2_BUFFERS.get(bkey)
+                if bufs is None:
+                    packed = torch.empty((m_rows, 2 * k), dtype=torch.int32, device=device)
+                    gathered_f16 = torch.empty(
+                        (4, m_rows, 4 * k), dtype=torch.float16, device=device
+                    )
+                    _DFLASH_SPARSE_NV2_BUFFERS[bkey] = (packed, gathered_f16)
+                else:
+                    packed, gathered_f16 = bufs
+                packed[:, :k].copy_(vals.float().view(torch.int32))
+                packed[:, k:].copy_(ids.to(torch.int32).add_(int(shard_vocab_start)))
+                packed_f16 = packed.view(torch.float16)
+                if _nv2.can_all_gather(gathered_f16, packed_f16):
+                    _nv2.all_gather_f16(gathered_f16, packed_f16)
+                    gathered_i32 = gathered_f16.view(torch.int32).view(4, m_rows, 2 * k)
+                    gathered_vals = (
+                        gathered_i32[:, :, :k]
+                        .view(torch.float32)
+                        .permute(1, 0, 2)
+                        .reshape(m_rows, 4 * k)
+                    )
+                    gathered_ids = (
+                        gathered_i32[:, :, k:]
+                        .permute(1, 0, 2)
+                        .reshape(m_rows, 4 * k)
+                    )
+                    topk_vals, sel = torch.topk(gathered_vals, k=k, dim=-1)
+                    topk_ids = torch.gather(gathered_ids, -1, sel).to(torch.int64)
+                    gathered_done = True
+        if not gathered_done:
+            global_ids = ids.to(torch.int64) + int(shard_vocab_start)
+            gathered_vals = tp_group.all_gather(vals.float(), dim=-1)
+            gathered_ids = tp_group.all_gather(global_ids, dim=-1)
+            topk_vals, sel = torch.topk(gathered_vals, k=k, dim=-1)
+            topk_ids = torch.gather(gathered_ids, -1, sel)
+
+    expanded_temperature = torch.repeat_interleave(
+        sampling_info.temperatures, draft_token_num, dim=0
+    )
+    topk_logits = topk_vals / expanded_temperature
+    if uniform_top_k_value is None or int(uniform_top_k_value) != k:
+        repeated_top_ks = torch.repeat_interleave(
+            sampling_info.top_ks, draft_token_num, dim=0
+        ).to(dtype=torch.int64)
+        repeated_top_ks.clamp_(min=1, max=k)
+        ranks = torch.arange(k, device=device, dtype=torch.int64)[None, :]
+        topk_logits = topk_logits.masked_fill(
+            ~(ranks < repeated_top_ks.unsqueeze(1)), float("-inf")
+        )
+
+    topk_probs = F.softmax(topk_logits, dim=-1)
+    if bool(getattr(sampling_info, "need_top_p_sampling", False)):
+        repeated_top_ps = torch.repeat_interleave(
+            sampling_info.top_ps, draft_token_num, dim=0
+        )
+        topk_probs = top_p_renorm_prob(topk_probs, repeated_top_ps)
+    if bool(getattr(sampling_info, "need_min_p_sampling", False)):
+        repeated_min_ps = torch.repeat_interleave(
+            sampling_info.min_ps, draft_token_num, dim=0
+        )
+        topk_probs = _min_p_renorm_prob(topk_probs, repeated_min_ps)
+
+    candidates_i64 = (
+        candidates if candidates.dtype == torch.int64 else candidates.to(torch.int64)
+    )
+    return sparse_chain_speculative_sampling_triton(
+        candidates=candidates_i64,
+        uniform_samples=uniform_samples,
+        uniform_samples_for_final_sampling=uniform_final,
+        target_ids=topk_ids.view(bs, draft_token_num, k),
+        target_probs=topk_probs.view(bs, draft_token_num, k),
+        draft_ids=selector_candidate_ids.to(device=device, dtype=torch.int64),
+        draft_probs=selector_q_rows.to(device=device, dtype=torch.float32),
+    )
+
+
 def synchronize_dflash_sampling_results(
     *,
     correct_len: torch.Tensor,
@@ -1065,7 +1224,25 @@ def synchronize_dflash_sampling_results(
     floating-point differences can produce different decisions.  Rank 0 is the
     canonical sampler, matching the synchronization used by EAGLE verification.
     """
-    if int(tp_group.world_size) > 1:
+    world_size = int(tp_group.world_size)
+    if world_size > 1:
+        if world_size == 4 and correct_len.is_cuda and bonus.is_cuda:
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if _nv2.is_initialized():
+                bs = int(correct_len.numel())
+                skey = (correct_len.device.index, bs)
+                packed = _DFLASH_SYNC_PACK_BUFFERS.get(skey)
+                if packed is None:
+                    packed = torch.empty((2 * bs,), dtype=torch.int64, device=correct_len.device)
+                    _DFLASH_SYNC_PACK_BUFFERS[skey] = packed
+                packed[:bs].copy_(correct_len.to(torch.int64))
+                packed[bs:].copy_(bonus.to(torch.int64))
+                if _nv2.can_broadcast_rank0(packed):
+                    _nv2.broadcast_rank0_inplace(packed)
+                    correct_len.copy_(packed[:bs].to(correct_len.dtype))
+                    bonus.copy_(packed[bs:].to(bonus.dtype))
+                    return correct_len, bonus
         tp_group.broadcast(correct_len, src=0)
         tp_group.broadcast(bonus, src=0)
     return correct_len, bonus

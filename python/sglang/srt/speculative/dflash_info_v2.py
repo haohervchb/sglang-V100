@@ -166,7 +166,9 @@ class DFlashDraftInputV2(SpecInput):
             reserved_seq_lens_sum += reserved_len
             num_needed_tokens += reserved_len - cur_alloc_len
 
-            if top_k > max_top_k:
+            if top_k <= 0:
+                max_top_k = 1 << 30
+            elif top_k > max_top_k:
                 max_top_k = top_k
             if i == 0:
                 uniform_top_k_value = top_k

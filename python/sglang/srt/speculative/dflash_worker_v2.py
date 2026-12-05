@@ -20,6 +20,7 @@ from sglang.srt.speculative.dflash_utils import (
     apply_dflash_verify_logits_adjustments,
     compute_dflash_correct_drafts_and_bonus,
     compute_dflash_sampling_correct_drafts_and_bonus,
+    compute_dflash_sparse_tp_sampling_correct_drafts_and_bonus,
     is_dflash_sampling_verify_available,
     synchronize_dflash_sampling_results,
 )
@@ -60,18 +61,38 @@ class _DFlash2GraphSampler:
         self.q_out = torch.empty(
             (max_bs, self.gamma, self.top_k), dtype=torch.float32, device=device
         )
+        self._all_greedy_staged = True
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
-        if sampling_info is None:
-            self.temperatures[:bs].fill_(1.0)
-            self.greedy_mask[:bs].fill_(True)
+        if sampling_info is None or sampling_info.is_all_greedy:
+            if not self._all_greedy_staged:
+                self.temperatures.fill_(1.0)
+                self.greedy_mask.fill_(True)
+                self._all_greedy_staged = True
             return
+        self._all_greedy_staged = False
         torch.clamp(
             sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
             min=1e-5,
             out=self.temperatures[:bs],
         )
         self.greedy_mask[:bs].copy_(sampling_info.top_ks.view(-1)[:bs] <= 1)
+        # Synchronize selector uniforms across TP ranks before draft CUDA graph replay
+        # so every TP rank proposes and verifies the exact same token chain.
+        u = self.uniforms[:bs]
+        u.uniform_()
+        tp_group = get_tp_group()
+        world_size = int(tp_group.world_size)
+        if world_size > 1:
+            broadcast_done = False
+            if world_size == 4 and u.is_cuda:
+                from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+                if _nv2.can_broadcast_rank0(u):
+                    _nv2.broadcast_rank0_inplace(u)
+                    broadcast_done = True
+            if not broadcast_done:
+                tp_group.broadcast(u, src=0)
 
     def __call__(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> None:
         bs = int(hidden_states.shape[0]) // self.block_size
@@ -90,7 +111,7 @@ class _DFlash2GraphSampler:
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
             scores=scores,
-            uniforms=self.uniforms[:bs].uniform_(),
+            uniforms=self.uniforms[:bs],
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
         )
@@ -665,9 +686,7 @@ class DFlashWorkerV2(DFlashWorker):
             self.target_worker.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
-        seq_lens_pre_verify = (
-            batch.seq_lens.clone() if need_mamba_verify_commit else None
-        )
+        seq_lens_pre_verify = prefix_lens if need_mamba_verify_commit else None
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if seq_lens_cpu_backup is not None:
@@ -684,6 +703,39 @@ class DFlashWorkerV2(DFlashWorker):
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
+
+        # Tier A: when all requests have 1 <= top_k <= 128 and no full-vocab logit
+        # adjustments are active, defer full-vocab AllGather in CUDA graph replay and
+        # run distributed sparse top-k + sparse speculative sampling directly.
+        lm_shard = getattr(lm_head, "shard_indices", None)
+        penalizer = (
+            getattr(sampling_info, "penalizer_orchestrator", None)
+            if sampling_info is not None
+            else None
+        )
+        can_use_sparse_tp_verify = (
+            sampling_info is not None
+            and not sampling_info.is_all_greedy
+            and is_dflash_sampling_verify_available()
+            and self._selector_sample is not None
+            and int(self._selector_sample[0].shape[-1]) <= 64
+            and bool(getattr(sampling_info, "need_top_k_sampling", False))
+            and 1 <= int(draft_input.max_top_k) <= 128
+            and (
+                draft_input.uniform_top_k_value is None
+                or int(draft_input.uniform_top_k_value) > 0
+            )
+            and lm_shard is not None
+            and int(lm_shard.num_org_elements) >= int(draft_input.max_top_k)
+            and not getattr(sampling_info, "has_custom_logit_processor", False)
+            and getattr(sampling_info, "acc_additive_penalties", None) is None
+            and getattr(sampling_info, "acc_scaling_penalties", None) is None
+            and (penalizer is None or not penalizer.is_required)
+            and getattr(sampling_info, "vocab_mask", None) is None
+            and getattr(sampling_info, "logit_bias", None) is None
+        )
+        if can_use_sparse_tp_verify:
+            verify_forward_batch.defer_full_logits_for_sparse_topk = True
 
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
@@ -708,20 +760,46 @@ class DFlashWorkerV2(DFlashWorker):
             and not sampling_info.is_all_greedy
             and is_dflash_sampling_verify_available()
         ):
-            accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
-                candidates=candidates,
-                next_token_logits=logits_output.next_token_logits,
-                sampling_info=sampling_info,
-                max_top_k=draft_input.max_top_k,
-                uniform_top_k_value=draft_input.uniform_top_k_value,
-                sampling_positions=positions_2d[:, 0],
-                selector_candidate_ids=(
-                    None if self._selector_sample is None else self._selector_sample[0]
-                ),
-                selector_q_rows=(
-                    None if self._selector_sample is None else self._selector_sample[1]
-                ),
-            )
+            if (
+                can_use_sparse_tp_verify
+                and logits_output.local_logits is not None
+                and logits_output.next_token_logits is None
+            ):
+                assert lm_shard is not None and self._selector_sample is not None
+                accept_len, bonus = (
+                    compute_dflash_sparse_tp_sampling_correct_drafts_and_bonus(
+                        candidates=candidates,
+                        local_logits=logits_output.local_logits,
+                        valid_vocab_cols=int(lm_shard.num_org_elements),
+                        shard_vocab_start=int(lm_shard.org_vocab_start_index),
+                        sampling_info=sampling_info,
+                        max_top_k=int(draft_input.max_top_k),
+                        uniform_top_k_value=draft_input.uniform_top_k_value,
+                        sampling_positions=positions_2d[:, 0],
+                        selector_candidate_ids=self._selector_sample[0],
+                        selector_q_rows=self._selector_sample[1],
+                        tp_group=get_tp_group(),
+                    )
+                )
+            else:
+                accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+                    candidates=candidates,
+                    next_token_logits=logits_output.next_token_logits,
+                    sampling_info=sampling_info,
+                    max_top_k=draft_input.max_top_k,
+                    uniform_top_k_value=draft_input.uniform_top_k_value,
+                    sampling_positions=positions_2d[:, 0],
+                    selector_candidate_ids=(
+                        None
+                        if self._selector_sample is None
+                        else self._selector_sample[0]
+                    ),
+                    selector_q_rows=(
+                        None
+                        if self._selector_sample is None
+                        else self._selector_sample[1]
+                    ),
+                )
             accept_len, bonus = synchronize_dflash_sampling_results(
                 correct_len=accept_len,
                 bonus=bonus,

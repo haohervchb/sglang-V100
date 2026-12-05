@@ -243,7 +243,7 @@ fp8_decode_w13_silu_v2_kernel(
           __float2half2_rn(0.0f), __float2half2_rn(0.0f)};
 #pragma unroll
       for (int rr = 0; rr < 32; rr += 4) {
-        const uint2 w = __ldg(qp_g + rr * 8);
+        const uint2 w = (NWARPS >= 8) ? __ldcs(qp_g + rr * 8) : __ldg(qp_g + rr * 8);
         const __half2 xh = __half2half2(sx_g[rr]);
         __half2 v[4];
         dequant_fp8x8_s256(w, v);
@@ -393,7 +393,7 @@ fp8_decode_w2_reduce_v2_kernel(
           __float2half2_rn(0.0f), __float2half2_rn(0.0f)};
 #pragma unroll
       for (int rr = 0; rr < 32; rr += 4) {
-        const uint2 w = __ldg(qp_g + rr * 8);
+        const uint2 w = __ldcs(qp_g + rr * 8);
         const __half2 xh = __half2half2(si_g[rr]);
         __half2 v[4];
         dequant_fp8x8_s256(w, v);
@@ -495,33 +495,46 @@ topk8_e256_softmax_kernel(
   float* out_w = topk_weights + static_cast<int64_t>(row) * 8;
   float my_sel_val = 0.0f;
 
+  // Compute each lane's initial local max ONCE; only the winning lane rescans!
+  float my_bv = vals[0];
+  int my_bj = 0;
+#pragma unroll
+  for (int j = 1; j < 8; ++j) {
+    if (vals[j] > my_bv) {
+      my_bv = vals[j];
+      my_bj = j;
+    }
+  }
+
 #pragma unroll
   for (int pick = 0; pick < 8; ++pick) {
-    float bv = vals[0];
-    int bj = 0;
-#pragma unroll
-    for (int j = 1; j < 8; ++j) {
-      if (vals[j] > bv) {
-        bv = vals[j];
-        bj = j;
-      }
-    }
-    int bid = (lane << 3) + bj;
+    float bv = my_bv;
+    int bid = (lane << 3) + my_bj;
     warp_argmax_f32(bv, bid);
-    const int winner = __shfl_sync(0xffffffffu, bid, 0);
-    const float wval = __shfl_sync(0xffffffffu, bv, 0);
+    // warp_argmax_f32 uses __shfl_xor_sync, so all 32 lanes already hold (bv, bid)!
     if (lane == pick) {
-      my_sel_val = wval;
-      out_ids[pick] = winner;
+      my_sel_val = bv;
+      out_ids[pick] = bid;
     }
-    if ((winner >> 3) == lane) {
-      vals[winner & 7] = -3.402823466e+38f;
+    if ((bid >> 3) == lane) {
+      vals[bid & 7] = -3.402823466e+38f;
+      if (pick < 7) {
+        my_bv = vals[0];
+        my_bj = 0;
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+          if (vals[j] > my_bv) {
+            my_bv = vals[j];
+            my_bj = j;
+          }
+        }
+      }
     }
   }
 
   if (lane < 8) {
     const float max_v = __shfl_sync(0xffu, my_sel_val, 0);
-    float w = expf(my_sel_val - max_v);
+    float w = __expf(my_sel_val - max_v);
     float sum_w = w;
     sum_w += __shfl_xor_sync(0xffu, sum_w, 4);
     sum_w += __shfl_xor_sync(0xffu, sum_w, 2);
@@ -620,33 +633,46 @@ topk8_e256_softmax_silu_mul_kernel(
   float* out_w = topk_weights + static_cast<int64_t>(row) * 8;
   float my_sel_val = 0.0f;
 
+  // Compute each lane's initial local max ONCE; only the winning lane rescans!
+  float my_bv = vals[0];
+  int my_bj = 0;
+#pragma unroll
+  for (int j = 1; j < 8; ++j) {
+    if (vals[j] > my_bv) {
+      my_bv = vals[j];
+      my_bj = j;
+    }
+  }
+
 #pragma unroll
   for (int pick = 0; pick < 8; ++pick) {
-    float bv = vals[0];
-    int bj = 0;
-#pragma unroll
-    for (int j = 1; j < 8; ++j) {
-      if (vals[j] > bv) {
-        bv = vals[j];
-        bj = j;
-      }
-    }
-    int bid = (lane << 3) + bj;
+    float bv = my_bv;
+    int bid = (lane << 3) + my_bj;
     warp_argmax_f32(bv, bid);
-    const int winner = __shfl_sync(0xffffffffu, bid, 0);
-    const float wval = __shfl_sync(0xffffffffu, bv, 0);
+    // warp_argmax_f32 uses __shfl_xor_sync, so all 32 lanes already hold (bv, bid)!
     if (lane == pick) {
-      my_sel_val = wval;
-      out_ids[pick] = winner;
+      my_sel_val = bv;
+      out_ids[pick] = bid;
     }
-    if ((winner >> 3) == lane) {
-      vals[winner & 7] = -3.402823466e+38f;
+    if ((bid >> 3) == lane) {
+      vals[bid & 7] = -3.402823466e+38f;
+      if (pick < 7) {
+        my_bv = vals[0];
+        my_bj = 0;
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+          if (vals[j] > my_bv) {
+            my_bv = vals[j];
+            my_bj = j;
+          }
+        }
+      }
     }
   }
 
   if (lane < 8) {
     const float max_v = __shfl_sync(0xffu, my_sel_val, 0);
-    float w = expf(my_sel_val - max_v);
+    float w = __expf(my_sel_val - max_v);
     float sum_w = w;
     sum_w += __shfl_xor_sync(0xffu, sum_w, 4);
     sum_w += __shfl_xor_sync(0xffu, sum_w, 2);
@@ -845,7 +871,7 @@ shared_down_gate_add_inplace_kernel(
   if (tid < bm) {
     float tot = s_dot[tid][0] + s_dot[tid][1] + s_dot[tid][2] + s_dot[tid][3] +
                 s_dot[tid][4] + s_dot[tid][5] + s_dot[tid][6] + s_dot[tid][7];
-    s_sig[tid] = 1.0f / (1.0f + expf(-tot));
+    s_sig[tid] = 1.0f / (1.0f + __expf(-tot));
   }
   __syncthreads();
 
@@ -860,7 +886,7 @@ shared_down_gate_add_inplace_kernel(
 
 #pragma unroll
   for (int c = sub_lane; c < K_U4; c += 8) {
-    const uint4 wv = __ldg(wd_row + c);
+    const uint4 wv = __ldcs(wd_row + c);
     if (bm == 8) {
 #pragma unroll
       for (int tm = 0; tm < 8; ++tm) {
@@ -882,6 +908,139 @@ shared_down_gate_add_inplace_kernel(
       __half* dst = final_out + static_cast<int64_t>(m0 + tm) * H + col;
       *dst = __float2half_rn(fmaf(s_sig[tm], v, __half2float(*dst)));
     }
+  }
+}
+
+#ifndef SM70_FP8_MMA_8N8K4
+#define SM70_FP8_MMA_8N8K4(C, A0, A1, B0, B1)                                \
+  asm volatile(                                                              \
+      "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "                     \
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "                      \
+      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"                                        \
+      : "+f"(C[0]), "+f"(C[1]), "+f"(C[2]), "+f"(C[3]), "+f"(C[4]),          \
+        "+f"(C[5]), "+f"(C[6]), "+f"(C[7])                                   \
+      : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
+#endif
+
+// Volta hmma.884 Fused Shared Down + Gate + Add Inplace for M = 4..16, I_s = 128 or 256
+// Grid: (H / 32, ceil(M / 8)), Block: 128 threads (4 warps, each warp splits K by 4).
+template <int I_S>
+__global__ void __launch_bounds__(128, 4)
+shared_down_gate_add_inplace_hmma_kernel(
+    __half* __restrict__ final_out,
+    const __half* __restrict__ shared_inter,
+    const __half* __restrict__ w_down,
+    const __half* __restrict__ x,
+    const __half* __restrict__ w_gate,
+    int M, int H) {
+  static_assert(I_S == 128 || I_S == 256, "HMMA shared_down supports I_S=128 or 256");
+  constexpr int kKTile = 64;
+  constexpr int kKPad = kKTile + 8;     // 72
+  constexpr int kXPad = I_S + 8;        // 136 or 264
+  constexpr int kNumKT = I_S / kKTile;  // 2 or 4
+  const int col_base = static_cast<int>(blockIdx.x) * 32;
+  const int m0 = static_cast<int>(blockIdx.y) * 8;
+  const int bm = (M - m0 < 8) ? (M - m0) : 8;
+  const int tid = threadIdx.x;          // 0..127
+  const int warp = tid >> 5;            // 0..3
+  const int lane = tid & 31;            // 0..31
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int h_u4 = H >> 3;
+
+  __shared__ __half sX[8 * kXPad];
+  __shared__ float s_sig[8];
+  union SmemW {
+    __half sW[32 * kKPad];
+    float sRed[4 * 8 * 32];
+  };
+  __shared__ SmemW sw;
+
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  // 1. Compute sigmoid(dot(x[m0+tm], w_gate)) — 1 warp per 2 tokens (parallel across 4 warps!)
+  const uint4* wg_u4 = reinterpret_cast<const uint4*>(w_gate);
+  for (int tm = warp; tm < bm; tm += 4) {
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m0 + tm) * H);
+    float d = 0.0f;
+    for (int i = lane; i < h_u4; i += 32) {
+      d += sda_dot_u4_f16(__ldg(x_u4 + i), __ldg(wg_u4 + i));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      d += __shfl_down_sync(0xffffffffu, d, off);
+    }
+    if (lane == 0) {
+      s_sig[tm] = 1.0f / (1.0f + __expf(-d));
+    }
+  }
+
+  // 2. Load shared_inter[m0..m0+bm-1, 0..I_S) into sX
+  constexpr int kXTotalU4 = 8 * (I_S >> 3);
+  const uint4* si_u4 = reinterpret_cast<const uint4*>(shared_inter + static_cast<int64_t>(m0) * I_S);
+  for (int idx = tid; idx < kXTotalU4; idx += 128) {
+    const int tm = idx / (I_S >> 3);
+    const int cu = idx % (I_S >> 3);
+    *reinterpret_cast<uint4*>(sX + tm * kXPad + cu * 8) =
+        (tm < bm) ? __ldg(si_u4 + tm * (I_S >> 3) + cu) : z4;
+  }
+
+  // 3. Load W tile 0: [32, 64] = 256 uint4s -> 2 uint4s/thread
+  const int w_col_u4 = tid & 7;
+  const int w_row0 = tid >> 3;  // 0..15
+  const uint4* w_ptr0 = reinterpret_cast<const uint4*>(w_down + static_cast<int64_t>(col_base + w_row0) * I_S) + w_col_u4;
+  const uint4* w_ptr1 = reinterpret_cast<const uint4*>(w_down + static_cast<int64_t>(col_base + w_row0 + 16) * I_S) + w_col_u4;
+  *reinterpret_cast<uint4*>(sw.sW + w_row0 * kKPad + w_col_u4 * 8) = __ldcs(w_ptr0);
+  *reinterpret_cast<uint4*>(sw.sW + (w_row0 + 16) * kKPad + w_col_u4 * 8) = __ldcs(w_ptr1);
+  __syncthreads();
+
+  float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const int w_srow = qp * 8 + r;
+  const int wk_k0 = warp * 16;
+
+#pragma unroll
+  for (int kt = 0; kt < kNumKT; ++kt) {
+    uint4 rw0, rw1;
+    if (kt + 1 < kNumKT) {
+      const int next_u4 = (kt + 1) * 8;
+      rw0 = __ldcs(w_ptr0 + next_u4);
+      rw1 = __ldcs(w_ptr1 + next_u4);
+    }
+    const __half* ax_base = sX + r * kXPad + kt * kKTile + wk_k0;
+    const __half* bx_base = sw.sW + w_srow * kKPad + wk_k0;
+#pragma unroll
+    for (int kk = 0; kk < 16; kk += 8) {
+      const uint4 a01 = *reinterpret_cast<const uint4*>(ax_base + kk);
+      const uint4 b01 = *reinterpret_cast<const uint4*>(bx_base + kk);
+      SM70_FP8_MMA_8N8K4(c, a01.x, a01.y, b01.x, b01.y);
+      SM70_FP8_MMA_8N8K4(c, a01.z, a01.w, b01.z, b01.w);
+    }
+    if (kt + 1 < kNumKT) {
+      __syncthreads();
+      *reinterpret_cast<uint4*>(sw.sW + w_row0 * kKPad + w_col_u4 * 8) = rw0;
+      *reinterpret_cast<uint4*>(sw.sW + (w_row0 + 16) * kKPad + w_col_u4 * 8) = rw1;
+      __syncthreads();
+    }
+  }
+
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int lrow = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int lcol = qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+    sw.sRed[(warp * 8 + lrow) * 32 + lcol] = c[i];
+  }
+  __syncthreads();
+
+  const int total_out = bm * 32;
+  for (int idx = tid; idx < total_out; idx += 128) {
+    const int tm = idx >> 5;
+    const int lc = idx & 31;
+    const float acc = sw.sRed[(0 * 8 + tm) * 32 + lc] +
+                      sw.sRed[(1 * 8 + tm) * 32 + lc] +
+                      sw.sRed[(2 * 8 + tm) * 32 + lc] +
+                      sw.sRed[(3 * 8 + tm) * 32 + lc];
+    __half* dst = final_out + static_cast<int64_t>(m0 + tm) * H + col_base + lc;
+    *dst = __float2half_rn(fmaf(s_sig[tm], acc, __half2float(*dst)));
   }
 }
 
@@ -907,7 +1066,9 @@ void shared_down_gate_add_inplace(
   const auto* wd = reinterpret_cast<const __half*>(w_down.data_ptr<at::Half>());
   const auto* xp = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
   const auto* wg = reinterpret_cast<const __half*>(w_gate.data_ptr<at::Half>());
-  if (I_s == 128)      shared_down_gate_add_inplace_kernel<16><<<grid, 256, 0, stream>>>(fo, si, wd, xp, wg, M, H);
+  if (M >= 4 && I_s == 128)      shared_down_gate_add_inplace_hmma_kernel<128><<<grid, 128, 0, stream>>>(fo, si, wd, xp, wg, M, H);
+  else if (M >= 4 && I_s == 256) shared_down_gate_add_inplace_hmma_kernel<256><<<grid, 128, 0, stream>>>(fo, si, wd, xp, wg, M, H);
+  else if (I_s == 128) shared_down_gate_add_inplace_kernel<16><<<grid, 256, 0, stream>>>(fo, si, wd, xp, wg, M, H);
   else if (I_s == 160) shared_down_gate_add_inplace_kernel<20><<<grid, 256, 0, stream>>>(fo, si, wd, xp, wg, M, H);
   else if (I_s == 256) shared_down_gate_add_inplace_kernel<32><<<grid, 256, 0, stream>>>(fo, si, wd, xp, wg, M, H);
   else if (I_s == 320) shared_down_gate_add_inplace_kernel<40><<<grid, 256, 0, stream>>>(fo, si, wd, xp, wg, M, H);

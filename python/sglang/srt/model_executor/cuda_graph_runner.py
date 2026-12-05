@@ -1401,6 +1401,7 @@ class CudaGraphRunner:
             else:
                 full_logits = None
                 greedy_token_ids = None
+                deferred_local_logits = None
                 if (
                     output.local_logits is not None
                     and output.greedy_token_ids is not None
@@ -1413,6 +1414,11 @@ class CudaGraphRunner:
                     if _is_strict_greedy_batch_core(forward_batch):
                         next_token_logits = None
                         greedy_token_ids = output.greedy_token_ids[: self.raw_num_token]
+                    elif getattr(
+                        forward_batch, "defer_full_logits_for_sparse_topk", False
+                    ):
+                        next_token_logits = None
+                        deferred_local_logits = output.local_logits[: self.raw_num_token]
                     else:
                         local_slice = output.local_logits[: self.raw_num_token].contiguous()
                         next_token_logits = (
@@ -1435,6 +1441,7 @@ class CudaGraphRunner:
             return LogitsProcessorOutput(
                 next_token_logits=next_token_logits,
                 greedy_token_ids=greedy_token_ids if not self.is_dllm else None,
+                local_logits=deferred_local_logits if not self.is_dllm else None,
                 full_logits=full_logits,
                 hidden_states=(
                     output.hidden_states[: self.raw_num_token]

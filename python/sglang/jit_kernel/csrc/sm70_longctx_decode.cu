@@ -67,17 +67,17 @@ __device__ __forceinline__ void e5m2_to_fp16_16(const uint4 raw, half* dst) {
 // and dequantized to FP16; an FP16 cache is read as two 16-byte vectors per
 // thread and copied directly. Both write 16 FP16 values per thread to the same
 // smem row layout, so the QK/softmax/PV math that reads ks/vs is dtype-agnostic.
-template <typename KV>
+template <typename KV, int kLoadThreads = kThreads>
 __device__ __forceinline__ void load_kv_tile(const KV* __restrict__ k_cache,
                                              const KV* __restrict__ v_cache,
                                              const int* __restrict__ slots,
                                              const int tile_tokens, const int tid,
                                              __half* __restrict__ ks,
                                              __half* __restrict__ vs) {
-  constexpr int kLoadIters = (kBlockN * (kDim / 16) + kThreads - 1) / kThreads;
+  constexpr int kLoadIters = (kBlockN * (kDim / 16) + kLoadThreads - 1) / kLoadThreads;
 #pragma unroll
   for (int it = 0; it < kLoadIters; ++it) {
-    const int vector = tid + it * kThreads;
+    const int vector = tid + it * kLoadThreads;
     const int off = vector << 4;       // 16 elements per thread
     const int tok_local = off >> 8;    // 256 elements per token row
     const int d_off = off & 255;       // dim offset, 16-aligned
@@ -524,6 +524,164 @@ qsa_decode_partial_kernel(
               ? __log2f(l_row) + m_row * scale_log2
               : -1.0e30f;
     }
+  }
+}
+
+// Specialized 256-thread (8-warp, 2 warps/head, 0 idle warps, 2 CTAs/SM)
+// split-KV QSA decode kernel for TP4 H4 + Hkv1 + D256 (Qwen4-35B-A3B).
+// Splits D=256 into two 128-dim halves across warp pairs per head, cutting QK/PV
+// latency in half, eliminating the probs SMEM array & second barrier, and
+// doubling CTA occupancy on Volta 96 KB SMEM.
+template <typename KV>
+__global__ void __launch_bounds__(256, 2)
+qsa_decode_partial_g4_kernel(
+    const __half* __restrict__ q, const KV* __restrict__ k_cache,
+    const KV* __restrict__ v_cache,
+    const int* __restrict__ req_to_token,
+    const int* __restrict__ req_indices, const int* __restrict__ indices,
+    const int* __restrict__ seq_lens, const int req_stride, const int topk,
+    const int max_splits, const int min_tokens_per_split,
+    const float score_scale, __half* __restrict__ partial_o,
+    float* __restrict__ partial_lse) {
+  constexpr int kG = 4;
+  constexpr int kG4Threads = 256;
+  const int split_id = blockIdx.y;
+  const int seq_id = blockIdx.z;
+  const int seq_len = seq_lens[seq_id];
+  const int context = min(seq_len, topk);
+  const int active_splits =
+      min(max_splits, max(1, (context + min_tokens_per_split - 1) /
+                                 min_tokens_per_split));
+  if (split_id >= active_splits || context <= 0) {
+    return;
+  }
+  const int split_len = (context + active_splits - 1) / active_splits;
+  const int split_begin = split_id * split_len;
+  const int split_end = min(context, split_begin + split_len);
+  if (split_begin >= split_end) {
+    return;
+  }
+
+  __shared__ __half ks[kSmemKV];
+  __shared__ __half vs[kSmemKV];
+  __shared__ __half qs[kG * kDim];
+  __shared__ float s_half[kG * 2 * kBlockN];
+  __shared__ int slots[kBlockN];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;   // 0..7
+  const int lane = tid & 31;   // 0..31
+  const int r = warp >> 1;     // head 0..3
+  const int dh = warp & 1;     // dim half 0..1 (d = dh*128 .. dh*128+127)
+  const int req_index = req_indices[seq_id];
+  const float scale_log2 = score_scale * kLog2E;
+
+  // Load Q[seq_id, 4, 256] (1024 halfs = 4 halfs/thread)
+  const uint2* q_u2 = reinterpret_cast<const uint2*>(q + (int64_t)seq_id * kG * kDim);
+  reinterpret_cast<uint2*>(qs)[tid] = __ldg(q_u2 + tid);
+
+  float m_row = -1.0e30f;
+  float l_row = 0.f;
+  float o_acc[4] = {0.f, 0.f, 0.f, 0.f};
+  __syncthreads();
+
+  const __half2* qr_half = reinterpret_cast<const __half2*>(qs + r * kDim + dh * 128);
+  const int num_tiles = (split_end - split_begin + kBlockN - 1) / kBlockN;
+
+  for (int tile = 0; tile < num_tiles; ++tile) {
+    const int tile_begin = split_begin + tile * kBlockN;
+    const int tile_tokens = min(kBlockN, split_end - tile_begin);
+    if (tid < kBlockN) {
+      const int selected = tile_begin + tid;
+      int slot = -1;
+      if (selected < split_end) {
+        const int logical = __ldg(indices + (int64_t)seq_id * topk + selected);
+        if (logical >= 0 && logical < seq_len) {
+          slot = __ldg(req_to_token + (int64_t)req_index * req_stride + logical);
+        }
+      }
+      slots[tid] = slot;
+    }
+    __syncthreads();
+
+    load_kv_tile<KV, kG4Threads>(k_cache, v_cache, slots, tile_tokens, tid, ks, vs);
+    __syncthreads();
+
+    // Half-dim Q*K dot product: 64 half2s = 16 iters x 4 half2s (2x fewer ops!)
+    const __half2* krow =
+        reinterpret_cast<const __half2*>(ks + lane * kKVStride + dh * 128);
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+      const float2 q0 = __half22float2(qr_half[4 * h]);
+      const float2 k0 = __half22float2(krow[4 * h]);
+      const float2 q1 = __half22float2(qr_half[4 * h + 1]);
+      const float2 k1 = __half22float2(krow[4 * h + 1]);
+      const float2 q2 = __half22float2(qr_half[4 * h + 2]);
+      const float2 k2 = __half22float2(krow[4 * h + 2]);
+      const float2 q3 = __half22float2(qr_half[4 * h + 3]);
+      const float2 k3 = __half22float2(krow[4 * h + 3]);
+      acc0 = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, acc0));
+      acc1 = fmaf(q1.x, k1.x, fmaf(q1.y, k1.y, acc1));
+      acc2 = fmaf(q2.x, k2.x, fmaf(q2.y, k2.y, acc2));
+      acc3 = fmaf(q3.x, k3.x, fmaf(q3.y, k3.y, acc3));
+    }
+    s_half[(r * 2 + dh) * kBlockN + lane] = (acc0 + acc1) + (acc2 + acc3);
+    __syncthreads();
+
+    // Both warps of head r combine half-scores and run identical register softmax
+    const bool valid_tok = (lane < tile_tokens && slots[lane] >= 0);
+    const float sc = valid_tok
+        ? (s_half[(r * 2) * kBlockN + lane] + s_half[(r * 2 + 1) * kBlockN + lane])
+        : -1.0e30f;
+
+    float loc_max = sc;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) {
+      loc_max = fmaxf(loc_max, __shfl_xor_sync(0xffffffffu, loc_max, off));
+    }
+    const float m_new = fmaxf(m_row, loc_max);
+    const float alpha = exp2f((m_row - m_new) * scale_log2);
+    m_row = m_new;
+    l_row *= alpha;
+    if (alpha != 1.f) {
+      o_acc[0] *= alpha;
+      o_acc[1] *= alpha;
+      o_acc[2] *= alpha;
+      o_acc[3] *= alpha;
+    }
+    const float p_lane = valid_tok ? exp2f((sc - m_new) * scale_log2) : 0.f;
+    float loc_sum = p_lane;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) {
+      loc_sum += __shfl_xor_sync(0xffffffffu, loc_sum, off);
+    }
+    l_row += loc_sum;
+
+    // P*V over half-dim (128 dims -> 2 half2s/lane, p broadcast via warp shuffle!)
+    const int v_col_h2 = dh * 64 + lane;
+    for (int n = 0; n < tile_tokens; ++n) {
+      const float p = __shfl_sync(0xffffffffu, p_lane, n);
+      if (p == 0.f) continue;
+      const __half2* vrow = reinterpret_cast<const __half2*>(vs + n * kKVStride);
+      const float2 v0 = __half22float2(vrow[v_col_h2]);
+      const float2 v1 = __half22float2(vrow[v_col_h2 + 32]);
+      o_acc[0] = fmaf(p, v0.x, o_acc[0]);
+      o_acc[1] = fmaf(p, v0.y, o_acc[1]);
+      o_acc[2] = fmaf(p, v1.x, o_acc[2]);
+      o_acc[3] = fmaf(p, v1.y, o_acc[3]);
+    }
+    __syncthreads();
+  }
+
+  const float inv_l = l_row > 0.f ? 1.f / l_row : 0.f;
+  __half2* out_h2 = reinterpret_cast<__half2*>(
+      partial_o + (((int64_t)seq_id * max_splits + split_id) * kG + r) * kDim + dh * 128);
+  out_h2[lane] = __floats2half2_rn(o_acc[0] * inv_l, o_acc[1] * inv_l);
+  out_h2[lane + 32] = __floats2half2_rn(o_acc[2] * inv_l, o_acc[3] * inv_l);
+  if (dh == 0 && lane == 0) {
+    partial_lse[((int64_t)seq_id * max_splits + split_id) * kG + r] =
+        l_row > 0.f ? __log2f(l_row) + m_row * scale_log2 : -1.0e30f;
   }
 }
 
@@ -1298,7 +1456,45 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   if (heads == 6) {
     launch(std::integral_constant<int, 6>{});
   } else {
-    launch(std::integral_constant<int, 4>{});
+    static bool g4_carveout_set[16] = {false};
+    const int dev = q.get_device();
+    if (dev >= 0 && dev < 16 && !g4_carveout_set[dev]) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      cudaStreamIsCapturing(stream, &cap);
+      if (cap == cudaStreamCaptureStatusNone) {
+        cudaFuncSetAttribute(
+            qsa_decode_partial_g4_kernel<uint8_t>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100);
+        cudaFuncSetAttribute(
+            qsa_decode_partial_g4_kernel<__half>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100);
+        g4_carveout_set[dev] = true;
+      }
+    }
+    if (is_e5m2) {
+      qsa_decode_partial_g4_kernel<uint8_t><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          (int)min_tokens_per_split, (float)softmax_scale,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    } else {
+      qsa_decode_partial_g4_kernel<__half><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(k_cache.data_ptr()),
+          reinterpret_cast<const __half*>(v_cache.data_ptr()),
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          (int)min_tokens_per_split, (float)softmax_scale,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

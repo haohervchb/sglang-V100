@@ -6,7 +6,7 @@
 #     * Full 300 GB/s NV2 P2P + Branch-HC + SP-HC + fused MoE RS + custom allreduce on NVLink
 #     * Automatically disables NV2 P2P & custom allreduce on PCIe cards so PCIe never breaks
 #   - Variant:  fp8 (Qwen/Qwen4-35B-A3B-FP8; set --variant bf16 or QWEN4_VARIANT=bf16 for BF16->FP16)
-#   - Spec:     dflash2 (RadixArk/Qwen4-35B-A3B-Dflash2 block-8; set --spec none|mtp to override)
+#   - Spec:     dflash2 (RadixArk/Qwen4-35B-A3B-Dflash2 block-4 (DFLASH_BLOCK_SIZE=8 for pure math); set --spec none|mtp to override)
 #   - Context:  1,048,576 (1M native context) + HiCache pinned Host RAM KV/Mamba/PLE/DFlash2 offload ON
 #   - Parsers:  --reasoning-parser qwen4, --tool-call-parser qwen4, --enable-multimodal DEFAULT ON
 #   - Startup:  .v100w instant pre-packed rank weight loader DEFAULT ON (~4s warm weight load)
@@ -115,7 +115,7 @@ Usage: serve-qwen4 [PORT] [--port PORT | -p PORT] [--profile auto|4x32|4x16|2x32
 
 Defaults:
   PORT=8082, QWEN4_PROFILE=auto (auto-detects 4x32/4x16/2x32 + NVLink vs PCIe),
-  QWEN4_VARIANT=fp8, QWEN4_SPEC=dflash2 (block-8), CONTEXT_LENGTH=1048576 (1M),
+  QWEN4_VARIANT=fp8, QWEN4_SPEC=dflash2 (block-4; DFLASH_BLOCK_SIZE=8 optional), CONTEXT_LENGTH=1048576 (1M),
   HICACHE=1 (pinned Host RAM KV+Mamba+PLE+DFlash2 offload ON),
   REASONING_PARSER=qwen4, TOOL_CALL_PARSER=qwen4, MULTIMODAL=1,
   SGLANG_SM70_FAST_PACK=1 (.v100w instant warm startup ON),
@@ -671,7 +671,7 @@ case "$q4_spec" in
     cmd+=(
       --speculative-algorithm DFLASH
       --speculative-draft-model-path "$q4_draft_model"
-      --speculative-dflash-block-size "${DFLASH_BLOCK_SIZE:-8}"
+      --speculative-dflash-block-size "${DFLASH_BLOCK_SIZE:-4}"
     )
     ;;
   mtp|eagle)

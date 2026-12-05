@@ -537,37 +537,86 @@ plan_g12_page4_kernel(
 
   const int total_seq_len = seq_len_ptr[0];
   const int row0 = g * 12;
-  const int total_items = 12 * width;
   const int sub_pages = page_size >> 2;
+  const bool p16_pow2 = (page_size == 16);
 
-  for (int it = tid; it < total_items; it += 256) {
-    const int lr = it / width;
-    const int col = it % width;
-    const int r = row0 + lr;
-    if (r >= rows) continue;
-    const int visible = total_seq_len - rows + r + 1;
-    if (visible <= 0 || col >= visible) continue;
-    const int tok = __ldg(indices + static_cast<int64_t>(r) * width + col);
-    if (tok < 0 || tok >= visible) continue;
-
-    const int log_p16 = tok / page_size;
-    if (log_p16 < 0 || log_p16 >= num_pages16) continue;
-    const int phys_p16 = __ldg(blocks + log_p16);
-    if (phys_p16 < 0) continue;
-    const int in_p16 = tok - log_p16 * page_size;
-    const int phys_p4 = phys_p16 * sub_pages + (in_p16 >> 2);
-    const uint64_t bit = 1ULL << (lr * 4 + (in_p16 & 3));
-
-    uint32_t slot = (static_cast<uint32_t>(phys_p4) * 2654435761u) % kG12HTSize;
+  auto insert_p4 = [&](int phys_p4, uint64_t bits) __attribute__((always_inline)) {
+    uint32_t b16 = __umulhi(
+        static_cast<uint32_t>(phys_p4 >> 2) * 2654435761u,
+        static_cast<uint32_t>(kG12HTSize >> 2));
+    uint32_t slot = (b16 << 2) | (static_cast<uint32_t>(phys_p4) & 3u);
     for (int probe = 0; probe < kG12HTSize; ++probe) {
       int prev = atomicCAS(&ht_key[slot], -1, phys_p4);
       if (prev == -1 || prev == phys_p4) {
         atomicOr(
             reinterpret_cast<unsigned long long*>(&ht_val[slot]),
-            static_cast<unsigned long long>(bit));
+            static_cast<unsigned long long>(bits));
         break;
       }
       slot = (slot + 1 == kG12HTSize) ? 0 : (slot + 1);
+    }
+  };
+
+  if ((width & 3) == 0) {
+    const int width4 = width >> 2;
+    const int total_q4 = 12 * width4;
+    const bool w2048 = (width == 2048);
+    for (int it = tid; it < total_q4; it += 256) {
+      const int lr = w2048 ? (it >> 9) : (it / width4);
+      const int col4 = (w2048 ? (it & 511) : (it % width4)) << 2;
+      const int r = row0 + lr;
+      if (r >= rows) continue;
+      const int visible = total_seq_len - rows + r + 1;
+      if (visible <= 0 || col4 >= visible) continue;
+      const int4 t4 = __ldg(reinterpret_cast<const int4*>(
+          indices + static_cast<int64_t>(r) * width + col4));
+      if (t4.x >= 0 && ((t4.x & 3) == 0) && t4.y == t4.x + 1 &&
+          t4.z == t4.x + 2 && t4.w == t4.x + 3 && t4.w < visible &&
+          (col4 + 3) < visible) {
+        const int log_p16 = p16_pow2 ? (t4.x >> 4) : (t4.x / page_size);
+        if (log_p16 < num_pages16) {
+          const int phys_p16 = __ldg(blocks + log_p16);
+          if (phys_p16 >= 0) {
+            const int in_p16 = p16_pow2 ? (t4.x & 15) : (t4.x - log_p16 * page_size);
+            const int phys_p4 = phys_p16 * sub_pages + (in_p16 >> 2);
+            insert_p4(phys_p4, 0xFULL << (lr * 4));
+          }
+        }
+      } else {
+        const int vals[4] = {t4.x, t4.y, t4.z, t4.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          if (col4 + k >= visible) break;
+          const int tok = vals[k];
+          if (tok < 0 || tok >= visible) continue;
+          const int log_p16 = p16_pow2 ? (tok >> 4) : (tok / page_size);
+          if (log_p16 < 0 || log_p16 >= num_pages16) continue;
+          const int phys_p16 = __ldg(blocks + log_p16);
+          if (phys_p16 < 0) continue;
+          const int in_p16 = p16_pow2 ? (tok & 15) : (tok - log_p16 * page_size);
+          const int phys_p4 = phys_p16 * sub_pages + (in_p16 >> 2);
+          insert_p4(phys_p4, 1ULL << (lr * 4 + (in_p16 & 3)));
+        }
+      }
+    }
+  } else {
+    const int total_items = 12 * width;
+    for (int it = tid; it < total_items; it += 256) {
+      const int lr = it / width;
+      const int col = it % width;
+      const int r = row0 + lr;
+      if (r >= rows) continue;
+      const int visible = total_seq_len - rows + r + 1;
+      if (visible <= 0 || col >= visible) continue;
+      const int tok = __ldg(indices + static_cast<int64_t>(r) * width + col);
+      if (tok < 0 || tok >= visible) continue;
+      const int log_p16 = p16_pow2 ? (tok >> 4) : (tok / page_size);
+      if (log_p16 < 0 || log_p16 >= num_pages16) continue;
+      const int phys_p16 = __ldg(blocks + log_p16);
+      if (phys_p16 < 0) continue;
+      const int in_p16 = p16_pow2 ? (tok & 15) : (tok - log_p16 * page_size);
+      const int phys_p4 = phys_p16 * sub_pages + (in_p16 >> 2);
+      insert_p4(phys_p4, 1ULL << (lr * 4 + (in_p16 & 3)));
     }
   }
   __syncthreads();
@@ -718,6 +767,7 @@ grouped_sparse_page4_hmma_g12_h4_kernel(
   const uint4* k_row_u4 = sm.kv + k_row_idx * 32;
   const int k_swz = ((k_row_idx & 3) << 1) | ((k_row_idx >> 2) & 1);
   const int k_u4_base = d_half * 16;
+  const float qk_scale_log2 = qk_scale * 1.4426950408889634f;
 
   for (int t0 = 0; t0 < total_kv; t0 += kBlockN) {
     const int vk = min(kBlockN, total_kv - t0);
@@ -797,25 +847,25 @@ grouped_sparse_page4_hmma_g12_h4_kernel(
         for (int mb = 0; mb < 2; ++mb) {
           const int t0_i = (m_tile * 16 + mb * 8 + lr0) / kHeadQ;
           const int t1_i = (m_tile * 16 + mb * 8 + lr1) / kHeadQ;
-          const float s00 = ((c0 < vk) && (m_lo & (1ULL << (t0_i * 4 + b_lo)))) ? sc[mb][0] * qk_scale : kNegInf;
-          const float s01 = ((c0 + 1 < vk) && (m_lo & (1ULL << (t0_i * 4 + b_lo + 1)))) ? sc[mb][1] * qk_scale : kNegInf;
-          const float s04 = ((c4 < vk) && (m_hi & (1ULL << (t0_i * 4 + b_hi)))) ? sc[mb][4] * qk_scale : kNegInf;
-          const float s05 = ((c4 + 1 < vk) && (m_hi & (1ULL << (t0_i * 4 + b_hi + 1)))) ? sc[mb][5] * qk_scale : kNegInf;
-          const float s10 = ((c0 < vk) && (m_lo & (1ULL << (t1_i * 4 + b_lo)))) ? sc[mb][2] * qk_scale : kNegInf;
-          const float s11 = ((c0 + 1 < vk) && (m_lo & (1ULL << (t1_i * 4 + b_lo + 1)))) ? sc[mb][3] * qk_scale : kNegInf;
-          const float s14 = ((c4 < vk) && (m_hi & (1ULL << (t1_i * 4 + b_hi)))) ? sc[mb][6] * qk_scale : kNegInf;
-          const float s15 = ((c4 + 1 < vk) && (m_hi & (1ULL << (t1_i * 4 + b_hi + 1)))) ? sc[mb][7] * qk_scale : kNegInf;
+          const float s00 = ((c0 < vk) && (m_lo & (1ULL << (t0_i * 4 + b_lo)))) ? sc[mb][0] * qk_scale_log2 : kNegInf;
+          const float s01 = ((c0 + 1 < vk) && (m_lo & (1ULL << (t0_i * 4 + b_lo + 1)))) ? sc[mb][1] * qk_scale_log2 : kNegInf;
+          const float s04 = ((c4 < vk) && (m_hi & (1ULL << (t0_i * 4 + b_hi)))) ? sc[mb][4] * qk_scale_log2 : kNegInf;
+          const float s05 = ((c4 + 1 < vk) && (m_hi & (1ULL << (t0_i * 4 + b_hi + 1)))) ? sc[mb][5] * qk_scale_log2 : kNegInf;
+          const float s10 = ((c0 < vk) && (m_lo & (1ULL << (t1_i * 4 + b_lo)))) ? sc[mb][2] * qk_scale_log2 : kNegInf;
+          const float s11 = ((c0 + 1 < vk) && (m_lo & (1ULL << (t1_i * 4 + b_lo + 1)))) ? sc[mb][3] * qk_scale_log2 : kNegInf;
+          const float s14 = ((c4 < vk) && (m_hi & (1ULL << (t1_i * 4 + b_hi)))) ? sc[mb][6] * qk_scale_log2 : kNegInf;
+          const float s15 = ((c4 + 1 < vk) && (m_hi & (1ULL << (t1_i * 4 + b_hi + 1)))) ? sc[mb][7] * qk_scale_log2 : kNegInf;
 
           const float nm0 = fmaxf(rmax[mb * 2], rmax8(fmaxf(fmaxf(s00, s01), fmaxf(s04, s05))));
           const float nm1 = fmaxf(rmax[mb * 2 + 1], rmax8(fmaxf(fmaxf(s10, s11), fmaxf(s14, s15))));
-          const float w00 = (s00 > kNegInf * 0.5f) ? __expf(fmaxf(s00 - nm0, -80.f)) : 0.f;
-          const float w01 = (s01 > kNegInf * 0.5f) ? __expf(fmaxf(s01 - nm0, -80.f)) : 0.f;
-          const float w04 = (s04 > kNegInf * 0.5f) ? __expf(fmaxf(s04 - nm0, -80.f)) : 0.f;
-          const float w05 = (s05 > kNegInf * 0.5f) ? __expf(fmaxf(s05 - nm0, -80.f)) : 0.f;
-          const float w10 = (s10 > kNegInf * 0.5f) ? __expf(fmaxf(s10 - nm1, -80.f)) : 0.f;
-          const float w11 = (s11 > kNegInf * 0.5f) ? __expf(fmaxf(s11 - nm1, -80.f)) : 0.f;
-          const float w14 = (s14 > kNegInf * 0.5f) ? __expf(fmaxf(s14 - nm1, -80.f)) : 0.f;
-          const float w15 = (s15 > kNegInf * 0.5f) ? __expf(fmaxf(s15 - nm1, -80.f)) : 0.f;
+          const float w00 = (s00 > kNegInf * 0.5f) ? exp2f(s00 - nm0) : 0.f;
+          const float w01 = (s01 > kNegInf * 0.5f) ? exp2f(s01 - nm0) : 0.f;
+          const float w04 = (s04 > kNegInf * 0.5f) ? exp2f(s04 - nm0) : 0.f;
+          const float w05 = (s05 > kNegInf * 0.5f) ? exp2f(s05 - nm0) : 0.f;
+          const float w10 = (s10 > kNegInf * 0.5f) ? exp2f(s10 - nm1) : 0.f;
+          const float w11 = (s11 > kNegInf * 0.5f) ? exp2f(s11 - nm1) : 0.f;
+          const float w14 = (s14 > kNegInf * 0.5f) ? exp2f(s14 - nm1) : 0.f;
+          const float w15 = (s15 > kNegInf * 0.5f) ? exp2f(s15 - nm1) : 0.f;
           const float ts0 = rsum8((w00 + w01) + (w04 + w05));
           const float ts1 = rsum8((w10 + w11) + (w14 + w15));
 
@@ -826,7 +876,7 @@ grouped_sparse_page4_hmma_g12_h4_kernel(
 
           float ed0 = 1.f, ed1 = 1.f;
           if (ts0 > 0.f) {
-            ed0 = __expf(fmaxf(rmax[mb * 2] - nm0, -80.f));
+            ed0 = exp2f(rmax[mb * 2] - nm0);
             rsum[mb * 2] = rsum[mb * 2] * ed0 + ts0;
             rmax[mb * 2] = nm0;
 #pragma unroll
@@ -836,7 +886,7 @@ grouped_sparse_page4_hmma_g12_h4_kernel(
             }
           }
           if (ts1 > 0.f) {
-            ed1 = __expf(fmaxf(rmax[mb * 2 + 1] - nm1, -80.f));
+            ed1 = exp2f(rmax[mb * 2 + 1] - nm1);
             rsum[mb * 2 + 1] = rsum[mb * 2 + 1] * ed1 + ts1;
             rmax[mb * 2 + 1] = nm1;
 #pragma unroll
@@ -923,10 +973,11 @@ grouped_sparse_page4_hmma_g12_h4_kernel(
       scratch.pf.inv[lr1] = inv[1];
       scratch.pf.inv[8 + lr0] = inv[2];
       scratch.pf.inv[8 + lr1] = inv[3];
-      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + lr0] = rsum[0] > 0.f ? rmax[0] + logf(rsum[0]) : kNegInf;
-      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + lr1] = rsum[1] > 0.f ? rmax[1] + logf(rsum[1]) : kNegInf;
-      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + 8 + lr0] = rsum[2] > 0.f ? rmax[2] + logf(rsum[2]) : kNegInf;
-      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + 8 + lr1] = rsum[3] > 0.f ? rmax[3] + logf(rsum[3]) : kNegInf;
+      constexpr float kLn2 = 0.6931471805599453f;
+      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + lr0] = rsum[0] > 0.f ? rmax[0] * kLn2 + logf(rsum[0]) : kNegInf;
+      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + lr1] = rsum[1] > 0.f ? rmax[1] * kLn2 + logf(rsum[1]) : kNegInf;
+      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + 8 + lr0] = rsum[2] > 0.f ? rmax[2] * kLn2 + logf(rsum[2]) : kNegInf;
+      lse[static_cast<int64_t>(g) * kRows + m_tile * 16 + 8 + lr1] = rsum[3] > 0.f ? rmax[3] * kLn2 + logf(rsum[3]) : kNegInf;
     }
     pair_barrier(m_tile);
   } else {

@@ -328,7 +328,7 @@ def sm70_shared_down_gate_add_inplace(
         or x.dtype != torch.float16
         or w_gate.dtype != torch.float16
         or final_out.ndim != 2
-        or not (1 <= final_out.shape[0] <= 4)
+        or not (1 <= final_out.shape[0] <= 64)
         or (final_out.shape[1] % 32 != 0)
         or shared_inter.shape[1] not in (128, 160, 256, 320, 512)
         or not final_out.is_contiguous()

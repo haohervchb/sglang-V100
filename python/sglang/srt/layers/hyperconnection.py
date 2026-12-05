@@ -359,7 +359,7 @@ class GatedResidual(HyperConnectionBase):
         old_wd.data = torch.empty(0, device="cpu")
         old_wu.data = torch.empty(0, device="cpu")
 
-    def mix(self, hyper_input: torch.Tensor, normed_input: torch.Tensor | None = None):
+    def mix(self, hyper_input: torch.Tensor, normed_input: torch.Tensor | None = None, all_gather_sp: bool = False):
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
@@ -482,13 +482,36 @@ class GatedResidual(HyperConnectionBase):
                 self.hidden_size,
             ).to(self.params_dtype)
         else:
-            mixed_input = self._mix_compute(
-                hyper_input_normed,
-                w_down_w,
-                w_up_w,
-                self.hc_count,
-                self.hidden_size,
-            ).to(self.params_dtype)
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if all_gather_sp and _nv2.can_hc_sig_mul_mean_all_gather(
+                hyper_input_normed, self.hc_count, self.hidden_size
+            ):
+                _down = F.silu(
+                    F.linear(hyper_input_normed, w_down_w).mul_(1.0 / self.hc_count)
+                )
+                _up = F.linear(_down, w_up_w)
+                mixed_input = _nv2.hc_sig_mul_mean_all_gather_f16(
+                    _up, hyper_input_normed, self.hidden_size
+                ).to(self.params_dtype)
+            elif _nv2.can_hc_sig_mul_mean(
+                hyper_input_normed, hyper_input_normed, self.hc_count, self.hidden_size
+            ):
+                _down = F.silu(
+                    F.linear(hyper_input_normed, w_down_w).mul_(1.0 / self.hc_count)
+                )
+                _up = F.linear(_down, w_up_w)
+                mixed_input = _nv2.hc_sig_mul_mean_f16(
+                    _up, hyper_input_normed, self.hidden_size
+                ).to(self.params_dtype)
+            else:
+                mixed_input = self._mix_compute(
+                    hyper_input_normed,
+                    w_down_w,
+                    w_up_w,
+                    self.hc_count,
+                    self.hidden_size,
+                ).to(self.params_dtype)
         if _hc_weight_slot >= 0:
             from sglang.jit_kernel import sm70_nv2_p2p as nv2
 
@@ -502,6 +525,29 @@ class GatedResidual(HyperConnectionBase):
 
         if supported(self, block_output, residuals, next_norm):
             return combine_norm(self, block_output, residuals, next_norm)
+        if (
+            len(residuals) == 2
+            and getattr(next_norm, "group_size", None) == self.hidden_size
+        ):
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if _nv2.can_hc_combine_norm_large_m(
+                block_output,
+                residuals[0],
+                residuals[1],
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                self.hc_count,
+                self.hidden_size,
+            ):
+                return _nv2.hc_combine_norm_large_m_f16(
+                    block_output,
+                    residuals[0],
+                    residuals[1],
+                    self.block_inject_weight.weight,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                )
         return None
 
     def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:

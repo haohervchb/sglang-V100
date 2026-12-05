@@ -396,6 +396,53 @@ class DFlashMLP(nn.Module):
         return x
 
 
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _dflash_grouped_conv_taps2_kernel(
+    x_ptr,
+    delta_ptr,
+    base_ptr,
+    out_ptr,
+    stride_xn,
+    stride_dn,
+    stride_dt,
+    stride_dg,
+    num_tokens,
+    block_size,
+    HIDDEN_SIZE: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    n = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = (n < num_tokens) & (c < HIDDEN_SIZE)
+    g = c // GROUP_SIZE
+
+    x0 = tl.load(x_ptr + n * stride_xn + c, mask=mask, other=0.0).to(tl.float32)
+    b0 = tl.load(base_ptr + c, mask=mask, other=0.0).to(tl.float32)
+    d0 = tl.load(delta_ptr + n * stride_dn + g * stride_dg, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    acc = (b0 + d0) * x0
+
+    if (n % block_size) >= 1:
+        x1 = tl.load(x_ptr + (n - 1) * stride_xn + c, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        b1 = tl.load(base_ptr + HIDDEN_SIZE + c, mask=mask, other=0.0).to(tl.float32)
+        d1 = tl.load(
+            delta_ptr + n * stride_dn + stride_dt + g * stride_dg,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        acc = acc + (b1 + d1) * x1
+
+    tl.store(out_ptr + n * HIDDEN_SIZE + c, acc, mask=mask)
+
+
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
 def _grouped_conv(
     hidden_states: torch.Tensor,
@@ -449,6 +496,39 @@ class DFlashGroupedConv(nn.Module):
     def _convolve(
         self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
     ) -> torch.Tensor:
+        if (
+            self.taps == 2
+            and not _is_npu
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and delta.ndim == 3
+            and hidden_states.stride(-1) == 1
+        ):
+            num_tokens, hidden_size = hidden_states.shape
+            out = torch.empty_like(hidden_states)
+            if num_tokens:
+                base = self.base_kernel[side]
+                if not base.is_contiguous():
+                    base = base.contiguous()
+                block_c = 256
+                grid = (num_tokens, triton.cdiv(hidden_size, block_c))
+                _dflash_grouped_conv_taps2_kernel[grid](
+                    hidden_states,
+                    delta,
+                    base,
+                    out,
+                    hidden_states.stride(0),
+                    delta.stride(0),
+                    delta.stride(1),
+                    delta.stride(2),
+                    num_tokens,
+                    self.block_size,
+                    HIDDEN_SIZE=hidden_size,
+                    GROUP_SIZE=self.group_size,
+                    BLOCK_C=block_c,
+                    num_warps=4,
+                )
+            return out
         # Preserve these model constants when torch.compile traces dynamic batch size.
         torch._dynamo.mark_static(hidden_states, 1)
         torch._dynamo.mark_static(delta, 1)
@@ -689,6 +769,45 @@ class DFlashDraftModel(nn.Module):
                 if _nv2.can_all_gather(out, out_loc):
                     _nv2.all_gather_f16(out, out_loc)
                     return out
+        if (
+            1 <= m <= 512
+            and self.fc.bias is None
+            and (expected % 4 == 0)
+            and target_hidden.is_cuda
+            and target_hidden.dtype == torch.float16
+            and self.fc.weight.dtype == torch.float16
+            and get_tensor_model_parallel_world_size() == 4
+        ):
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if _nv2.is_initialized():
+                tp_rank = get_tensor_model_parallel_rank()
+                k_loc = expected // 4
+                w_full = self.fc.weight
+                w_shard = getattr(self, "_sm70_fc_k_shard", None)
+                if (
+                    w_shard is None
+                    or getattr(self, "_sm70_fc_k_shard_ptr", 0) != w_full.data_ptr()
+                    or getattr(self, "_sm70_fc_k_shard_ver", -1) != w_full._version
+                ):
+                    if not torch.cuda.is_current_stream_capturing():
+                        w_shard = w_full[
+                            :, tp_rank * k_loc : (tp_rank + 1) * k_loc
+                        ].contiguous()
+                        self._sm70_fc_k_shard = w_shard
+                        self._sm70_fc_k_shard_ptr = w_full.data_ptr()
+                        self._sm70_fc_k_shard_ver = w_full._version
+                    else:
+                        w_shard = None
+                if w_shard is not None:
+                    x_loc = target_hidden[
+                        :, tp_rank * k_loc : (tp_rank + 1) * k_loc
+                    ].contiguous()
+                    partial = _sm70_fast_linear(x_loc, w_shard, None)
+                    if _nv2.can_push_ar(partial):
+                        return self.hidden_norm(_nv2.push_ar_f16(partial))
+                    if _nv2.can_all_reduce_2shot(partial):
+                        return self.hidden_norm(_nv2.all_reduce_2shot_f16(partial))
         return self.hidden_norm(_sm70_fast_linear(target_hidden, self.fc.weight, self.fc.bias))
 
     @torch.no_grad()

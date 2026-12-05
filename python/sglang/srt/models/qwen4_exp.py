@@ -94,13 +94,14 @@ def _get_processed_token_count(
 class _PLEBatch(msgspec.Struct, frozen=True):
     mode: ForwardMode
     use_decode_fast_path: bool
+    use_verify_fast_path: bool
     physical_tokens: int
     processed_tokens: int
-    lengths: torch.Tensor
+    lengths: Optional[torch.Tensor]
     row_width: int
-    req_indices: torch.Tensor
-    token_offsets: torch.Tensor
-    valid_tokens: torch.Tensor
+    req_indices: Optional[torch.Tensor]
+    token_offsets: Optional[torch.Tensor]
+    valid_tokens: Optional[torch.Tensor]
     state_indices: torch.Tensor
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
@@ -130,8 +131,14 @@ def _prepare_ple_batch(
     get_req_to_token_pool().ple_window_cache = None
     if mode.is_idle():
         return None
-    use_decode_fast_path = (
-        envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get() and mode.is_decode()
+    ple_fusion_enabled = bool(envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get())
+    use_decode_fast_path = ple_fusion_enabled and mode.is_decode()
+    has_ragged_verify_lens = (
+        forward_batch.forward_mode.is_target_verify()
+        and forward_batch.extend_seq_lens is not None
+    )
+    use_verify_fast_path = (
+        ple_fusion_enabled and mode.is_target_verify() and not has_ragged_verify_lens
     )
 
     if input_ids.dim() > 1:
@@ -139,9 +146,13 @@ def _prepare_ple_batch(
     physical_tokens = input_ids.shape[0]
     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
     tokens = input_ids[:processed_tokens]
-    positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
 
-    if mode.is_target_verify():
+    lengths: Optional[torch.Tensor] = None
+    req_indices: Optional[torch.Tensor] = None
+    token_offsets: Optional[torch.Tensor] = None
+    valid_tokens: Optional[torch.Tensor] = None
+
+    if use_verify_fast_path:
         assert forward_batch.spec_info is not None
         row_width = int(forward_batch.spec_info.draft_token_num)
         if row_width <= 0 or processed_tokens % row_width != 0:
@@ -150,61 +161,75 @@ def _prepare_ple_batch(
                 f"{processed_tokens=} {row_width=}"
             )
         sequence_count = processed_tokens // row_width
-        # Eager verify can carry a valid length smaller than its fixed row
-        # stride.  Ignore the synthetic one-token lengths created when DP
-        # attention temporarily rewrites verify as EXTEND.
-        lengths = (
-            forward_batch.extend_seq_lens[:sequence_count].long()
-            if forward_batch.forward_mode.is_target_verify()
-            and forward_batch.extend_seq_lens is not None
-            else torch.full(
-                (sequence_count,),
-                row_width,
-                dtype=torch.long,
-                device=tokens.device,
-            )
-        )
-        if lengths.shape[0] != sequence_count:
-            raise RuntimeError(
-                "target verify length metadata does not match its fixed rows: "
-                f"{lengths.shape[0]=} {sequence_count=}"
-            )
-        req_indices = torch.div(positions, row_width, rounding_mode="floor")
-        token_offsets = positions - req_indices * row_width
-    elif mode.is_decode():
-        lengths = torch.ones(processed_tokens, dtype=torch.long, device=tokens.device)
-        row_width = 1
-        req_indices = positions
-        token_offsets = torch.zeros_like(positions)
     else:
-        if forward_batch.extend_seq_lens is None:
-            raise RuntimeError(f"PLE requires sequence lengths in {mode!r}")
-        lengths = forward_batch.extend_seq_lens.long()
-        extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
-        row_width = (
-            max(extend_seq_lens_cpu, default=0)
-            if extend_seq_lens_cpu is not None
-            else processed_tokens
+        positions = torch.arange(
+            processed_tokens, device=tokens.device, dtype=torch.long
         )
-        query_start_loc = torch.cat(
-            [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
-        )
-        sequence_count = lengths.shape[0]
-        req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
-        if processed_tokens:
-            req_indices = req_indices.clamp(min=0, max=sequence_count - 1)
-        token_offsets = positions - query_start_loc.index_select(0, req_indices)
+        if mode.is_target_verify():
+            assert forward_batch.spec_info is not None
+            row_width = int(forward_batch.spec_info.draft_token_num)
+            if row_width <= 0 or processed_tokens % row_width != 0:
+                raise RuntimeError(
+                    "target verify rows must contain complete draft strides: "
+                    f"{processed_tokens=} {row_width=}"
+                )
+            sequence_count = processed_tokens // row_width
+            # Eager verify can carry a valid length smaller than its fixed row
+            # stride.  Ignore the synthetic one-token lengths created when DP
+            # attention temporarily rewrites verify as EXTEND.
+            lengths = (
+                forward_batch.extend_seq_lens[:sequence_count].long()
+                if has_ragged_verify_lens
+                else torch.full(
+                    (sequence_count,),
+                    row_width,
+                    dtype=torch.long,
+                    device=tokens.device,
+                )
+            )
+            if lengths.shape[0] != sequence_count:
+                raise RuntimeError(
+                    "target verify length metadata does not match its fixed rows: "
+                    f"{lengths.shape[0]=} {sequence_count=}"
+                )
+            req_indices = torch.div(positions, row_width, rounding_mode="floor")
+            token_offsets = positions - req_indices * row_width
+        elif mode.is_decode():
+            lengths = torch.ones(
+                processed_tokens, dtype=torch.long, device=tokens.device
+            )
+            row_width = 1
+            req_indices = positions
+            token_offsets = torch.zeros_like(positions)
+        else:
+            if forward_batch.extend_seq_lens is None:
+                raise RuntimeError(f"PLE requires sequence lengths in {mode!r}")
+            lengths = forward_batch.extend_seq_lens.long()
+            extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
+            row_width = (
+                max(extend_seq_lens_cpu, default=0)
+                if extend_seq_lens_cpu is not None
+                else processed_tokens
+            )
+            query_start_loc = torch.cat(
+                [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
+            )
+            sequence_count = lengths.shape[0]
+            req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
+            if processed_tokens:
+                req_indices = req_indices.clamp(min=0, max=sequence_count - 1)
+            token_offsets = positions - query_start_loc.index_select(0, req_indices)
 
-    sequence_count = lengths.shape[0]
-    if use_decode_fast_path:
-        # Decode has one real token position per row.  Retain explicit tensors for
-        # the common PLE batch contract without launching an index-select solely
-        # to prove that every token offset (zero) is below every length (one).
-        valid_tokens = torch.ones(
-            processed_tokens, dtype=torch.bool, device=tokens.device
-        )
-    else:
-        valid_tokens = token_offsets < lengths.index_select(0, req_indices)
+        sequence_count = lengths.shape[0]
+        if use_decode_fast_path:
+            # Decode has one real token position per row.  Retain explicit tensors for
+            # the common PLE batch contract without launching an index-select solely
+            # to prove that every token offset (zero) is below every length (one).
+            valid_tokens = torch.ones(
+                processed_tokens, dtype=torch.bool, device=tokens.device
+            )
+        else:
+            valid_tokens = token_offsets < lengths.index_select(0, req_indices)
 
     state_indices = (
         get_req_to_token_pool()
@@ -222,7 +247,19 @@ def _prepare_ple_batch(
                 state_indices,
                 torch.zeros_like(state_indices),
             )
+    elif use_verify_fast_path:
+        if out_cache_loc is not None:
+            valid = (
+                out_cache_loc[:processed_tokens]
+                .reshape(sequence_count, row_width)
+                .ne(0)
+                .any(dim=1)
+            )
+            state_indices = torch.where(
+                valid, state_indices, torch.zeros_like(state_indices)
+            )
     else:
+        assert lengths is not None
         valid = lengths.ne(0)
         if out_cache_loc is not None and mode.is_decode():
             valid = valid & out_cache_loc[:sequence_count].ne(0)
@@ -242,9 +279,14 @@ def _prepare_ple_batch(
             # true.  The view is exactly the tensor the fill/where/index-put chain
             # would materialize.
             padded = tokens.unsqueeze(1)
+        elif use_verify_fast_path:
+            # Uniform target_verify: every row has exact width row_width and all
+            # tokens are valid.
+            padded = tokens.reshape(sequence_count, row_width)
         else:
             padded = tokens.new_full((sequence_count, row_width), ngram_eos_token_id)
             if processed_tokens:
+                assert req_indices is not None and token_offsets is not None and valid_tokens is not None
                 padded[req_indices, token_offsets] = torch.where(
                     valid_tokens,
                     tokens,
@@ -261,6 +303,7 @@ def _prepare_ple_batch(
     return _PLEBatch(
         mode=mode,
         use_decode_fast_path=use_decode_fast_path,
+        use_verify_fast_path=use_verify_fast_path,
         physical_tokens=physical_tokens,
         processed_tokens=processed_tokens,
         lengths=lengths,
@@ -285,6 +328,10 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     context_len = context.shape[1] - batch.row_width
     if batch.mode.is_target_verify():
         step_contexts = context.unfold(1, context_len, 1)[:, 1:]
+        if batch.use_verify_fast_path:
+            pool.set_ngram_intermediate_context(step_contexts)
+            return
+        assert batch.valid_tokens is not None and batch.lengths is not None
         valid_steps = batch.valid_tokens.reshape(
             batch.lengths.shape[0], batch.row_width
         )
@@ -705,6 +752,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         else:
             if batch.use_decode_fast_path:
                 contexts = batch.ngram_context
+            elif batch.use_verify_fast_path:
+                contexts = (
+                    batch.ngram_context.unfold(1, self.ngram_size, 1)
+                    .reshape(batch.processed_tokens, self.ngram_size)
+                    .contiguous()
+                )
             else:
                 contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
                     batch.req_indices, batch.token_offsets
@@ -722,6 +775,7 @@ def _gather_ple_embedding_from_pinned_kernel(
     weight_ptr,
     ids_ptr,
     output_ptr,
+    num_rows,
     embedding_dim,
     tp_vocab_start,
     tp_vocab_end,
@@ -729,36 +783,44 @@ def _gather_ple_embedding_from_pinned_kernel(
     emit_fp16: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
-    global_idx = tl.load(ids_ptr + row_id)
-    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
-    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    # Persistent grid avoids flooding all 80 SM70 SMs with PCIe-stalled CTAs
+    # during Layer 0 overlap; predicating loads on in_range also drops 75% of
+    # PCIe host reads under TP4 vocab sharding.
+    pid = tl.program_id(0)
+    grid_size = tl.num_programs(0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
     out_dtype = tl.float16 if emit_fp16 else tl.bfloat16
     if is_fp8:
-        # SM70 has no native fp8 support; route the fp8 bytes through Triton's
-        # fp8e4b15 (which is a software decode = E4M3FN value * 2^-8) and undo
-        # the 8-bit bias shift to recover the E4M3FN semantics of the table.
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4b15))
-        values = tl.load(
-            weight_ptr + local_idx * embedding_dim + offsets,
-            mask=mask,
-            other=0.0,
-        ).to(out_dtype)
-        values = values * 256.0
+        w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4b15))
     else:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
-        values = tl.load(
-            weight_ptr + local_idx * embedding_dim + offsets,
+        w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+    for row_id in range(pid, num_rows, grid_size):
+        global_idx = tl.load(ids_ptr + row_id)
+        in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+        local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+        load_mask = mask & in_range
+        if is_fp8:
+            # SM70 has no native fp8 support; route the fp8 bytes through Triton's
+            # fp8e4b15 (which is a software decode = E4M3FN value * 2^-8) and undo
+            # the 8-bit bias shift to recover the E4M3FN semantics of the table.
+            values = tl.load(
+                w_ptr + local_idx * embedding_dim + offsets,
+                mask=load_mask,
+                other=0.0,
+            ).to(out_dtype)
+            values = values * 256.0
+        else:
+            values = tl.load(
+                w_ptr + local_idx * embedding_dim + offsets,
+                mask=load_mask,
+                other=0.0,
+            ).to(out_dtype)
+        tl.store(
+            output_ptr + row_id * embedding_dim + offsets,
+            tl.where(in_range, values, 0.0),
             mask=mask,
-            other=0.0,
-        ).to(out_dtype)
-    tl.store(
-        output_ptr + row_id * embedding_dim + offsets,
-        tl.where(in_range, values, 0.0),
-        mask=mask,
-    )
+        )
 
 
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
@@ -862,17 +924,23 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             output = out
 
         flat_ids = input_ids.reshape(-1).long()
-        if flat_ids.numel():
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
+        num_rows = flat_ids.numel()
+        if num_rows:
+            # Cap CTAs on small decode/verify gathers so concurrent main-stream
+            # Layer 0 kernels retain 72/80 SMs on V100 instead of stalling.
+            max_ctas = 8 if num_rows <= 512 else (32 if num_rows <= 4096 else 48)
+            _gather_ple_embedding_from_pinned_kernel[(min(num_rows, max_ctas),)](
                 self.weight.data_ptr(),
                 flat_ids,
                 output,
+                num_rows,
                 embedding_dim=self.embedding_dim,
                 tp_vocab_start=self.shard_indices.org_vocab_start_index,
                 tp_vocab_end=self.shard_indices.org_vocab_end_index,
                 is_fp8=self.weight.dtype == torch.float8_e4m3fn,
                 emit_fp16=self._emit_dtype == torch.float16,
                 BLOCK_D=self._block_d,
+                num_warps=4,
             )
         return output
 
@@ -1019,6 +1087,62 @@ class Qwen4ExpPLELayer(nn.Module):
                 track_indices, _ = track
                 conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
+
+        if batch.use_verify_fast_path:
+            intermediate_cache = pool.short_conv_layer_intermediate_cache(self.layer_id)
+            from sglang.srt.layers.qwen4_ple import (
+                can_fuse_qwen4_verify_short_conv_silu,
+                fused_qwen4_verify_short_conv_silu,
+            )
+
+            if can_fuse_qwen4_verify_short_conv_silu(
+                conv_state,
+                batch.state_indices,
+                x,
+                self.conv1d.weight,
+                batch.row_width,
+                self.short_conv_dilation,
+                intermediate_cache,
+            ):
+                return fused_qwen4_verify_short_conv_silu(
+                    conv_state=conv_state,
+                    state_indices=batch.state_indices,
+                    x=x,
+                    weight=self.conv1d.weight,
+                    row_width=batch.row_width,
+                    dilation=self.short_conv_dilation,
+                    intermediate_cache=intermediate_cache,
+                    valid_tokens=None,
+                    all_valid=True,
+                )
+            # Unfused fallback for uniform target_verify (e.g., non-standard kernel/dilation)
+            seq_count = batch.state_indices.shape[0]
+            state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
+            padded_seq = x.reshape(seq_count, batch.row_width, self.conv_channels)
+            conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
+            del padded_seq, state
+            conv_output = F.conv1d(
+                conv_input,
+                self.conv1d.weight.to(dtype=x.dtype),
+                bias=None,
+                dilation=self.short_conv_dilation,
+                groups=self.conv_channels,
+            ).transpose(1, 2)
+            if intermediate_cache is not None and self.short_conv_state_len:
+                intermediate_state = (
+                    conv_input.unfold(2, self.short_conv_state_len, 1)[
+                        :, :, 1 : batch.row_width + 1
+                    ]
+                    .permute(0, 2, 1, 3)
+                    .contiguous()
+                )
+                intermediate_cache[:seq_count, : batch.row_width].copy_(
+                    intermediate_state.to(dtype=intermediate_cache.dtype)
+                )
+            del conv_input
+            out = conv_output.reshape(x.shape).contiguous()
+            del conv_output
+            return F.silu(out, inplace=True)
 
         extend_lens_cpu = (
             forward_batch.extend_seq_lens_cpu
@@ -1293,24 +1417,36 @@ class Qwen4ExpPLELayer(nn.Module):
         del key
         query_normed = self._apply_ple_norm(self.norm_query, query)
         del query
-        gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
-        del key_normed, query_normed
-        gate = gate / math.sqrt(hidden_size)
-        fused_gate_value = False
-        if batch.use_decode_fast_path:
+        fused_kq = False
+        if envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get() and token_count <= 16384:
             from sglang.srt.layers.qwen4_ple import (
-                can_fuse_qwen4_gate_value,
-                fused_qwen4_gate_value,
+                can_fuse_qwen4_kq_gate_value,
+                fused_qwen4_kq_gate_value,
             )
 
-            fused_gate_value = can_fuse_qwen4_gate_value(gate, value)
-        if fused_gate_value:
-            gated_value = fused_qwen4_gate_value(gate, value)
+            fused_kq = can_fuse_qwen4_kq_gate_value(key_normed, query_normed, value)
+        if fused_kq:
+            gated_value = fused_qwen4_kq_gate_value(key_normed, query_normed, value)
+            del key_normed, query_normed, value
         else:
-            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-            gate = torch.sigmoid(gate)
-            gated_value = gate * value.unsqueeze(-2)
-        del gate, value
+            gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+            del key_normed, query_normed
+            gate = gate / math.sqrt(hidden_size)
+            fused_gate_value = False
+            if batch.use_decode_fast_path or batch.use_verify_fast_path:
+                from sglang.srt.layers.qwen4_ple import (
+                    can_fuse_qwen4_gate_value,
+                    fused_qwen4_gate_value,
+                )
+
+                fused_gate_value = can_fuse_qwen4_gate_value(gate, value)
+            if fused_gate_value:
+                gated_value = fused_qwen4_gate_value(gate, value)
+            else:
+                gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+                gate = torch.sigmoid(gate)
+                gated_value = gate * value.unsqueeze(-2)
+            del gate, value
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
@@ -1323,7 +1459,8 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value.add_(conv_output)
         del conv_output
         output = gated_value
-        if not batch.use_decode_fast_path:
+        if not (batch.use_decode_fast_path or batch.use_verify_fast_path):
+            assert batch.valid_tokens is not None
             output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
         return _pad_token_rows(output, batch.physical_tokens)
 
@@ -1439,8 +1576,15 @@ class Qwen4ExpLayerExtensionMixin:
                 rank * t_local : (rank + 1) * t_local
             ].contiguous()
 
-        hidden_states, residual = self.attn_hyper_connection.mix(hidden_states)
-        if sp_hc_active:
+        _pre_normed = (
+            residual
+            if (residual is not None and not sp_hc_enter and self.ple is None)
+            else None
+        )
+        hidden_states, residual = self.attn_hyper_connection.mix(
+            hidden_states, normed_input=_pre_normed, all_gather_sp=sp_hc_active
+        )
+        if sp_hc_active and hidden_states.shape[0] == residual[0].shape[0]:
             tp_group = get_tp_group()
             gathered = torch.empty(
                 (hidden_states.shape[0] * tp_group.world_size, hidden_states.shape[-1]),
@@ -1493,13 +1637,15 @@ class Qwen4ExpLayerExtensionMixin:
         )
         if combined is None:
             hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)
-            hidden_states, residual = self.mlp_hyper_connection.mix(hidden_states)
+            hidden_states, residual = self.mlp_hyper_connection.mix(
+                hidden_states, all_gather_sp=sp_hc_active
+            )
         else:
             hidden_states, normalized = combined
             hidden_states, residual = self.mlp_hyper_connection.mix(
-                hidden_states, normed_input=normalized
+                hidden_states, normed_input=normalized, all_gather_sp=sp_hc_active
             )
-        if sp_hc_active:
+        if sp_hc_active and hidden_states.shape[0] == residual[0].shape[0]:
             tp_group = get_tp_group()
             gathered = torch.empty(
                 (hidden_states.shape[0] * tp_group.world_size, hidden_states.shape[-1]),
@@ -1617,6 +1763,7 @@ class Qwen4ExpLayerExtensionMixin:
         *,
         branch_hc_active: bool = False,
         branch_hc_next_gamma_r: Optional[torch.Tensor] = None,
+        sp_hc_next_norm=None,
     ):
         if branch_hc_active:
             from sglang.jit_kernel import sm70_nv2_p2p as nv2
@@ -1629,6 +1776,12 @@ class Qwen4ExpLayerExtensionMixin:
                 branch_hc_next_gamma_r,
                 self.mlp_hyper_connection.hc_norm.variance_epsilon,
             )
+        if sp_hc_next_norm is not None:
+            combined = self.mlp_hyper_connection.combine_and_norm(
+                hidden_states, residual, sp_hc_next_norm
+            )
+            if combined is not None:
+                return combined
         hidden_states = self.mlp_hyper_connection.combine(hidden_states, residual)
         return hidden_states, None
 
@@ -1704,6 +1857,7 @@ class Qwen4ExpLinearDecoderLayer(
             forward_batch,
             branch_hc_active=branch_hc_active,
             branch_hc_next_gamma_r=kwargs.get("branch_hc_next_gamma_r"),
+            sp_hc_next_norm=kwargs.get("sp_hc_next_norm"),
         )
 
 
@@ -2068,6 +2222,7 @@ class Qwen4ExpAttentionDecoderLayer(
             forward_batch,
             branch_hc_active=branch_hc_active,
             branch_hc_next_gamma_r=kwargs.get("branch_hc_next_gamma_r"),
+            sp_hc_next_norm=kwargs.get("sp_hc_next_norm"),
         )
 
 
@@ -2232,6 +2387,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                         sp_next_idx = getattr(
                             self.hyper_connection_mixer, "_sm70_branch_arena_idx", -1
                         )
+                sp_next_norm = None
+                if (
+                    not b_active
+                    and i + 1 < self.end_layer
+                    and self.layers[i + 1].ple is None
+                    and (not use_sp_hc or i >= sp_enter)
+                ):
+                    sp_next_norm = self.layers[i + 1].attn_hyper_connection.hc_norm
                 with get_global_expert_distribution_recorder().with_current_layer(i):
                     hidden_states, residual = layer(
                         positions=positions,
@@ -2242,6 +2405,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                         sp_hc_enter=(use_sp_hc and i == sp_enter),
                         sp_hc_active=(use_sp_hc and i >= sp_enter),
                         sp_hc_next_arena_idx=sp_next_idx,
+                        sp_hc_next_norm=sp_next_norm,
                         branch_hc_enter=(use_branch_hc and i == sp_enter),
                         branch_hc_active=b_active,
                         branch_hc_next_gamma_r=b_next_gamma,

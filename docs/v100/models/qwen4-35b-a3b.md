@@ -20,8 +20,9 @@ both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
 - **`.v100w` instant warm startup DEFAULT ON:** streams pre-sharded FP8 target
   weights in **`3.97–4.08 s` (`3.41–3.50 GiB/s`)** and DFlash2 draft weights in
   **`0.73–0.76 s`**.
-- **DFlash2-8 + Reasoning + Tool Calling + Multimodal Vision DEFAULT ON:**
-  `RadixArk/Qwen4-35B-A3B-Dflash2` (block-8), `--reasoning-parser qwen4`,
+- **DFlash2-4 + Reasoning + Tool Calling + Multimodal Vision DEFAULT ON:**
+  `RadixArk/Qwen4-35B-A3B-Dflash2` (`DFLASH_BLOCK_SIZE=4` default; set
+  `DFLASH_BLOCK_SIZE=8` for pure greedy math), `--reasoning-parser qwen4`,
   `--tool-call-parser qwen4`, and `--enable-multimodal --mm-attention-backend fa2_v100`
   are all active out of the box.
 - **Automatic HuggingFace Hub download:** if target or draft weights are not
@@ -30,11 +31,15 @@ both **SXM2 NVLink** and **PCIe** — with zero-config repo-free Docker startup:
 - **Port number as CLI input:** pass `--port PORT`, `-p PORT`, or a positional
   port (`bash qwen4_35b.sh 8085` or `serve-qwen4 --port 8085`).
 
-> **Why FP8 + DFlash2-8 is the default:** On 4× V100 32 GB NVLink,
-> `Qwen4-35B-A3B-FP8` with `RadixArk/Qwen4-35B-A3B-Dflash2` uses **42% less
-> VRAM** (`10.84 GB/GPU` vs `18.31 GB/GPU`), provides **2.06× larger GPU KV
-> cache** (`1.04M` vs `492K` tokens), and decodes **11–26% faster** across
-> C1–C16 than BF16+DFlash2 with 100% tool-calling, math, and vision accuracy.
+> **Why FP8 + DFlash2-4 is the default:** On 4× V100 32 GB NVLink,
+> `Qwen4-35B-A3B-FP8` with `RadixArk/Qwen4-35B-A3B-Dflash2` (`DFLASH_BLOCK_SIZE=4`)
+> uses **42% less VRAM** (`10.48 GB/GPU` vs `18.31 GB/GPU`), provides **2.12×
+> larger GPU KV cache** (`1.04M` vs `492K` tokens), and decisively beats
+> non-speculative decoding across **every** workload — Math (`297–308` vs `150–154 tok/s`),
+> Code (`208–239` vs `155 tok/s`), Prose (`184–199` vs `150–155 tok/s`), 52.5K–103K
+> long context (`191–221` vs `145 tok/s`), default non-greedy sampling (`T=1.0, top_k=20, top_p=0.95`),
+> and C4/C8/C16 concurrency (`616` / `1,030` / `1,671 tok/s` stream). Pass
+> `DFLASH_BLOCK_SIZE=8` if you only run pure greedy math.
 
 ---
 
@@ -73,7 +78,7 @@ PCIe profiles were verified with `QWEN4_INTERCONNECT=pcie` and
 (`get_weather(Sydney)`), chain-of-thought math (`37 * 43 = 1591`), and
 multimodal image understanding (`Red`).
 
-### 1. 4× V100 32 GB NVLink (TP4) — FP8 vs BF16, DFlash2-8 vs Target-only vs MTP-3/4
+### 1. 4× V100 32 GB NVLink (TP4) — FP8 vs BF16, DFlash2-4 (Default) vs Target-only vs MTP-3/4
 
 - **Math (C1):** end-to-end client throughput with `qwen4` thinking enabled (`temperature=0`, ~340–360 tokens).
 - **Code / Essay (C1–C16):** client end-to-end aggregate throughput with steady CUDA-graph server throughput in parentheses.
@@ -81,11 +86,30 @@ multimodal image understanding (`Red`).
 
 | Checkpoint & Mode | VRAM/GPU | GPU KV Tokens | Accuracy (Tool / Math / Vision) | Prefill (8K / 25.6K / 64K) | C1 Math Wall (`AL`) | C1 Code / Essay (e2e / steady) | C4 (e2e / steady) | C8 (e2e / steady) | C16 (e2e / steady) |
 | --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B-FP8` + DFlash2-8** *(default)* | **10.48 GB** | **1,043,136** *(+1.56M RAM)* | **3/3 / PASS / PASS** | **`13.1K / 13.8K / 14.3K`** E2E (`15.0K` 8K chunks; `13.9K` @ 144K) | **337.8 tok/s** E2E (**333.9** steady; 313.4 reasoning) | Code **218.9 (218.1)**; Prose **141.9**; 8.5K **149.0**; Non-greedy **143.0** | Mixed **502.5 wall (731.0 stream, 179.3/req)** | Mixed **842.7 wall (1,179.9 stream, 1,166 peak; 729.2 continuous)** | Mixed **1,182.6 wall (1,698.1 stream, 1,554 peak)** |
-| **`Qwen4-35B-A3B-FP8` Target-only** | **9.57 GB** | **1,667,616** *(+1.95M RAM)* | **3/3 / PASS / PASS** | **`12.7K / 13.9K / 14.4K`** E2E (`15.0K` 8K chunks; `14.0K` @ 153K) | **149.0 tok/s** (`1.00`) | **149.1** Code/Prose (**148.0** 4-dom avg; **145.6** non-greedy) | **402.7 wall (468.3 steady)** *(C3 pad: 351.5)* | **671.7 wall (713.6 steady / 737.8 peak; 670.3 cont.)** | **1,059.0 wall (1,131.7 steady / 1,165.5 peak)** |
+| **`Qwen4-35B-A3B-FP8` + DFlash2-4** *(default)* | **10.48 GB** | **1,041,392** *(+1.56M RAM)* | **PASS / PASS / PASS** | **`15,037 tok/s`** 8K chunks (**`13.6K`** E2E @ 52.5K; **`13.8K`** E2E @ 103K; **`209.9K`** HiCache hit) | **297.3 tok/s** greedy / **307.8** non-greedy *(318–362 peak; `B8`: 370+ math)* | Code **239.0** *(208.4 NG)*; Prose **198.5** *(184.3 NG)*; 52.5K **220.8** *(191.3 NG)*; 103K **195.8** | Mixed **359.7–454.2 wall (586.3–616.1 stream, 708 peak)** | Mixed **700.4–773.0 wall (1,028–1,030 stream, 1,152 peak)** | Mixed **1,048–1,141 wall (1,564–1,671 stream, 1,633 steady)** |
+| **`Qwen4-35B-A3B-FP8` Target-only** | **9.57 GB** | **1,667,616** *(+1.95M RAM)* | **3/3 / PASS / PASS** | **`15.0K`** 8K chunks (**`13.4K`** E2E @ 52.5K; **`14.0K`** @ 153K) | **154.4 tok/s** greedy / **149.7** non-greedy (`1.00`) | Code **154.7**; Prose **154.5** *(149.6 NG)*; 52.5K **144.9** | **438.8 wall (502.5 stream / 515 steady)** | **659.0–690.7 wall (770–790 stream / 800 steady)** | **1,059.0 wall (1,131.7 steady / 1,165.5 peak)** |
 | `Qwen4-35B-A3B` (BF16) + DFlash2-8 | 18.31 GB | 492,496 | **5/5 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | **268.8 tok/s** (`5.53`) | Code 156.5 (215.9); Essay 102.3 | Code 378.1 (420.6); Essay 244.4 (297.9) | Code 579.7 (695.4); Essay 428.6 (467.0) | Code 852.8 (956.8); Essay 596.7 (702.3) |
 | `Qwen4-35B-A3B` (BF16) Target-only | 17.56 GB | 841,664 | **3/3 / PASS / PASS** | `11.8K / 12.9K / 12.9K` | 109.2 tok/s (`1.00`) | 121.2 (**139.6** steady) | 283.4 (388.4 steady) | 488.0 (609.2 steady) | 649.1 (860.7 steady) |
 | `Qwen4-35B-A3B` (BF16) MTP-3/4 | ~18.0 GB | ~790K | **3/3 / PASS / PASS** | — | **214.0 tok/s** (`3.12`) | Essay 138.8 steady | 354.9 steady | 646.6 steady | 1,018.8 steady |
+
+
+#### Repo-Free Head-to-Head: DFlash2-4 (Default) vs Non-Spec (`QWEN4_SPEC=none`, `v5.7`)
+
+Measured directly from the repo-free `geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.7`
+Docker image (zero repo bind-mounts) across greedy (`temperature=0`) and default
+non-greedy sampling (`temperature=1.0, top_k=20, top_p=0.95`):
+
+| Workload (`4× V100 32 GB NVLink`) | Target-Only (`QWEN4_SPEC=none`) | **DFlash2-4 Default (`v5.7`)** | Speedup |
+| --- | ---: | ---: | ---: |
+| **C1 Math** (Greedy / Non-Greedy) | `154.4` / `149.7 tok/s` | **`297.3` / `307.8 tok/s`** *(318–362 peak)* | **`1.93×` / `2.06×`** |
+| **C1 Code** (Greedy / Non-Greedy) | `154.7` / `~149.7 tok/s` | **`239.0` / `208.4 tok/s`** *(294 peak)* | **`1.54×` / `1.39×`** |
+| **C1 Prose** (Greedy / Non-Greedy) | `154.5` / `149.6 tok/s` | **`198.5` / `184.3 tok/s`** *(203–216 peak)* | **`1.28×` / `1.23×`** |
+| **C1 52.5K Long Context** (Greedy / Non-Greedy) | `144.9 tok/s` | **`220.8` / `191.3 tok/s`** | **`1.52×` / `1.32×`** |
+| **C1 103.3K Long Context** (Greedy) | — | **`195.8 tok/s`** *(221 steady; 7.48 s TTFT)* | **`1.35×+`** |
+| **C4 Mixed** (Stream Greedy / Non-Greedy) | `502.5` / `485.6 tok/s` | **`586.3` / `616.1 tok/s`** *(708 peak)* | **`1.17×` / `1.27×`** |
+| **C8 Mixed** (Stream Greedy / Non-Greedy) | `790.1` / `770.4 tok/s` | **`1,029.6` / `1,028.3 tok/s`** *(1,152 peak)* | **`1.30×` / `1.33×`** |
+| **C16 Mixed** (Stream Greedy / Non-Greedy) | — | **`1,671.0` / `1,564.4 tok/s`** *(1,633 steady)* | — |
+| **8K Prefill Chunks** (`0–52.5K` / `103K`) | `13,437 tok/s` E2E @ 52.5K | **`15,037 tok/s`** peak (`13.6K–13.8K` E2E; `209.9K` HiCache hit) | **15K target** |
 
 #### Long-Context Decode Scaling (`0.5K–187K`, FP8 + DFlash2-8 + HiCache `write_back`)
 
@@ -154,7 +178,7 @@ Everything happens automatically:
 1. Detects `4×32`, `4×16`, or `2×32` GPUs AND NVLink vs PCIe (`nvidia-smi topo -m`).
 2. Checks `$HF_HOME/hub` (and optional `/models`) and **auto-downloads** `Qwen/Qwen4-35B-A3B-FP8` and `RadixArk/Qwen4-35B-A3B-Dflash2` if not already cached.
 3. Saves `.v100w` rank packs on first boot for **~4 s instant weight loading** on every restart.
-4. Enables **1M context (`1,048,576`)**, **HiCache Host RAM offload**, **DFlash2-8**, **`qwen4` reasoning & tool-call parsers**, and **multimodal vision (`fa2_v100`)** with all **12 SM70 C++/CUDA extensions pre-compiled inside `/opt/sglang-v100-prebuilt`** (zero runtime `nvcc` builds, zero `.cache` permission errors).
+4. Enables **1M context (`1,048,576`)**, **HiCache Host RAM offload**, **DFlash2-4** (`DFLASH_BLOCK_SIZE=8` optional), **`qwen4` reasoning & tool-call parsers**, and **multimodal vision (`fa2_v100`)** with all **12 SM70 C++/CUDA extensions pre-compiled inside `/opt/sglang-v100-prebuilt`** (zero runtime `nvcc` builds, zero `.cache` permission errors).
 
 ### Common Docker Commands & Overrides
 
@@ -168,8 +192,9 @@ bash qwen4_35b.sh logs
 curl --fail http://127.0.0.1:8082/health
 bash qwen4_35b.sh stop
 
-# Switch checkpoint variant (full BF16->FP16) or disable speculative decoding (1.62M GPU KV)
+# Switch checkpoint variant (full BF16->FP16), block-8 pure-math DFlash2, or target-only (1.62M GPU KV)
 bash qwen4_35b.sh recreate --port 8082 --variant bf16
+DFLASH_BLOCK_SIZE=8 bash qwen4_35b.sh recreate --port 8082
 bash qwen4_35b.sh recreate --port 8082 --spec none
 
 # Force a specific profile or disable HiCache
@@ -332,12 +357,17 @@ curl -sS http://127.0.0.1:8082/v1/chat/completions \
      `-25 ms/chunk`), QSA graph metadata active-page early exit (`133 -> ~3 us`),
      CUDA-graph-calibrated `sm70_hmma_gemm` bounds, and lazy W8A16 HMMA DFlash2
      draft `lm_head` (`-97 us/step` @ `M=7`, target weights remain 100% pure FP16)
-     + SP4 `project_target_hidden` + packed NV2 `compute_candidates`.
+     + SP4 `project_target_hidden` (K-sharded TP4 `fc` + `nv2.push_ar_f16`) + packed NV2 `compute_candidates`.
+   - **Volta `hmma.884` Branch-HC `M=4..8` + Distributed Sparse Non-Greedy Sampling + 15K Prefill Fusions:**
+     - Double-buffered `kKTile=512` Volta `hmma.884` Branch-HC `down_gate` & `up_mul` (`kPushCTAs=64`), widened `sm70_shared_down_gate_add_inplace` (`1 <= M <= 64`), restored `__ldcs` in `fp8_hmma_v4b`, specialized 2-warp `qsa_decode_partial_g4_kernel`, `sm70_small_gemm` draft shapes (`M=2, 4`), and high-priority QSA `alt_stream`.
+     - **Tier A Distributed Sparse Top-K + Sparse Chain Speculative Sampling** (`sparse_chain_speculative_sampling_triton`, `5.0 us` vs `333 us` dense scan, with rank-0 NV2-broadcast uniforms for 100% TP4-consistent non-greedy sampling) + **Tier B** `nv2_all_gather_dim1_f16_to_f32` (`51 us` vs `380 us` NCCL).
+     - **PLE & Draft/Verify Fusions:** CTA-capped masked `_gather_ple_embedding_from_pinned_kernel` (`124.9 -> 12.8 us`), fused `fused_qwen4_kq_gate_value` & `fused_qwen4_verify_short_conv_silu` (`460 -> 6.7 us`), native Triton `_dflash_grouped_conv_taps2_kernel` (`2.6 us`, zero `torch.compile` stalls), and single-kernel `_compute_mamba_verify_indices_kernel` (`2.9 us`).
+     - **15,037 tok/s 8K Prefill Fusions:** `int4` vectorized Page4 QSA + `exp2f`, fused `nv2_hc_sig_mul_mean_push_ag_f16` (`367 -> 275 us`, bit-exact), `hc_combine_norm_large_m_f16` + `hc_gate_dot4_f16_kernel` (`238 -> 192 us`, NVLink & PCIe), and NV2 `all_gather_f16` for QSA `int32` block indices (`-1.9 ms/chunk`).
 5. **Known caveat — FP8 + native MTP-3/4 (`QWEN4_SPEC=mtp`):**
    - `Qwen4-35B-A3B-FP8` with `--speculative-algorithm EAGLE` (MTP-3/4) can
      occasionally emit malformed tool-call XML specifically under
-     `reasoning_effort="low"`. Use the default **DFlash2 block-8**
-     (`QWEN4_SPEC=dflash2`) or `QWEN4_SPEC=none` on FP8 — both pass 100% of
-     tool-calling, math, and vision tests, and FP8+DFlash2-8 outperforms
+     `reasoning_effort="low"`. Use the default **DFlash2 block-4**
+     (`QWEN4_SPEC=dflash2`, or `DFLASH_BLOCK_SIZE=8`) or `QWEN4_SPEC=none` on FP8 — both pass
+     tool-calling, math, and vision tests, and FP8+DFlash2 outperforms
      MTP-3/4 across workloads (`306.7` vs `214.0 tok/s` Math C1; `1,123` vs
      `1,019 tok/s` steady C16).

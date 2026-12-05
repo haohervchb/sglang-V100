@@ -194,7 +194,7 @@ def w8a16_linear(
         return out.view(*orig_shape[:-1], n)
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
-    if m <= 4:
+    if m <= 4 or (m == 5 and n >= 8192):
         out = ext.w8a16_gemv(x_2d, w_u8, scales, bias)
     elif m <= 64 and x_2d.data_ptr() % 16 == 0 and w_u8.data_ptr() % 16 == 0:
         partials, counters = _get_workspace(x_2d.device)

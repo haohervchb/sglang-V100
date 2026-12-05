@@ -574,3 +574,155 @@ def local_top1_f16(
     )
     _EXT.nv2_local_top1_f16(local_logits, int(valid_cols), int(shard_start), out_ids)
     return out_ids
+
+
+def can_broadcast_rank0(buf: torch.Tensor) -> bool:
+    if not (_INITIALIZED and buf.is_cuda and buf.is_contiguous()):
+        return False
+    nbytes = buf.numel() * buf.element_size()
+    return (nbytes & 3) == 0 and nbytes <= MAX_PULL_BYTES
+
+
+def broadcast_rank0_inplace(buf: torch.Tensor) -> torch.Tensor:
+    _EXT.nv2_broadcast_rank0_u32(buf)
+    return buf
+
+
+def can_all_gather_dim1_f16_to_f32(local_in: torch.Tensor, vocab_size: int) -> bool:
+    if not (
+        _INITIALIZED
+        and local_in.is_cuda
+        and local_in.dtype == torch.float16
+        and local_in.ndim == 2
+        and local_in.is_contiguous()
+    ):
+        return False
+    m, n_local = local_in.shape
+    return (
+        m > 0
+        and (n_local & 7) == 0
+        and vocab_size <= 4 * n_local
+        and m * n_local * 2 <= MAX_PULL_BYTES
+    )
+
+
+def all_gather_dim1_f16_to_f32(
+    local_in: torch.Tensor, vocab_size: int
+) -> torch.Tensor:
+    out = torch.empty(
+        (local_in.shape[0], vocab_size),
+        dtype=torch.float32,
+        device=local_in.device,
+    )
+    _EXT.nv2_all_gather_dim1_f16_to_f32(local_in, out)
+    return out
+
+
+def can_hc_sig_mul_mean(
+    up: torch.Tensor, x: torch.Tensor, hc_count: int, hidden_size: int
+) -> bool:
+    ext = _EXT if _EXT is not None else _load_ext()
+    return (
+        ext is not None
+        and hc_count == 4
+        and (hidden_size & 7) == 0
+        and up.is_cuda
+        and x.is_cuda
+        and up.dtype == torch.float16
+        and x.dtype == torch.float16
+        and up.ndim == 2
+        and up.shape == x.shape
+        and up.shape[1] == 4 * hidden_size
+        and up.is_contiguous()
+        and x.is_contiguous()
+        and up.data_ptr() % 16 == 0
+        and x.data_ptr() % 16 == 0
+    )
+
+
+def hc_sig_mul_mean_f16(
+    up: torch.Tensor, x: torch.Tensor, hidden_size: int
+) -> torch.Tensor:
+    ext = _EXT if _EXT is not None else _load_ext()
+    out = torch.empty((up.shape[0], hidden_size), dtype=torch.float16, device=up.device)
+    ext.hc_sig_mul_mean_f16(up, x, out)
+    return out
+
+
+def can_hc_sig_mul_mean_all_gather(
+    up_or_x: torch.Tensor, hc_count: int, hidden_size: int
+) -> bool:
+    return (
+        _INITIALIZED
+        and hc_count == 4
+        and (hidden_size & 7) == 0
+        and up_or_x.is_cuda
+        and up_or_x.dtype == torch.float16
+        and up_or_x.ndim == 2
+        and up_or_x.shape[1] == 4 * hidden_size
+        and up_or_x.is_contiguous()
+        and up_or_x.data_ptr() % 16 == 0
+        and up_or_x.shape[0] > 0
+        and up_or_x.shape[0] * 4 * hidden_size * 2 <= MAX_PULL_BYTES
+    )
+
+
+def hc_sig_mul_mean_all_gather_f16(
+    up: torch.Tensor, x: torch.Tensor, hidden_size: int
+) -> torch.Tensor:
+    out = torch.empty(
+        (up.shape[0] * 4, hidden_size), dtype=torch.float16, device=up.device
+    )
+    _EXT.nv2_hc_sig_mul_mean_push_ag_f16(up, x, out)
+    return out
+
+
+def can_hc_combine_norm_large_m(
+    y: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    gamma: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> bool:
+    ext = _EXT if _EXT is not None else _load_ext()
+    return (
+        ext is not None
+        and hc_count == 4
+        and hidden_size in (2048, 2560)
+        and y.is_cuda
+        and y.dtype == torch.float16
+        and y.ndim == 2
+        and y.shape[0] > 128
+        and y.shape[1] == hidden_size
+        and residual.shape == (y.shape[0], 4 * hidden_size)
+        and normed_residual.shape == residual.shape
+        and inject_weight.shape == (4, 4 * hidden_size)
+        and gamma.shape == (4 * hidden_size,)
+        and all(
+            t.is_cuda
+            and t.dtype == torch.float16
+            and t.is_contiguous()
+            and t.data_ptr() % 16 == 0
+            for t in (y, residual, normed_residual, inject_weight, gamma)
+        )
+    )
+
+
+def hc_combine_norm_large_m_f16(
+    y: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = _EXT if _EXT is not None else _load_ext()
+    gate_buf = torch.empty((y.shape[0], 4), dtype=torch.float16, device=y.device)
+    out = torch.empty_like(residual)
+    normed = torch.empty_like(residual)
+    ext.hc_combine_norm_large_m_f16(
+        y, residual, normed_residual, inject_weight, gamma, gate_buf, out, normed, float(eps)
+    )
+    return out, normed

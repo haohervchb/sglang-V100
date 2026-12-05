@@ -196,7 +196,9 @@ def can_fuse_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> bool:
         and gate.is_contiguous()
         and value.is_cuda
         and value.dtype == gate.dtype
-        and value.shape == (gate.shape[0], _QWEN4_HIDDEN_SIZE)
+        and value.dim() == 2
+        and value.shape[0] == gate.shape[0]
+        and value.shape[1] in (2048, _QWEN4_HIDDEN_SIZE)
         and value.is_contiguous()
     )
 
@@ -206,23 +208,294 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
 
     if not can_fuse_qwen4_gate_value(gate, value):
         raise ValueError("unsupported input for fused Qwen4 PLE gate/value")
+    hidden_size = int(value.shape[1])
     output = torch.empty(
-        (gate.shape[0], _QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE),
+        (gate.shape[0], _QWEN4_HC_COUNT, hidden_size),
         dtype=value.dtype,
         device=value.device,
     )
     if gate.shape[0]:
+        block_size = triton.next_power_of_2(hidden_size)
         _qwen4_gate_value_kernel[(gate.shape[0] * _QWEN4_HC_COUNT,)](
             gate,
             value,
             output,
             gate.shape[0],
             HC_COUNT=_QWEN4_HC_COUNT,
-            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
-            BLOCK_SIZE=4096,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_SIZE=block_size,
             num_warps=8,
         )
     return output
+
+
+@triton.jit
+def _qwen4_kq_gate_value_kernel(
+    key_ptr,
+    query_ptr,
+    value_ptr,
+    output_ptr,
+    num_tokens,
+    inv_sqrt_h,
+    HC_COUNT: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    token_group = tl.program_id(0)
+    token = token_group // HC_COUNT
+    hidden = tl.arange(0, BLOCK_SIZE)
+    mask = (token < num_tokens) & (hidden < HIDDEN_SIZE)
+
+    row_off = token_group * HIDDEN_SIZE + hidden
+    k_val = tl.load(key_ptr + row_off, mask=mask, other=0.0).to(tl.float32)
+    q_val = tl.load(query_ptr + row_off, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.sum(k_val * q_val, axis=0) * inv_sqrt_h
+
+    magnitude = tl.maximum(tl.abs(gate), 1.0e-6)
+    sign = tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0))
+    if value_ptr.dtype.element_ty == tl.float16:
+        root = tl.sqrt(magnitude)
+        transformed = root * sign
+        activated = tl.div_rn(1.0, 1.0 + libdevice.exp(-transformed))
+    else:
+        root = _round_bf16_to_fp32(tl.sqrt(magnitude))
+        transformed = _round_bf16_to_fp32(root * sign)
+        activated = _round_bf16_to_fp32(tl.sigmoid(transformed))
+
+    value = tl.load(value_ptr + token * HIDDEN_SIZE + hidden, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    tl.store(output_ptr + row_off, activated * value, mask=mask)
+
+
+def can_fuse_qwen4_kq_gate_value(
+    key_normed: torch.Tensor, query_normed: torch.Tensor, value: torch.Tensor
+) -> bool:
+    from sglang.jit_kernel.sm70_qwen_fusions import enabled
+
+    return (
+        key_normed.is_cuda
+        and query_normed.is_cuda
+        and value.is_cuda
+        and key_normed.dtype == query_normed.dtype == value.dtype
+        and (
+            value.dtype == torch.bfloat16
+            or (
+                value.dtype == torch.float16
+                and enabled()
+                and torch.cuda.get_device_capability(value.device) == (7, 0)
+            )
+        )
+        and key_normed.ndim == 3
+        and query_normed.shape == key_normed.shape
+        and key_normed.shape[1] == _QWEN4_HC_COUNT
+        and key_normed.shape[2] in (2048, _QWEN4_HIDDEN_SIZE)
+        and value.shape == (key_normed.shape[0], key_normed.shape[2])
+        and key_normed.is_contiguous()
+        and query_normed.is_contiguous()
+        and value.is_contiguous()
+    )
+
+
+def fused_qwen4_kq_gate_value(
+    key_normed: torch.Tensor, query_normed: torch.Tensor, value: torch.Tensor
+) -> torch.Tensor:
+    import math
+
+    hidden_size = int(value.shape[1])
+    num_tokens = int(value.shape[0])
+    output = torch.empty(
+        (num_tokens, _QWEN4_HC_COUNT, hidden_size),
+        dtype=value.dtype,
+        device=value.device,
+    )
+    if num_tokens:
+        block_size = triton.next_power_of_2(hidden_size)
+        _qwen4_kq_gate_value_kernel[(num_tokens * _QWEN4_HC_COUNT,)](
+            key_normed,
+            query_normed,
+            value,
+            output,
+            num_tokens,
+            1.0 / math.sqrt(hidden_size),
+            HC_COUNT=_QWEN4_HC_COUNT,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_SIZE=block_size,
+            num_warps=8,
+        )
+    return output
+
+
+@triton.jit
+def _qwen4_verify_short_conv_silu_kernel(
+    state_ptr,
+    state_indices_ptr,
+    x_ptr,
+    weight_ptr,
+    out_ptr,
+    inter_ptr,
+    valid_ptr,
+    stride_inter_b,
+    stride_inter_w,
+    stride_inter_c,
+    stride_inter_s,
+    num_seqs,
+    HAS_INTER: tl.constexpr,
+    ALL_VALID: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    DILATION: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    seq = tl.program_id(0)
+    c_off = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = (seq < num_seqs) & (c_off < CHANNELS)
+    st_idx = tl.load(state_indices_ptr + seq, mask=seq < num_seqs, other=0)
+
+    # Load weights [CHANNELS, KERNEL_SIZE]
+    # Weight layout from nn.Conv1d(groups=C): [C, 1, K] -> contiguous [C, K]
+    w0 = tl.load(weight_ptr + c_off * KERNEL_SIZE + 0, mask=c_mask, other=0.0).to(tl.float32)
+    w1 = tl.load(weight_ptr + c_off * KERNEL_SIZE + 1, mask=c_mask, other=0.0).to(tl.float32)
+
+    st_base = st_idx * CHANNELS * STATE_LEN + c_off * STATE_LEN
+    x_base = seq * ROW_WIDTH * CHANNELS + c_off
+    out_base = seq * ROW_WIDTH * CHANNELS + c_off
+
+    # For each step t in 0..ROW_WIDTH-1:
+    # seq_buf[0..STATE_LEN-1] = state[st_idx, c, 0..STATE_LEN-1]
+    # seq_buf[STATE_LEN..STATE_LEN+ROW_WIDTH-1] = x[seq*ROW_WIDTH + 0..ROW_WIDTH-1, c]
+    # conv_out[t] = sum_{k=0..K-1} w_k * seq_buf[t + k * DILATION]
+    # Here KERNEL_SIZE == 2, STATE_LEN == DILATION:
+    #   tap 0 reads pos = t (< STATE_LEN -> state[t], else x[t - STATE_LEN])
+    #   tap 1 reads pos = t + DILATION == t + STATE_LEN -> x[t]
+    for t in tl.static_range(ROW_WIDTH):
+        if t < STATE_LEN:
+            v0 = tl.load(state_ptr + st_base + t, mask=c_mask, other=0.0).to(tl.float32)
+        else:
+            v0 = tl.load(x_ptr + x_base + (t - STATE_LEN) * CHANNELS, mask=c_mask, other=0.0).to(tl.float32)
+        v1 = tl.load(x_ptr + x_base + t * CHANNELS, mask=c_mask, other=0.0).to(tl.float32)
+        acc = w0 * v0 + w1 * v1
+        act = acc * tl.sigmoid(acc)
+        tl.store(out_ptr + out_base + t * CHANNELS, act, mask=c_mask)
+
+        if HAS_INTER:
+            if ALL_VALID:
+                step_valid = True
+            else:
+                step_valid = tl.load(valid_ptr + seq * ROW_WIDTH + t) != 0
+            inter_base = seq * stride_inter_b + t * stride_inter_w + c_off * stride_inter_c
+            for s in tl.static_range(STATE_LEN):
+                pos = t + 1 + s
+                if pos < STATE_LEN:
+                    sv = tl.load(state_ptr + st_base + pos, mask=c_mask, other=0.0)
+                else:
+                    sv = tl.load(x_ptr + x_base + (pos - STATE_LEN) * CHANNELS, mask=c_mask, other=0.0)
+                if ALL_VALID:
+                    tl.store(inter_ptr + inter_base + s * stride_inter_s, sv, mask=c_mask)
+                else:
+                    sv_out = tl.where(step_valid, sv, 0.0).to(sv.dtype)
+                    tl.store(inter_ptr + inter_base + s * stride_inter_s, sv_out, mask=c_mask)
+
+
+def can_fuse_qwen4_verify_short_conv_silu(
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    row_width: int,
+    dilation: int,
+    intermediate_cache: torch.Tensor | None,
+) -> bool:
+    return (
+        conv_state.is_cuda
+        and x.is_cuda
+        and state_indices.is_cuda
+        and weight.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and conv_state.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and conv_state.dim() == 3
+        and conv_state.is_contiguous()
+        and x.dim() == 2
+        and x.is_contiguous()
+        and state_indices.dim() == 1
+        and state_indices.is_contiguous()
+        and row_width > 0
+        and x.shape[0] == state_indices.shape[0] * row_width
+        and x.shape[1] == conv_state.shape[1]
+        and weight.dim() == 3
+        and weight.shape[0] == conv_state.shape[1]
+        and weight.shape[1] == 1
+        and weight.shape[2] == 2
+        and conv_state.shape[2] == dilation
+        and dilation > 0
+        and (
+            intermediate_cache is None
+            or (
+                intermediate_cache.is_cuda
+                and intermediate_cache.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and intermediate_cache.dim() == 4
+                and intermediate_cache.shape[0] >= state_indices.shape[0]
+                and intermediate_cache.shape[1] >= row_width
+                and intermediate_cache.shape[2] == conv_state.shape[1]
+                and intermediate_cache.shape[3] == conv_state.shape[2]
+            )
+        )
+    )
+
+
+def fused_qwen4_verify_short_conv_silu(
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    row_width: int,
+    dilation: int,
+    intermediate_cache: torch.Tensor | None,
+    valid_tokens: torch.Tensor | None,
+    all_valid: bool,
+) -> torch.Tensor:
+    num_seqs = int(state_indices.shape[0])
+    channels = int(x.shape[1])
+    state_len = int(conv_state.shape[2])
+    kernel_size = int(weight.shape[2])
+    assert kernel_size == 2 and state_len == dilation
+    out = torch.empty_like(x)
+    if num_seqs == 0:
+        return out
+    has_inter = intermediate_cache is not None
+    inter_ptr = intermediate_cache if has_inter else x
+    sb, sw, sc, ss = (
+        intermediate_cache.stride() if has_inter else (0, 0, 0, 0)
+    )
+    val_ptr = valid_tokens if (valid_tokens is not None and not all_valid) else state_indices
+    block_c = 256
+    grid = (num_seqs, triton.cdiv(channels, block_c))
+    _qwen4_verify_short_conv_silu_kernel[grid](
+        conv_state,
+        state_indices,
+        x,
+        weight.to(dtype=x.dtype).contiguous(),
+        out,
+        inter_ptr,
+        val_ptr,
+        sb,
+        sw,
+        sc,
+        ss,
+        num_seqs,
+        HAS_INTER=has_inter,
+        ALL_VALID=all_valid,
+        ROW_WIDTH=row_width,
+        CHANNELS=channels,
+        STATE_LEN=state_len,
+        DILATION=dilation,
+        KERNEL_SIZE=kernel_size,
+        BLOCK_C=block_c,
+        num_warps=4,
+    )
+    return out
 
 
 @triton.jit

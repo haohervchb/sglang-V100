@@ -517,7 +517,28 @@ class QSAIndexer(MultiPlatformOp):
                 local[: hi - lo] = self._prefill_block_indices(
                     q[lo:hi], compressed_keys, row_starts[lo:hi], row_ends[lo:hi]
                 )
-            block_indices = tp_group.all_gather(local, dim=0)[:rows]
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            _used_nv2 = False
+            if (
+                _nv2.is_initialized()
+                and world == 4
+                and local.is_cuda
+                and local.dtype == torch.int32
+                and local.is_contiguous()
+            ):
+                _local_f16 = local.view(torch.float16)
+                _gath_f16 = torch.empty(
+                    (per_rank * world, self.block_topk * 2),
+                    dtype=torch.float16,
+                    device=local.device,
+                )
+                if _nv2.can_all_gather(_gath_f16, _local_f16):
+                    _nv2.all_gather_f16(_gath_f16, _local_f16)
+                    block_indices = _gath_f16.view(torch.int32)[:rows]
+                    _used_nv2 = True
+            if not _used_nv2:
+                block_indices = tp_group.all_gather(local, dim=0)[:rows]
             del local
             row_chunk_size = _qsa_prefill_expand_chunk_size(rows)
             for row_start in range(0, rows, row_chunk_size):

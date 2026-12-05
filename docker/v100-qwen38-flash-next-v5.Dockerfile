@@ -114,6 +114,10 @@ for label, fn in [
     elif label == "nv2_p2p":
         assert hasattr(ext, "nv2_local_top1_f16"), "missing nv2_local_top1_f16"
         assert hasattr(ext, "nv2_branch_mean_f16"), "missing nv2_branch_mean_f16"
+        assert hasattr(ext, "nv2_broadcast_rank0_u32"), "missing nv2_broadcast_rank0_u32"
+        assert hasattr(ext, "nv2_all_gather_dim1_f16_to_f32"), "missing nv2_all_gather_dim1_f16_to_f32"
+        assert hasattr(ext, "nv2_hc_sig_mul_mean_push_ag_f16"), "missing nv2_hc_sig_mul_mean_push_ag_f16"
+        assert hasattr(ext, "hc_combine_norm_large_m_f16"), "missing hc_combine_norm_large_m_f16"
     elif label == "gdn_decode":
         assert hasattr(ext, "wmma_prefill"), "missing wmma_prefill"
         assert hasattr(ext, "prepare_packed"), "missing prepare_packed"

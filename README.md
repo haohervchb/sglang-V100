@@ -29,8 +29,8 @@ archived in [docs/v100/legacy-models.md](docs/v100/legacy-models.md).
 
 | Model checkpoint | Measured configuration | 1K prefill | 1K decode | 25K prefill | 25K decode | Results |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-8, FP16 KV, Docker/host v5.7 (**default**) | **13,153 tok/s** E2E (8K; **15.0K** steady chunks) | **218.9–337.8 tok/s** (Code/Math; 313.4 reasoning) | **13,815–14,288 tok/s** E2E (`13.9K` @ 144K) | **141.3 tok/s** @ 35K (`134.3` @ 71K; `122.7` @ 144K) | **10.48 GB/GPU; 1.04M GPU KV + 1.56M RAM KV (1M ctx, `write_back`); 12 prebuilt SM70 CUDA/C++ kernels (WMMA GDN prefill, FP8 MoE v4b + 1-slice W2, QSA HMMA G12, 3-peer NV2 MoE RS, 1-kernel Lamport `nv2_local_top1` deferred logits, Branch-HC v2, W8A16 draft `lm_head`); C4: 502.5 wall (731.0 stream); C8: 842.7 wall (1,179.9 stream / 729.2 continuous); C16: 1,182.6 wall (1,698.1 stream / 1,554 peak); 4×16 HiCache: 52.4K reload; PCIe 4×32: 266.9 Math / 443.2 C4; 0.72s draft `.v100w`.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md); [Docker command](#serve-qwen4-35b-a3b-from-docker) |
-| `Qwen/Qwen4-35B-A3B-FP8` | Target only, FP16 KV, Docker/host v5.7 | **12,669 tok/s** E2E (8K; **15.0K** steady chunks) | **149.1 tok/s** steady (148.0 4-domain avg; 145.6 non-greedy) | **13,911–14,406 tok/s** E2E (`14.0K` @ 153K) | **141.4 tok/s** @ 38K (`137.6` @ 75K; `129.1` @ 153K) | **9.57 GB/GPU; 1.67M GPU KV + 1.95M RAM KV; 100% pure FP16 weights; C3(pad): 351.5; C4: 402.7 (468.3 steady); C8: 671.7 (713.6 steady / 737.8 peak / 670.3 continuous); C16: 1,059.0 (1,131.7 steady / 1,165.5 peak); 2×32 TP2: 98.0 / 327.4 / 519.1 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
+| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-4, FP16 KV, Docker/host v5.7 (**default**) | **15,037 tok/s** 8K chunks (`13.6K` E2E @ 52.5K; `209.9K` HiCache hit) | **198.5–307.8 tok/s** (Prose/Code/Math; **184–308** non-greedy `T=1,k=20,p=.95`) | **13,557–13,813 tok/s** E2E (52.5K–103K; `14.5K–15.0K` chunks) | **220.8 tok/s** @ 52.5K (`191.3` NG; **`195.8`** @ 103K) | **10.48 GB/GPU; 1.04M GPU KV + 1.56M RAM KV (1M ctx, `write_back`); 12 prebuilt SM70 CUDA/C++ kernels (Volta `hmma.884` Branch-HC, fused `nv2_hc_sig_mul_mean_push_ag` & `hc_combine_norm`, distributed sparse non-greedy speculative sampler, WMMA GDN/DFlash2/QSA, FP8 MoE v4b, QSA HMMA G12 `int4`); C4: 586–616 stream (708 peak); C8: 1,028–1,030 stream (1,152 peak); C16: 1,564–1,671 stream (1,633 steady); 4×16 HiCache: 289.9 Math / 186.9 Prose NG; PCIe 4×32: 216.7 Math / 163.9 8K; `DFLASH_BLOCK_SIZE=8` optional for pure math.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md); [Docker command](#serve-qwen4-35b-a3b-from-docker) |
+| `Qwen/Qwen4-35B-A3B-FP8` | Target only, FP16 KV, Docker/host v5.7 | **15,037 tok/s** 8K chunks (`13.4K` E2E @ 52.5K) | **154.7 tok/s** greedy (**149.7** non-greedy) | **13,437–14,406 tok/s** E2E (`14.0K` @ 153K) | **144.9 tok/s** @ 52.5K (`137.6` @ 75K; `129.1` @ 153K) | **9.57 GB/GPU; 1.67M GPU KV + 1.95M RAM KV; 100% pure FP16 weights; C4: 438.8 wall (502.5 stream / 515 steady); C8: 659–691 wall (770–790 stream / 800 steady); C16: 1,059.0 (1,131.7 steady / 1,165.5 peak); 2×32 TP2: 98.0 / 327.4 / 519.1 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `Qwen/Qwen4-35B-A3B` | DFlash2-8, BF16→FP16, Docker/host v5.7 | 11,807 tok/s (8K; 19.4K peak) | **268.8 tok/s** (Math wall; 215.9 Code steady) | **12,867 tok/s** (12,885 @ 64K) | — | **18.31 GB/GPU; 492K GPU KV; C1 Math: 268.8 (`AL=5.53`); Code C4: 420.6; C8: 695.4; C16: 956.8 steady; MTP-3/4: 214.0 Math / 1,018.8 C16 steady.** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `Qwen/Qwen4-35B-A3B` | Target only, BF16→FP16, Docker/host v5.7 | **11,807 tok/s** (8K; 19.4K peak) | **139.6 tok/s** steady | **12,867 tok/s** (12,885 @ 64K) | — | **17.56 GB/GPU; 842K GPU KV; C4: 283.4 (388.4 steady); C8: 488.0 (609.2 steady); C16: 649.1 (860.7 steady).** [Qwen4-35B-A3B V100 guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `thinkingmachines/Inkling-2-Mini` | DSPARK-7, FP16 KV, Docker/host | 6,495 tok/s (10,482 @ 8K; 12,715 steady) | **233.6 tok/s** (Math) | 10,420 tok/s | — | **C1 Math: 233.6 tok/s (`acc=4.20`); C8: 472.3; C16: 768.0 dec; 4×16 (13.5 GB): 230.4 / 756.9; 2×32 & 2×16 NVLink: 188.8–194.4 / 504.1; PCIe 2×32 & 2×16: 160.6–161.7 / 384.2; 1×32: 157.2 / 325.9 dec.** [7-profile V100 guide](docs/v100/models/inkling-2-mini.md); [Docker command](#serve-inkling-2-mini-from-docker) |
@@ -102,7 +102,7 @@ Inkling-2-Mini, Qwen3.8 Flash Next, Qwen3.8-27B and MiniMax-H3. Their current
 launch examples are below. Run one server at a time on the GPUs and activate
 `sglang-v100` for host commands.
 
-### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, DFlash2-8, Multimodal)
+### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, DFlash2-4, Multimodal)
 
 `Qwen/Qwen4-35B-A3B-FP8` (**default**, `10.48–10.84 GB/GPU` on TP4) and
 `Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in `v5.7` with native SM70 Block-128×128
@@ -113,8 +113,8 @@ target + `0.73 s` draft), and **zero-config hardware auto-detection** across
 `4×32`, `4×16`, and `2×32` on both **SXM2 NVLink** (full 300 GB/s NV2 P2P +
 Branch-HC + custom all-reduce) and **PCIe** (automatic PCIe-safe NCCL
 fallback). By default, **1M native context (`1,048,576`) + HiCache pinned Host
-RAM KV/Mamba/PLE/DFlash2 offload (`+1.56M` host KV), DFlash2 block-8
-(`RadixArk/Qwen4-35B-A3B-Dflash2`), `--reasoning-parser qwen4`,
+RAM KV/Mamba/PLE/DFlash2 offload (`+1.56M` host KV), DFlash2 block-4
+(`RadixArk/Qwen4-35B-A3B-Dflash2`, `DFLASH_BLOCK_SIZE=8` optional for pure math), `--reasoning-parser qwen4`,
 `--tool-call-parser qwen4`, multimodal vision (`fa2_v100`), `.v100w` instant
 loading, and automatic HuggingFace Hub weight downloads are all ON**.
 
@@ -135,8 +135,9 @@ Auto-detects `4×32`, `4×16`, or `2×32` and NVLink vs PCIe automatically, down
 # Custom port (positional or --port / -p):
 bash qwen4_35b.sh 8085
 
-# Full BF16->FP16 checkpoint + DFlash2-8, or FP8 target-only (1.62M GPU KV):
+# Full BF16->FP16 checkpoint, block-8 pure-math DFlash2, or FP8 target-only (1.62M GPU KV):
 bash qwen4_35b.sh recreate --port 8082 --variant bf16
+DFLASH_BLOCK_SIZE=8 bash qwen4_35b.sh recreate --port 8082
 bash qwen4_35b.sh recreate --port 8082 --spec none
 
 # Force a specific topology profile or bind-mount local checkpoints:
