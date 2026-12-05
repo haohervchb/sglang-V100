@@ -22,7 +22,7 @@ docker run --rm --entrypoint cat "$QWEN38_IMAGE" /usr/local/bin/qwen38.sh > qwen
 bash qwen38.sh
 ```
 
-This starts `geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v5.6` in the
+This starts `geesegeesegeese/sglang-v100:v5.7` in the
 background, using container name `qwen38` and port 8082. Docker pulls the image
 if needed. The checkpoint revision is pinned to
 `7b719225242aacd3dbd3f9407468c2ee9a9d2594`; weights download into a writable

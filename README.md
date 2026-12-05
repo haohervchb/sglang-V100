@@ -225,7 +225,7 @@ bash qwen38.sh
 This starts port **8082**, model name **qwen**, and keeps downloaded model
 weights, `.v100w` pre-packed rank files (`~/.cache/huggingface/v100w-packs`),
 and runtime Triton/TileLang caches in persistent host volumes. The current
-release tag is `v100-qwen38-flash-next-v5.6`; replace `latest` above with that
+release tag is `v5.7`; replace `latest` above with that
 tag to pin it. No Conda, host CUDA compiler or systemd setup is required: all
 native SM70 C++/CUDA extensions are pre-compiled inside the image, and on first
 startup (when sufficient disk space is available under `HF_HOME`) the server
