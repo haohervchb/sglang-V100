@@ -1302,6 +1302,128 @@ at::Tensor sm70_grouped_sparse_page4_hmma_g12_fwd(
   return out;
 }
 
+void sm70_grouped_sparse_page4_hmma_plan_g12(
+    const at::Tensor& indices,
+    const at::Tensor& blocks,
+    const at::Tensor& seq_len,
+    at::Tensor& pages12,
+    at::Tensor& masks12,
+    at::Tensor& lens12,
+    int rows,
+    int page_size,
+    int num_pages16) {
+  c10::cuda::CUDAGuard device_guard(indices.device());
+  const int dev = indices.get_device();
+  auto stream = at::cuda::getCurrentCUDAStream(dev).stream();
+  const int num_g12 = rows / 12;
+  if (num_g12 <= 0) return;
+  constexpr size_t kPlanSmem =
+      sglang::sm70_grouped_qsa_hmma::kG12HTSize * (sizeof(int32_t) + sizeof(uint64_t));
+  static bool configured_plan[16] = {false};
+  if (dev >= 0 && dev < 16 && !configured_plan[dev]) {
+    cudaFuncSetAttribute(
+        sglang::sm70_grouped_qsa_hmma::plan_g12_page4_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kPlanSmem));
+    cudaFuncSetAttribute(
+        sglang::sm70_grouped_qsa_hmma::plan_g12_page4_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100);
+    configured_plan[dev] = true;
+  }
+  sglang::sm70_grouped_qsa_hmma::plan_g12_page4_kernel<<<num_g12, 256, kPlanSmem, stream>>>(
+      indices.data_ptr<int32_t>(),
+      blocks.data_ptr<int32_t>(),
+      seq_len.data_ptr<int32_t>(),
+      pages12.data_ptr<int32_t>(),
+      reinterpret_cast<uint64_t*>(masks12.data_ptr()),
+      lens12.data_ptr<int32_t>(),
+      rows,
+      static_cast<int>(indices.size(1)),
+      page_size,
+      num_pages16,
+      static_cast<int>(pages12.size(1)),
+      num_g12);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+at::Tensor sm70_grouped_sparse_page4_hmma_attn_g12(
+    const at::Tensor& q,
+    const at::Tensor& k_cache,
+    const at::Tensor& v_cache,
+    const at::Tensor& pages12,
+    const at::Tensor& masks12,
+    const at::Tensor& lens12,
+    at::Tensor& out,
+    at::Tensor& lse,
+    float softmax_scale) {
+  c10::cuda::CUDAGuard device_guard(q.device());
+  const int dev = q.get_device();
+  auto stream = at::cuda::getCurrentCUDAStream(dev).stream();
+  const int num_g12 = static_cast<int>(pages12.size(0));
+  if (num_g12 <= 0) return out;
+  constexpr size_t kAttnSmem = sizeof(sglang::sm70_grouped_qsa_hmma::SmemG12H4);
+  static bool configured_attn[16] = {false};
+  if (dev >= 0 && dev < 16 && !configured_attn[dev]) {
+    cudaFuncSetAttribute(
+        sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<__half>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kAttnSmem));
+    cudaFuncSetAttribute(
+        sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<__half>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100);
+    cudaFuncSetAttribute(
+        sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<uint8_t>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kAttnSmem));
+    cudaFuncSetAttribute(
+        sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<uint8_t>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100);
+    configured_attn[dev] = true;
+  }
+  if (k_cache.scalar_type() == at::kByte) {
+    sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<uint8_t><<<
+        num_g12, 192, kAttnSmem, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
+        k_cache.data_ptr<uint8_t>(),
+        v_cache.data_ptr<uint8_t>(),
+        pages12.data_ptr<int32_t>(),
+        reinterpret_cast<const uint64_t*>(masks12.data_ptr()),
+        lens12.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+        lse.data_ptr<float>(),
+        static_cast<int>(pages12.size(1)),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        softmax_scale,
+        num_g12);
+  } else {
+    sglang::sm70_grouped_qsa_hmma::grouped_sparse_page4_hmma_g12_h4_kernel<__half><<<
+        num_g12, 192, kAttnSmem, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(k_cache.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(v_cache.data_ptr<at::Half>()),
+        pages12.data_ptr<int32_t>(),
+        reinterpret_cast<const uint64_t*>(masks12.data_ptr()),
+        lens12.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+        lse.data_ptr<float>(),
+        static_cast<int>(pages12.size(1)),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        softmax_scale,
+        num_g12);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 #ifdef SM70_GROUPED_QSA_HMMA_STANDALONE
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("supported", &sm70_grouped_sparse_page4_hmma_supported,
@@ -1310,5 +1432,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Volta SM70 hmma.884 grouped Page4 sparse prefill attention (HQ=4 or HQ=6)");
   m.def("fwd_g12", &sm70_grouped_sparse_page4_hmma_g12_fwd,
         "Volta SM70 hmma.884 group-12 Page4 sparse prefill with fused GPU hash planner (HQ=4)");
+  m.def("plan_g12", &sm70_grouped_sparse_page4_hmma_plan_g12,
+        "Group-12 Page4 fused GPU hash planner");
+  m.def("attn_g12", &sm70_grouped_sparse_page4_hmma_attn_g12,
+        "Group-12 Page4 HMMA attention on pre-planned pages");
 }
 #endif

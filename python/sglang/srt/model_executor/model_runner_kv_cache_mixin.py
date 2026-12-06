@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPool,
     MLATokenToKVPoolFP4,
     NoOpMHATokenToKVPool,
+    PinnedHostMHATokenToKVPool,
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool, SWATokenToKVPoolAllocator
@@ -747,6 +748,15 @@ class ModelRunnerKVCacheMixin:
                         "compressed QSA requires page_size a multiple of "
                         "qsa_compress_ratio"
                     )
+                    import os as _os
+
+                    if (
+                        _os.environ.get("SGLANG_SM70_QSA_HOST_KV", "0") == "1"
+                        and not self.is_draft_worker
+                        and pool_kwargs["head_num"] == 1
+                        and self.kv_cache_dtype in (torch.float8_e5m2, torch.float16)
+                    ):
+                        pool_kwargs["full_kv_pool_class"] = PinnedHostMHATokenToKVPool
                     self.token_to_kv_pool = QSATokenToKVPool(**pool_kwargs)
                 else:
                     pool_kwargs = dict(base_pool_kwargs)
@@ -778,10 +788,20 @@ class ModelRunnerKVCacheMixin:
                         ),
                     )
                 else:
+                    import os as _os
+
+                    use_host_draft_kv = (
+                        _os.environ.get("SGLANG_SM70_QSA_HOST_KV", "0") == "1"
+                        and self.is_draft_worker
+                        and self.spec_algorithm.is_dflash_family()
+                        and self.model_config.get_num_kv_heads(get_attention_tp_size()) == 1
+                        and self.model_config.head_dim == 128
+                        and self.kv_cache_dtype in (torch.float8_e5m2, torch.float16)
+                    )
                     pool_cls = (
                         NoOpMHATokenToKVPool
                         if self.server_args.prefill_only_disable_kv_cache
-                        else MHATokenToKVPool
+                        else (PinnedHostMHATokenToKVPool if use_host_draft_kv else MHATokenToKVPool)
                     )
                     self.token_to_kv_pool = pool_cls(
                         self.max_total_num_tokens,

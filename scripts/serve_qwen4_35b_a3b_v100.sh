@@ -329,12 +329,68 @@ case "$q4_base_profile" in
     q4_graph_bs=(1 2 4 8 12 16)
     ;;
   4x16)
-    q4_mem_fraction=${MEM_FRACTION:-0.78}
     q4_context_len=${CONTEXT_LENGTH:-1048576}
     q4_max_reqs=${MAX_RUNNING_REQUESTS:-8}
-    q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-48}
-    q4_chunked_prefill=${CHUNKED_PREFILL_SIZE:-4096}
-    q4_max_prefill_tokens=${MAX_PREFILL_TOKENS:-4096}
+    # Auto-enable Active QSA Host-KV on 4x16 when Host RAM & memlock allow
+    # (unlocks full 1M single-prompt active context + DFlash2-4 inside 16 GB VRAM!).
+    # Override: QSA_HOST_KV=0 (force GPU-only KV) or QSA_HOST_KV=1 (force ON).
+    q4_host_kv_req="${QSA_HOST_KV:-${SGLANG_SM70_QSA_HOST_KV:-auto}}"
+    if [[ "$q4_host_kv_req" == "auto" ]]; then
+      q4_host_kv_auto="$("$q4_py" - <<'PYHK'
+import os, resource
+avail_gib = 0.0
+try:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                avail_gib = int(line.split()[1]) / (1024 * 1024)
+                break
+except Exception:
+    pass
+# Respect Docker/K8s cgroup v2 or v1 memory limits if lower than host MemAvailable
+for cg_max, cg_cur in [
+    ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+    ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+]:
+    try:
+        m = open(cg_max).read().strip()
+        if m.isdigit() and int(m) < (1 << 50):
+            c = int(open(cg_cur).read().strip())
+            avail_gib = min(avail_gib, max(0.0, (int(m) - c) / (1 << 30)))
+            break
+    except Exception:
+        pass
+soft_ml, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+ml_ok = (soft_ml == resource.RLIM_INFINITY) or (soft_ml >= (6 << 30))
+print("1" if (avail_gib >= 36.0 and ml_ok) else "0")
+PYHK
+)"
+    else
+      q4_host_kv_auto="$q4_host_kv_req"
+    fi
+    if [[ "$q4_host_kv_auto" == "1" ]]; then
+      export SGLANG_SM70_QSA_HOST_KV=1
+      q4_mem_fraction=${MEM_FRACTION:-0.80}
+      q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-32}
+      q4_chunked_prefill=${CHUNKED_PREFILL_SIZE:-2048}
+      q4_max_prefill_tokens=${MAX_PREFILL_TOKENS:-2048}
+      if [[ ! -v HICACHE ]]; then
+        export HICACHE=0
+      fi
+      if [[ -z "${PYTORCH_CUDA_ALLOC_CONF:-}" ]]; then
+        export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+      fi
+      echo "[qwen4] 4x16 Active QSA Host-KV enabled (pinned Host RAM KV + 8-way GPU hot cache -> up to 1M active single-prompt context; set QSA_HOST_KV=0 to disable)."
+    else
+      export SGLANG_SM70_QSA_HOST_KV=0
+      q4_mem_fraction=${MEM_FRACTION:-0.78}
+      q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-48}
+      q4_chunked_prefill=${CHUNKED_PREFILL_SIZE:-4096}
+      q4_max_prefill_tokens=${MAX_PREFILL_TOKENS:-4096}
+      if [[ "$q4_host_kv_req" == "auto" ]]; then
+        echo "[qwen4] 4x16 Active QSA Host-KV skipped (requires >= 36 GiB available Host RAM and --ulimit memlock=-1); using GPU-only KV."
+      fi
+    fi
     q4_graph_bs=(1 2 4 8)
     # 16 GB V100s have ~5 GB post-weight headroom; the default 4.5 GB SM70 JIT reserve
     # would starve KV on real 16 GB hardware. 3.0 GB leaves full headroom for DFlash2 + ViT.
@@ -647,6 +703,12 @@ fi
 #          instead of triggering OOM-kill.
 #    Overrides: HICACHE=0 | HICACHE_RATIO=<float> | HICACHE_SIZE=<GiB/rank>
 # ---------------------------------------------------------------------------
+if [[ "${QSA_HOST_KV:-0}" == "1" && "${SGLANG_SM70_QSA_HOST_KV:-0}" != "1" ]]; then
+  export SGLANG_SM70_QSA_HOST_KV=1
+fi
+if [[ "${SGLANG_SM70_QSA_HOST_KV:-0}" == "1" && ! -v HICACHE ]]; then
+  HICACHE=0
+fi
 q4_hicache=${HICACHE:-1}
 if [[ "$q4_hicache" == "1" ]]; then
   q4_hc_size=${HICACHE_SIZE:-}

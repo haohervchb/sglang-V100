@@ -102,10 +102,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         else:
             num_layers = mr.num_effective_layers
 
+        self._gpu_bias_bytes = 0
+        self._max_host_kv_tokens: Optional[int] = None
+        self._sm70_host_kv = self._is_sm70_qsa_host_kv_active(mr, num_layers)
         self._cell_size = self._compute_cell_size(mr, num_layers)
 
         # DFLASH: scale cell_size to account for draft model KV cache
-        if mr.spec_algorithm.is_dflash_family() and not mr.is_draft_worker:
+        # (skip when SM70 active host-KV offloads DFlash2 draft KV to pinned Host RAM too)
+        if (
+            mr.spec_algorithm.is_dflash_family()
+            and not mr.is_draft_worker
+            and not self._sm70_host_kv
+        ):
             from sglang.srt.speculative.dflash_utils import (
                 scale_kv_cell_size_per_token_for_dflash,
             )
@@ -141,6 +149,29 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_num_layers=int(draft_num_layers),
                     draft_cell_size_per_token=draft_cell_size,
                 )
+
+    @staticmethod
+    def _is_sm70_qsa_host_kv_active(mr: ModelRunner, num_layers: int) -> bool:
+        import os
+
+        if os.environ.get("SGLANG_SM70_QSA_HOST_KV", "0") != "1":
+            return False
+        if mr.is_draft_worker or mr.use_mla_backend or num_layers <= 0:
+            return False
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 7:
+            return False
+        tp_size = get_attention_tp_size()
+        if mr.model_config.get_num_kv_heads(tp_size) != 1:
+            return False
+        if mr.kv_cache_dtype not in (torch.float8_e5m2, torch.float16):
+            return False
+        from sglang.srt.layers.attention.qsa.config import (
+            QSA_VARIANT_COMPRESSED,
+            parse_qsa_profile,
+        )
+
+        qsa_profile = parse_qsa_profile(mr.model_config.hf_config)
+        return qsa_profile is not None and qsa_profile.variant == QSA_VARIANT_COMPRESSED
 
     def _compute_cell_size(self, mr: ModelRunner, num_layers: int) -> int:
         """Compute per-token KV cache cost in bytes. Subclasses can override."""
@@ -215,12 +246,65 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     )
 
                     if qsa_profile.variant == QSA_VARIANT_COMPRESSED:
-                        cell_size += QSATokenToKVPool.qsa_bytes_per_token(
+                        qsa_idx_bytes = QSATokenToKVPool.qsa_bytes_per_token(
                             kv_heads=qsa_profile.kv_heads,
                             head_dim=qsa_profile.head_dim,
                             compress_ratio=qsa_profile.compress_ratio,
                             num_layers=num_layers,
                         )
+                        if self._sm70_host_kv:
+                            import os
+
+                            target_gpu_toks = int(os.environ.get("SGLANG_SM70_QSA_GPU_CACHE_TOKENS", "32768"))
+                            target_gpu_bytes = (
+                                target_gpu_toks
+                                * model_config.get_num_kv_heads(tp_size)
+                                * (model_config.head_dim + model_config.v_head_dim)
+                                * num_layers
+                                * kv_size
+                            )
+                            draft_gpu_bytes = 0
+                            host_bytes_per_tok = cell_size
+                            if mr.spec_algorithm.is_dflash_family() and mr.dflash_draft_num_layers:
+                                draft_gpu_toks = int(os.environ.get("SGLANG_SM70_DFLASH_GPU_CACHE_TOKENS", "8192"))
+                                d_layers = int(mr.dflash_draft_num_layers)
+                                d_dim = int(mr.dflash_draft_head_dim or 128)
+                                d_vdim = int(mr.dflash_draft_v_head_dim or d_dim)
+                                d_kvh = int(mr.dflash_draft_num_kv_heads or 1)
+                                draft_gpu_bytes = draft_gpu_toks * d_kvh * (d_dim + d_vdim) * d_layers * kv_size
+                                host_bytes_per_tok += d_kvh * (d_dim + d_vdim) * d_layers * kv_size
+                            self._gpu_bias_bytes = target_gpu_bytes + draft_gpu_bytes + (16 << 20)
+                            env_cap = int(os.environ.get("SGLANG_SM70_QSA_HOST_KV_MAX_TOKENS", "1064960"))
+                            try:
+                                import psutil, resource
+                                avail_ram = int(psutil.virtual_memory().available)
+                                safe_host_budget = max(0, avail_ram - (16 << 30))
+                                soft_ml, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+                                if soft_ml != resource.RLIM_INFINITY and soft_ml > 0:
+                                    rank_budget = min(safe_host_budget // max(1, tp_size), int(soft_ml * 0.85))
+                                else:
+                                    rank_budget = safe_host_budget // max(1, tp_size)
+                                if host_bytes_per_tok > 0 and rank_budget > 0:
+                                    ram_cap = (rank_budget // host_bytes_per_tok) // 16 * 16
+                                    if ram_cap >= 65536 and ram_cap < env_cap:
+                                        logger.warning(
+                                            "SM70 QSA Host-KV: clamping max_tokens %d -> %d to fit available Host RAM/memlock (%.1f GiB/rank budget).",
+                                            env_cap, ram_cap, rank_budget / (1 << 30),
+                                        )
+                                        env_cap = ram_cap
+                            except Exception:
+                                pass
+                            self._max_host_kv_tokens = env_cap
+                            logger.info(
+                                "SM70 QSA Host-KV sizing: GPU cell=%d B/tok (indexer only), GPU cache bias=%.1f MiB, Host RAM=%d B/tok/rank, max_tokens_cap=%d.",
+                                qsa_idx_bytes,
+                                self._gpu_bias_bytes / (1024 * 1024),
+                                host_bytes_per_tok,
+                                env_cap,
+                            )
+                            cell_size = qsa_idx_bytes
+                        else:
+                            cell_size += qsa_idx_bytes
                     elif qsa_profile.variant == QSA_VARIANT_TOKENWISE:
                         cell_size += QwenDSATokenToKVPool.qsa_bytes_per_token(
                             kv_heads=qsa_profile.kv_heads,
@@ -233,7 +317,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
-        max_total_num_tokens = available_bytes // self._cell_size
+        usable_bytes = max(0, available_bytes - self._gpu_bias_bytes)
+        max_total_num_tokens = usable_bytes // self._cell_size
+        if self._max_host_kv_tokens is not None:
+            max_total_num_tokens = min(max_total_num_tokens, self._max_host_kv_tokens)
         max_total_num_tokens = max_total_num_tokens // page_size * page_size
         return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
 

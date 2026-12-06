@@ -1220,6 +1220,12 @@ class MHATokenToKVPool(KVCache):
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
+    def get_host_kv_cache(self):
+        return getattr(self, "sm70_host_kv_cache", None)
+
+    def get_host_kv_layer_offset(self, layer_id: int) -> int:
+        return layer_id - self.start_layer
+
     def set_kv_buffer(
         self,
         layer: RadixAttention,
@@ -1423,6 +1429,156 @@ class MHATokenToKVPool(KVCache):
                 num_warps=cfg["num_warps"],
                 num_stages=2,
             )
+
+
+class PinnedHostMHATokenToKVPool(MHATokenToKVPool):
+    """SM70 active pinned Host-RAM KV pool with 4-way GPU HBM2 page cache."""
+
+    is_host_kv_pool: bool = True
+
+    def _create_buffers(self):
+        import os
+        from sglang.jit_kernel.sm70_qsa_host_kv import SM70HostKVDeviceCache
+
+        self.k_buffer = [
+            torch.zeros(
+                (self.size + self.page_size, self.head_num, self.head_dim),
+                dtype=self.store_dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            for _ in range(self.layer_num)
+        ]
+        self.v_buffer = [
+            torch.zeros(
+                (self.size + self.page_size, self.head_num, self.v_head_dim),
+                dtype=self.store_dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            for _ in range(self.layer_num)
+        ]
+        default_toks = 8192 if self.head_dim <= 128 else 32768
+        env_key = (
+            "SGLANG_SM70_DFLASH_GPU_CACHE_TOKENS"
+            if self.head_dim <= 128
+            else "SGLANG_SM70_QSA_GPU_CACHE_TOKENS"
+        )
+        cache_tokens = int(os.environ.get(env_key, str(default_toks)))
+        max_ov = 0
+        self.sm70_host_kv_cache = SM70HostKVDeviceCache(
+            num_layers=self.layer_num,
+            head_num=self.head_num,
+            head_dim=self.head_dim,
+            store_dtype=self.store_dtype,
+            device=torch.device(self.device),
+            cache_tokens=cache_tokens,
+            max_overflow_pages=max_ov,
+            max_batch_rows=64,
+            max_topk=2064,
+        )
+        self.k_data_ptrs = torch.tensor(
+            [x.data_ptr() for x in self.k_buffer],
+            dtype=torch.uint64,
+            device=self.device,
+        )
+        self.v_data_ptrs = torch.tensor(
+            [x.data_ptr() for x in self.v_buffer],
+            dtype=torch.uint64,
+            device=self.device,
+        )
+        self.data_ptrs = torch.cat([self.k_data_ptrs, self.v_data_ptrs], dim=0)
+        self.data_strides = torch.tensor(
+            [
+                np.prod(x.shape[1:]) * x.dtype.itemsize
+                for x in self.k_buffer + self.v_buffer
+            ],
+            device=self.device,
+        )
+        host_gb = (
+            sum(get_tensor_size_bytes(x) for x in self.k_buffer)
+            + sum(get_tensor_size_bytes(x) for x in self.v_buffer)
+        ) / GB
+        logger.info(
+            "SM70 Host-KV: pinned %.2f GB Host RAM KV (%d layers x %d tokens, D=%d, dtype=%s).",
+            host_gb,
+            self.layer_num,
+            self.size,
+            self.head_dim,
+            self.dtype,
+        )
+
+    def get_kv_size_bytes(self):
+        k_bytes = sum(get_tensor_size_bytes(x) for x in self.sm70_host_kv_cache.gpu_k_cache)
+        v_bytes = sum(get_tensor_size_bytes(x) for x in self.sm70_host_kv_cache.gpu_v_cache)
+        return k_bytes, v_bytes
+
+    def set_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+    ):
+        layer_id = layer_id_override if layer_id_override is not None else layer.layer_id
+        lo = layer_id - self.start_layer
+        if loc.numel() == 0:
+            return
+        if cache_k.dtype != torch.float16:
+            cache_k = cache_k.to(torch.float16)
+            cache_v = cache_v.to(torch.float16)
+        ks = k_scale if isinstance(k_scale, torch.Tensor) else None
+        vs = v_scale if isinstance(v_scale, torch.Tensor) else None
+        self.sm70_host_kv_cache.write(
+            lo,
+            cache_k,
+            cache_v,
+            self.k_buffer[lo],
+            self.v_buffer[lo],
+            loc,
+            k_scale=ks,
+            v_scale=vs,
+        )
+
+    def set_kv_buffer_prefix_valid(
+        self,
+        layer: RadixAttention,
+        loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+    ):
+        layer_id = layer_id_override if layer_id_override is not None else layer.layer_id
+        lo = layer_id - self.start_layer
+        if loc_2d.numel() == 0:
+            return
+        if cache_k.dtype != torch.float16:
+            cache_k = cache_k.to(torch.float16)
+            cache_v = cache_v.to(torch.float16)
+        ks = k_scale if isinstance(k_scale, torch.Tensor) else None
+        vs = v_scale if isinstance(v_scale, torch.Tensor) else None
+        self.sm70_host_kv_cache.write(
+            lo,
+            cache_k,
+            cache_v,
+            self.k_buffer[lo],
+            self.v_buffer[lo],
+            loc_2d.reshape(-1),
+            k_scale=ks,
+            v_scale=vs,
+            commit_lens=commit_lens,
+            block_size=int(loc_2d.shape[1]),
+        )
+
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        super().move_kv_cache(tgt_loc, src_loc)
+        self.sm70_host_kv_cache.clear_cache()
 
 
 class NoOpMHATokenToKVPool(MHATokenToKVPool):
@@ -1811,6 +1967,12 @@ class HybridLinearKVPool(KVCache):
     def _wait_for_layer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+
+    def get_host_kv_cache(self):
+        return getattr(self.full_kv_pool, "sm70_host_kv_cache", None)
+
+    def get_host_kv_layer_offset(self, layer_id: int) -> int:
+        return self._transfer_full_attention_id(layer_id)
 
     def get_key_buffer(self, layer_id: int):
         self._wait_for_layer(layer_id)

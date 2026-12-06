@@ -185,6 +185,8 @@ def sm70_cuda_qsa_prefill(
     seq_lens,
     softmax_scale,
     page_size=None,
+    host_kv_cache=None,
+    layer_offset: int = 0,
 ):
     """Run exact-shape QSA chunk-prefill directly from E5M2 or FP16 KV."""
     if os.environ.get("SGLANG_SM70_QSA_GROUPED_PREFILL", "0") == "1":
@@ -201,6 +203,8 @@ def sm70_cuda_qsa_prefill(
                 seq_lens,
                 softmax_scale,
                 page_size,
+                host_kv_cache=host_kv_cache,
+                layer_offset=layer_offset,
             )
             if result is not None:
                 return result
@@ -208,14 +212,22 @@ def sm70_cuda_qsa_prefill(
     if ext is None:
         raise RuntimeError("SM70 CUDA QSA prefill extension is unavailable.")
     output = torch.empty_like(q)
+    k_view = _qsa_cache_view(k_cache)
+    v_view = _qsa_cache_view(v_cache)
+    rtt_i32 = req_to_token.to(dtype=torch.int32).contiguous()
+    ri_i32 = req_indices.to(dtype=torch.int32).contiguous()
+    idx_i32 = indices.to(dtype=torch.int32).contiguous()
+    sl_i32 = seq_lens.to(dtype=torch.int32).contiguous()
+    # Note: for rare non-g12 fallback prefill with pinned Host-KV, sm70_qsa_prefill
+    # reads pinned host K/V directly over CUDA UVA with zero extra staging overhead.
     ext.sm70_qsa_prefill(
         q.contiguous(),
-        _qsa_cache_view(k_cache),
-        _qsa_cache_view(v_cache),
-        req_to_token.to(dtype=torch.int32).contiguous(),
-        req_indices.to(dtype=torch.int32).contiguous(),
-        indices.to(dtype=torch.int32).contiguous(),
-        seq_lens.to(dtype=torch.int32).contiguous(),
+        k_view,
+        v_view,
+        rtt_i32,
+        ri_i32,
+        idx_i32,
+        sl_i32,
         float(softmax_scale),
         output,
     )
@@ -231,6 +243,8 @@ def sm70_cuda_qsa_decode(
     indices,
     seq_lens,
     softmax_scale,
+    host_kv_cache=None,
+    layer_offset: int = 0,
 ):
     """Run QSA split-KV decode directly from selected E5M2 or FP16 rows."""
     ext = _load_sm70_cuda_decode_ops()
@@ -244,22 +258,54 @@ def sm70_cuda_qsa_decode(
     partial_lse = torch.empty(
         (batch, max_splits, heads), dtype=torch.float32, device=q.device
     )
-    seq_lens = seq_lens.to(dtype=torch.int32).contiguous()
-    indices = indices.to(dtype=torch.int32).contiguous()
-    ext.sm70_qsa_decode(
-        q.contiguous(),
-        _qsa_cache_view(k_cache),
-        _qsa_cache_view(v_cache),
-        req_to_token.to(dtype=torch.int32).contiguous(),
-        req_indices.to(dtype=torch.int32).contiguous(),
-        indices,
-        seq_lens,
-        max_splits,
-        QSA_DECODE_TOKENS_PER_SPLIT,
-        float(softmax_scale),
-        partial_o,
-        partial_lse,
-    )
+    seq_lens = seq_lens if (seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()) else seq_lens.to(dtype=torch.int32).contiguous()
+    indices = indices if (indices.dtype == torch.int32 and indices.is_contiguous()) else indices.to(dtype=torch.int32).contiguous()
+    rtt_arg = req_to_token if (req_to_token.dtype == torch.int32 and req_to_token.is_contiguous()) else req_to_token.to(dtype=torch.int32).contiguous()
+    ri_arg = req_indices if (req_indices.dtype == torch.int32 and req_indices.is_contiguous()) else req_indices.to(dtype=torch.int32).contiguous()
+    k_view = _qsa_cache_view(k_cache)
+    v_view = _qsa_cache_view(v_cache)
+    if host_kv_cache is not None and not k_cache.is_cuda and hasattr(ext, "sm70_qsa_decode_hostkv"):
+        ext.sm70_qsa_decode_hostkv(
+            q.contiguous(),
+            host_kv_cache.gpu_k_cache[layer_offset],
+            host_kv_cache.gpu_v_cache[layer_offset],
+            k_view,
+            v_view,
+            host_kv_cache.miss_k_buf,
+            host_kv_cache.miss_v_buf,
+            host_kv_cache.cache_tags[layer_offset],
+            host_kv_cache.cache_stamps[layer_offset],
+            host_kv_cache.step_counters[layer_offset],
+            host_kv_cache.miss_pages,
+            host_kv_cache.fetch_page_ids,
+            host_kv_cache.fetch_dst_pages,
+            host_kv_cache.counters,
+            host_kv_cache.stats_accum[layer_offset],
+            rtt_arg,
+            ri_arg,
+            indices,
+            seq_lens,
+            max_splits,
+            QSA_DECODE_TOKENS_PER_SPLIT,
+            float(softmax_scale),
+            partial_o,
+            partial_lse,
+        )
+    else:
+        ext.sm70_qsa_decode(
+            q.contiguous(),
+            k_view,
+            v_view,
+            rtt_arg,
+            ri_arg,
+            indices,
+            seq_lens,
+            max_splits,
+            QSA_DECODE_TOKENS_PER_SPLIT,
+            float(softmax_scale),
+            partial_o,
+            partial_lse,
+        )
     if (
         1 <= batch <= 256
         and heads in (4, 6)
@@ -356,6 +402,8 @@ def sm70_cuda_dflash_sliding_verify(
     sliding_window_size: int,
     softmax_scale: float,
     out=None,
+    host_kv_cache=None,
+    layer_offset: int = 0,
 ):
     """Volta WMMA split-KV sliding-window causal verify attention for DFlash2 (D=128, HKV=1)."""
     ext = _load_sm70_cuda_decode_ops()
@@ -370,18 +418,48 @@ def sm70_cuda_dflash_sliding_verify(
     # Transient allocations are pooled into CUDA graph private memory during capture.
     partial_o = torch.empty((B, num_splits, T, HQ, 128), dtype=torch.float16, device=q.device)
     partial_lse = torch.empty((B, num_splits, T, HQ), dtype=torch.float32, device=q.device)
-    ext.sm70_dflash_sliding_verify(
-        q.contiguous(),
-        _qsa_cache_view(k_cache).view(-1, 1, 128),
-        _qsa_cache_view(v_cache).view(-1, 1, 128),
-        req_to_token,
-        req_pool_indices.to(dtype=torch.int32).contiguous(),
-        prefix_lens.to(dtype=torch.int32).contiguous(),
-        T,
-        int(sliding_window_size),
-        float(softmax_scale),
-        partial_o,
-        partial_lse,
-        out,
-    )
+    k_view = _qsa_cache_view(k_cache).view(-1, 1, 128)
+    v_view = _qsa_cache_view(v_cache).view(-1, 1, 128)
+    rpi_arg = req_pool_indices if (req_pool_indices.dtype == torch.int32 and req_pool_indices.is_contiguous()) else req_pool_indices.to(dtype=torch.int32).contiguous()
+    pl_arg = prefix_lens if (prefix_lens.dtype == torch.int32 and prefix_lens.is_contiguous()) else prefix_lens.to(dtype=torch.int32).contiguous()
+    if host_kv_cache is not None and not k_cache.is_cuda and hasattr(ext, "sm70_dflash_sliding_verify_hostkv"):
+        ext.sm70_dflash_sliding_verify_hostkv(
+            q.contiguous(),
+            host_kv_cache.gpu_k_cache[layer_offset].view(-1, 1, 128),
+            host_kv_cache.gpu_v_cache[layer_offset].view(-1, 1, 128),
+            k_view,
+            v_view,
+            host_kv_cache.cache_tags[layer_offset],
+            host_kv_cache.cache_stamps[layer_offset],
+            host_kv_cache.step_counters[layer_offset],
+            host_kv_cache.miss_pages,
+            host_kv_cache.fetch_page_ids,
+            host_kv_cache.fetch_dst_pages,
+            host_kv_cache.counters,
+            host_kv_cache.stats_accum[layer_offset],
+            req_to_token,
+            rpi_arg,
+            pl_arg,
+            T,
+            int(sliding_window_size),
+            float(softmax_scale),
+            partial_o,
+            partial_lse,
+            out,
+        )
+    else:
+        ext.sm70_dflash_sliding_verify(
+            q.contiguous(),
+            k_view,
+            v_view,
+            req_to_token,
+            rpi_arg,
+            pl_arg,
+            T,
+            int(sliding_window_size),
+            float(softmax_scale),
+            partial_o,
+            partial_lse,
+            out,
+        )
     return out

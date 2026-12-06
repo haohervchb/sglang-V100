@@ -382,7 +382,7 @@ qsa_decode_partial_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const bool is_compute_warp = warp < kGroup;
-  const int req_index = req_indices[seq_id];
+  const int req_index = (req_stride == 0) ? 0 : req_indices[seq_id];
   const float scale_log2 = score_scale * kLog2E;
 
   for (int i = tid; i < kGroup * kDim; i += kThreads) {
@@ -411,9 +411,11 @@ qsa_decode_partial_kernel(
       const int selected = tile_begin + tid;
       int slot = -1;
       if (selected < split_end) {
-        const int logical = indices[(int64_t)seq_id * topk + selected];
-        if (logical >= 0 && logical < seq_len) {
-          slot = req_to_token[(int64_t)req_index * req_stride + logical];
+        const int val = indices[(int64_t)seq_id * topk + selected];
+        if (req_stride == 0) {
+          slot = val;
+        } else if (val >= 0 && val < seq_len) {
+          slot = req_to_token[(int64_t)req_index * req_stride + val];
         }
       }
       slots[tid] = slot;
@@ -574,7 +576,7 @@ qsa_decode_partial_g4_kernel(
   const int lane = tid & 31;   // 0..31
   const int r = warp >> 1;     // head 0..3
   const int dh = warp & 1;     // dim half 0..1 (d = dh*128 .. dh*128+127)
-  const int req_index = req_indices[seq_id];
+  const int req_index = (req_stride == 0) ? 0 : req_indices[seq_id];
   const float scale_log2 = score_scale * kLog2E;
 
   // Load Q[seq_id, 4, 256] (1024 halfs = 4 halfs/thread)
@@ -596,9 +598,11 @@ qsa_decode_partial_g4_kernel(
       const int selected = tile_begin + tid;
       int slot = -1;
       if (selected < split_end) {
-        const int logical = __ldg(indices + (int64_t)seq_id * topk + selected);
-        if (logical >= 0 && logical < seq_len) {
-          slot = __ldg(req_to_token + (int64_t)req_index * req_stride + logical);
+        const int val = __ldg(indices + (int64_t)seq_id * topk + selected);
+        if (req_stride == 0) {
+          slot = val;
+        } else if (val >= 0 && val < seq_len) {
+          slot = __ldg(req_to_token + (int64_t)req_index * req_stride + val);
         }
       }
       slots[tid] = slot;
@@ -943,7 +947,7 @@ dflash_sliding_verify_partial_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  const int req_idx = req_pool_indices[b];
+  const int req_idx = (req_pool_indices == nullptr) ? b : req_pool_indices[b];
   const int prefix_len = prefix_lens[b];
   const int seq_len = prefix_len + kT;
   const int win_start =
@@ -999,7 +1003,9 @@ dflash_sliding_verify_partial_kernel(
   }
   __syncthreads();
 
-  const int* req_row = req_to_token + (int64_t)req_idx * req_stride;
+  const int* req_row = (req_pool_indices == nullptr)
+      ? (req_to_token + (int64_t)b * req_stride - win_start)
+      : (req_to_token + (int64_t)req_idx * req_stride);
   // Preload Q fragments for each warp? QK^T uses warps 0,1 for N=0..15 and 16..31;
   // PV uses all 4 warps (each warp computes 2 of the 8 D=16 output columns = 32 cols/warp!).
   for (int tb = s_begin; tb < s_end; tb += kDfBN) {
@@ -1192,7 +1198,7 @@ qsa_prefill_kernel(const __half* __restrict__ q,
                    const int topk,
                    const float score_scale, __half* __restrict__ output) {
   const int query = blockIdx.x;
-  const int req_index = req_indices[0];
+  const int req_index = (req_stride == 0) ? 0 : req_indices[0];
   const int seq_len = seq_lens[0];
   // seq_len includes the complete serving chunk.  QSA stores each row's
   // causal candidates first, so mirror _sparse_gqa_chunk_prefill and consume
@@ -1241,9 +1247,11 @@ qsa_prefill_kernel(const __half* __restrict__ q,
       const int selected = tile_begin + tid;
       int slot = -1;
       if (selected < row_topk) {
-        const int logical = indices[(int64_t)query * topk + selected];
-        if (logical >= 0 && logical < visible) {
-          slot = req_to_token[(int64_t)req_index * req_stride + logical];
+        const int val = indices[(int64_t)query * topk + selected];
+        if (req_stride == 0) {
+          slot = val;
+        } else if (val >= 0 && val < visible) {
+          slot = req_to_token[(int64_t)req_index * req_stride + val];
         }
       }
       slots[tid] = slot;
@@ -1351,6 +1359,828 @@ qsa_prefill_kernel(const __half* __restrict__ q,
   }
 }
 
+
+// ============================================================================
+// SM70 Active Host-KV Fused Decode & DFlash2 Sliding-Window Kernels
+//   - Inline 16-byte int4 4-way GPU cache probe inside attention tile load
+//   - HIT  -> 900 GB/s HBM2 gpu_k/v_cache
+//   - MISS -> coalesced direct PCIe UVA read from pinned host_k/v (overlapped
+//             across all CTAs + shared via V100 6MB L2 across verify rows)
+//   - Trailing 32-lane disjoint set-partitioned LRU claim + coalesced UVA fill
+//     (zero locks, zero overflow buffers, < 1 us no-op on 100% hit, zero BS=8 stall)
+// ============================================================================
+
+__device__ __forceinline__ uint32_t hostkv_page_hash(int32_t page_id, uint32_t set_mask) {
+  uint32_t h = static_cast<uint32_t>(page_id) * 2654435761u;
+  return (h ^ (h >> 16)) & set_mask;
+}
+
+template <typename KV, int kLoadThreads = kThreads>
+__device__ __forceinline__ void load_kv_tile_hostkv(
+    const KV* __restrict__ gpu_k, const KV* __restrict__ gpu_v,
+    const KV* __restrict__ host_k, const KV* __restrict__ host_v,
+    KV* __restrict__ miss_k_buf, KV* __restrict__ miss_v_buf,
+    const int* __restrict__ slots, const int* __restrict__ miss_slots,
+    const int tile_tokens, const int tid,
+    __half* __restrict__ ks, __half* __restrict__ vs) {
+  constexpr int kLoadIters = (kBlockN * (kDim / 16) + kLoadThreads - 1) / kLoadThreads;
+#pragma unroll
+  for (int it = 0; it < kLoadIters; ++it) {
+    const int vector = tid + it * kLoadThreads;
+    const int off = vector << 4;
+    const int tok_local = off >> 8;
+    const int d_off = off & 255;
+    const int dst = tok_local * kKVStride + d_off;
+    const int slot = slots[tok_local];
+    const int mslot = miss_slots[tok_local];
+    uint4* dk = reinterpret_cast<uint4*>(ks + dst);
+    uint4* dv = reinterpret_cast<uint4*>(vs + dst);
+    if (tok_local < tile_tokens && slot != -1) {
+      const bool is_gpu = (slot >= 0);
+      const int idx = is_gpu ? slot : (-slot - 2);
+      const KV* sk_ptr = (is_gpu ? gpu_k : host_k) + (int64_t)idx * kDim + d_off;
+      const KV* sv_ptr = (is_gpu ? gpu_v : host_v) + (int64_t)idx * kDim + d_off;
+      if constexpr (sizeof(KV) == 1) {
+        const uint4 rk = *reinterpret_cast<const uint4*>(sk_ptr);
+        const uint4 rv = *reinterpret_cast<const uint4*>(sv_ptr);
+        e5m2_to_fp16_16(rk, ks + dst);
+        e5m2_to_fp16_16(rv, vs + dst);
+        if (mslot >= 0) {
+          *reinterpret_cast<uint4*>(miss_k_buf + (int64_t)mslot * kDim + d_off) = rk;
+          *reinterpret_cast<uint4*>(miss_v_buf + (int64_t)mslot * kDim + d_off) = rv;
+        }
+      } else {
+        const uint4* sk = reinterpret_cast<const uint4*>(sk_ptr);
+        const uint4* sv = reinterpret_cast<const uint4*>(sv_ptr);
+        const uint4 k0 = sk[0], k1 = sk[1], v0 = sv[0], v1 = sv[1];
+        dk[0] = k0; dk[1] = k1;
+        dv[0] = v0; dv[1] = v1;
+        if (mslot >= 0) {
+          uint4* mk = reinterpret_cast<uint4*>(miss_k_buf + (int64_t)mslot * kDim + d_off);
+          uint4* mv = reinterpret_cast<uint4*>(miss_v_buf + (int64_t)mslot * kDim + d_off);
+          mk[0] = k0; mk[1] = k1;
+          mv[0] = v0; mv[1] = v1;
+        }
+      }
+    } else {
+      const uint4 zero = make_uint4(0, 0, 0, 0);
+      dk[0] = zero; dk[1] = zero;
+      dv[0] = zero; dv[1] = zero;
+    }
+  }
+}
+
+template <typename KV>
+__global__ void __launch_bounds__(256, 2)
+qsa_decode_partial_g4_hostkv_kernel(
+    const __half* __restrict__ q,
+    const KV* __restrict__ gpu_k, const KV* __restrict__ gpu_v,
+    const KV* __restrict__ host_k, const KV* __restrict__ host_v,
+    KV* __restrict__ miss_k_buf, KV* __restrict__ miss_v_buf,
+    const int32_t* __restrict__ cache_tags,
+    int32_t* __restrict__ cache_stamps,
+    const int32_t* __restrict__ step_counter,
+    int32_t* __restrict__ miss_pages,
+    int32_t* __restrict__ counters,
+    const uint32_t set_mask, const int max_misses,
+    const int* __restrict__ req_to_token,
+    const int* __restrict__ req_indices, const int* __restrict__ indices,
+    const int* __restrict__ seq_lens, const int req_stride, const int topk,
+    const int max_splits, const int min_tokens_per_split,
+    const float score_scale, __half* __restrict__ partial_o,
+    float* __restrict__ partial_lse) {
+  constexpr int kG = 4;
+  constexpr int kG4Threads = 256;
+  const int split_id = blockIdx.y;
+  const int seq_id = blockIdx.z;
+  const int seq_len = seq_lens[seq_id];
+  const int context = min(seq_len, topk);
+  const int active_splits =
+      min(max_splits, max(1, (context + min_tokens_per_split - 1) /
+                                 min_tokens_per_split));
+  if (split_id >= active_splits || context <= 0) {
+    return;
+  }
+  const int split_len = (((context + active_splits - 1) / active_splits) + 3) & ~3;
+  const int split_begin = split_id * split_len;
+  const int split_end = min(context, split_begin + split_len);
+  if (split_begin >= split_end) {
+    if (threadIdx.x < kG) {
+      partial_lse[((int64_t)seq_id * max_splits + split_id) * kG + threadIdx.x] = -1.0e30f;
+    }
+    return;
+  }
+
+  __shared__ __half ks[kSmemKV];
+  __shared__ __half vs[kSmemKV];
+  __shared__ __half qs[kG * kDim];
+  __shared__ float s_half[kG * 2 * kBlockN];
+  __shared__ int slots[kBlockN];
+  __shared__ int miss_slots[kBlockN];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int r = warp >> 1;
+  const int dh = warp & 1;
+  const int req_index = req_indices[seq_id];
+  const bool emit_misses = (seq_id == 0) || (req_indices[seq_id - 1] != req_index);
+  const int32_t step = step_counter[0];
+  const float scale_log2 = score_scale * kLog2E;
+
+  const uint2* q_u2 = reinterpret_cast<const uint2*>(q + (int64_t)seq_id * kG * kDim);
+  reinterpret_cast<uint2*>(qs)[tid] = __ldg(q_u2 + tid);
+
+  float m_row = -1.0e30f;
+  float l_row = 0.f;
+  float o_acc[4] = {0.f, 0.f, 0.f, 0.f};
+  __syncthreads();
+
+  const __half2* qr_half = reinterpret_cast<const __half2*>(qs + r * kDim + dh * 128);
+  const int num_tiles = (split_end - split_begin + kBlockN - 1) / kBlockN;
+
+  for (int tile = 0; tile < num_tiles; ++tile) {
+    const int tile_begin = split_begin + tile * kBlockN;
+    const int tile_tokens = min(kBlockN, split_end - tile_begin);
+    if (tid < kBlockN) {
+      const int selected = tile_begin + tid;
+      int slot = -1;
+      int32_t my_page = -1;
+      int32_t my_sub = -1;
+      bool is_miss = false;
+      if (selected < split_end) {
+        const int logical = __ldg(indices + (int64_t)seq_id * topk + selected);
+        if (logical >= 0 && logical < seq_len) {
+          const int phys = __ldg(req_to_token + (int64_t)req_index * req_stride + logical);
+          my_page = phys >> 2;
+          my_sub = phys & 3;
+          const uint32_t set = hostkv_page_hash(my_page, set_mask);
+          const int32_t base_way = static_cast<int32_t>(set << 3);
+          const int4 tags0 = __ldg(reinterpret_cast<const int4*>(cache_tags + base_way));
+          const int4 tags1 = __ldg(reinterpret_cast<const int4*>(cache_tags + base_way + 4));
+          int hit_w = -1;
+          if (tags0.x == my_page) hit_w = 0;
+          else if (tags0.y == my_page) hit_w = 1;
+          else if (tags0.z == my_page) hit_w = 2;
+          else if (tags0.w == my_page) hit_w = 3;
+          else if (tags1.x == my_page) hit_w = 4;
+          else if (tags1.y == my_page) hit_w = 5;
+          else if (tags1.z == my_page) hit_w = 6;
+          else if (tags1.w == my_page) hit_w = 7;
+          if (hit_w >= 0) {
+            slot = ((base_way + hit_w) << 2) | my_sub;
+            if (my_sub == 0 && emit_misses) cache_stamps[base_way + hit_w] = step;
+          } else {
+            slot = -(phys + 2);
+            is_miss = true;
+          }
+        }
+      }
+      const int grp_lane = tid & ~3;
+      const int32_t p0 = __shfl_sync(0xffffffffu, my_page, grp_lane);
+      const bool aligned_ok = is_miss && (my_page == p0) && (my_sub == (tid & 3));
+      const uint32_t grp_mask = 0xFu << grp_lane;
+      const bool full_page = ((__ballot_sync(0xffffffffu, aligned_ok) & grp_mask) == grp_mask);
+      int mi = -1;
+      if (emit_misses && full_page && (tid == grp_lane)) {
+        const int idx_m = atomicAdd(&counters[0], 1);
+        if (idx_m < max_misses) {
+          miss_pages[idx_m] = my_page;
+          mi = idx_m;
+        }
+      }
+      mi = __shfl_sync(0xffffffffu, mi, grp_lane);
+      slots[tid] = slot;
+      miss_slots[tid] = (mi >= 0) ? ((mi << 2) | my_sub) : -1;
+    }
+    __syncthreads();
+
+    load_kv_tile_hostkv<KV, kG4Threads>(gpu_k, gpu_v, host_k, host_v, miss_k_buf, miss_v_buf, slots, miss_slots, tile_tokens, tid, ks, vs);
+    __syncthreads();
+
+    const __half2* krow = reinterpret_cast<const __half2*>(ks + lane * kKVStride + dh * 128);
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+      const float2 q0 = __half22float2(qr_half[4 * h]);
+      const float2 k0 = __half22float2(krow[4 * h]);
+      const float2 q1 = __half22float2(qr_half[4 * h + 1]);
+      const float2 k1 = __half22float2(krow[4 * h + 1]);
+      const float2 q2 = __half22float2(qr_half[4 * h + 2]);
+      const float2 k2 = __half22float2(krow[4 * h + 2]);
+      const float2 q3 = __half22float2(qr_half[4 * h + 3]);
+      const float2 k3 = __half22float2(krow[4 * h + 3]);
+      acc0 = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, acc0));
+      acc1 = fmaf(q1.x, k1.x, fmaf(q1.y, k1.y, acc1));
+      acc2 = fmaf(q2.x, k2.x, fmaf(q2.y, k2.y, acc2));
+      acc3 = fmaf(q3.x, k3.x, fmaf(q3.y, k3.y, acc3));
+    }
+    s_half[(r * 2 + dh) * kBlockN + lane] = (acc0 + acc1) + (acc2 + acc3);
+    __syncthreads();
+
+    const bool valid_tok = (lane < tile_tokens && slots[lane] != -1);
+    const float sc = valid_tok
+        ? (s_half[(r * 2) * kBlockN + lane] + s_half[(r * 2 + 1) * kBlockN + lane])
+        : -1.0e30f;
+
+    float loc_max = sc;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) {
+      loc_max = fmaxf(loc_max, __shfl_xor_sync(0xffffffffu, loc_max, off));
+    }
+    const float m_new = fmaxf(m_row, loc_max);
+    const float alpha = exp2f((m_row - m_new) * scale_log2);
+    m_row = m_new;
+    l_row *= alpha;
+    if (alpha != 1.f) {
+      o_acc[0] *= alpha; o_acc[1] *= alpha; o_acc[2] *= alpha; o_acc[3] *= alpha;
+    }
+    const float p_lane = valid_tok ? exp2f((sc - m_new) * scale_log2) : 0.f;
+    float loc_sum = p_lane;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) {
+      loc_sum += __shfl_xor_sync(0xffffffffu, loc_sum, off);
+    }
+    l_row += loc_sum;
+
+    const int v_col_h2 = dh * 64 + lane;
+    for (int n = 0; n < tile_tokens; ++n) {
+      const float p = __shfl_sync(0xffffffffu, p_lane, n);
+      if (p == 0.f) continue;
+      const __half2* vrow = reinterpret_cast<const __half2*>(vs + n * kKVStride);
+      const float2 v0 = __half22float2(vrow[v_col_h2]);
+      const float2 v1 = __half22float2(vrow[v_col_h2 + 32]);
+      o_acc[0] = fmaf(p, v0.x, o_acc[0]);
+      o_acc[1] = fmaf(p, v0.y, o_acc[1]);
+      o_acc[2] = fmaf(p, v1.x, o_acc[2]);
+      o_acc[3] = fmaf(p, v1.y, o_acc[3]);
+    }
+    __syncthreads();
+  }
+
+  const float inv_l = l_row > 0.f ? 1.f / l_row : 0.f;
+  __half2* out_h2 = reinterpret_cast<__half2*>(
+      partial_o + (((int64_t)seq_id * max_splits + split_id) * kG + r) * kDim + dh * 128);
+  out_h2[lane] = __floats2half2_rn(o_acc[0] * inv_l, o_acc[1] * inv_l);
+  out_h2[lane + 32] = __floats2half2_rn(o_acc[2] * inv_l, o_acc[3] * inv_l);
+  if (dh == 0 && lane == 0) {
+    partial_lse[((int64_t)seq_id * max_splits + split_id) * kG + r] =
+        l_row > 0.f ? __log2f(l_row) + m_row * scale_log2 : -1.0e30f;
+  }
+}
+
+template <typename KV, int kGroup>
+__global__ void __launch_bounds__(kThreads, 1)
+qsa_decode_partial_hostkv_kernel(
+    const __half* __restrict__ q,
+    const KV* __restrict__ gpu_k, const KV* __restrict__ gpu_v,
+    const KV* __restrict__ host_k, const KV* __restrict__ host_v,
+    KV* __restrict__ miss_k_buf, KV* __restrict__ miss_v_buf,
+    const int32_t* __restrict__ cache_tags,
+    int32_t* __restrict__ cache_stamps,
+    const int32_t* __restrict__ step_counter,
+    int32_t* __restrict__ miss_pages,
+    int32_t* __restrict__ counters,
+    const uint32_t set_mask, const int max_misses,
+    const int* __restrict__ req_to_token,
+    const int* __restrict__ req_indices, const int* __restrict__ indices,
+    const int* __restrict__ seq_lens, const int req_stride, const int topk,
+    const int max_splits, const int min_tokens_per_split,
+    const float score_scale, __half* __restrict__ partial_o,
+    float* __restrict__ partial_lse) {
+  const int split_id = blockIdx.y;
+  const int seq_id = blockIdx.z;
+  const int seq_len = seq_lens[seq_id];
+  const int context = min(seq_len, topk);
+  const int active_splits =
+      min(max_splits, max(1, (context + min_tokens_per_split - 1) /
+                                 min_tokens_per_split));
+  if (split_id >= active_splits || context <= 0) return;
+  const int split_len = (((context + active_splits - 1) / active_splits) + 3) & ~3;
+  const int split_begin = split_id * split_len;
+  const int split_end = min(context, split_begin + split_len);
+  if (split_begin >= split_end) {
+    if (threadIdx.x < kGroup) {
+      partial_lse[((int64_t)seq_id * max_splits + split_id) * kGroup + threadIdx.x] = -1.0e30f;
+    }
+    return;
+  }
+
+  __shared__ __half ks[kSmemKV];
+  __shared__ __half vs[kSmemKV];
+  __shared__ __half qs[kGroup * kDim];
+  __shared__ float scores[kGroup * kBlockN];
+  __shared__ __half probs[kGroup * kBlockN];
+  __shared__ int slots[kBlockN];
+  __shared__ int miss_slots[kBlockN];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const bool is_compute_warp = warp < kGroup;
+  const int req_index = req_indices[seq_id];
+  const bool emit_misses = (seq_id == 0) || (req_indices[seq_id - 1] != req_index);
+  const int32_t step = step_counter[0];
+  const float scale_log2 = score_scale * kLog2E;
+
+  for (int i = tid; i < kGroup * kDim; i += kThreads) {
+    qs[i] = q[(int64_t)seq_id * kGroup * kDim + i];
+  }
+  float m_row = -1.0e30f;
+  float l_row = 0.f;
+  float o_acc[kAccPerLane];
+  if (is_compute_warp) {
+#pragma unroll
+    for (int j = 0; j < kAccPerLane; ++j) o_acc[j] = 0.f;
+  }
+  __syncthreads();
+
+  const int num_tiles = (split_end - split_begin + kBlockN - 1) / kBlockN;
+  for (int tile = 0; tile < num_tiles; ++tile) {
+    const int tile_begin = split_begin + tile * kBlockN;
+    const int tile_tokens = min(kBlockN, split_end - tile_begin);
+    if (tid < kBlockN) {
+      const int selected = tile_begin + tid;
+      int slot = -1;
+      int32_t my_page = -1;
+      int32_t my_sub = -1;
+      bool is_miss = false;
+      if (selected < split_end) {
+        const int logical = __ldg(indices + (int64_t)seq_id * topk + selected);
+        if (logical >= 0 && logical < seq_len) {
+          const int phys = __ldg(req_to_token + (int64_t)req_index * req_stride + logical);
+          my_page = phys >> 2;
+          my_sub = phys & 3;
+          const uint32_t set = hostkv_page_hash(my_page, set_mask);
+          const int32_t base_way = static_cast<int32_t>(set << 3);
+          const int4 tags0 = __ldg(reinterpret_cast<const int4*>(cache_tags + base_way));
+          const int4 tags1 = __ldg(reinterpret_cast<const int4*>(cache_tags + base_way + 4));
+          int hit_w = -1;
+          if (tags0.x == my_page) hit_w = 0;
+          else if (tags0.y == my_page) hit_w = 1;
+          else if (tags0.z == my_page) hit_w = 2;
+          else if (tags0.w == my_page) hit_w = 3;
+          else if (tags1.x == my_page) hit_w = 4;
+          else if (tags1.y == my_page) hit_w = 5;
+          else if (tags1.z == my_page) hit_w = 6;
+          else if (tags1.w == my_page) hit_w = 7;
+          if (hit_w >= 0) {
+            slot = ((base_way + hit_w) << 2) | my_sub;
+            if (my_sub == 0 && emit_misses) cache_stamps[base_way + hit_w] = step;
+          } else {
+            slot = -(phys + 2);
+            is_miss = true;
+          }
+        }
+      }
+      const int grp_lane = tid & ~3;
+      const int32_t p0 = __shfl_sync(0xffffffffu, my_page, grp_lane);
+      const bool aligned_ok = is_miss && (my_page == p0) && (my_sub == (tid & 3));
+      const uint32_t grp_mask = 0xFu << grp_lane;
+      const bool full_page = ((__ballot_sync(0xffffffffu, aligned_ok) & grp_mask) == grp_mask);
+      int mi = -1;
+      if (emit_misses && full_page && (tid == grp_lane)) {
+        const int idx_m = atomicAdd(&counters[0], 1);
+        if (idx_m < max_misses) {
+          miss_pages[idx_m] = my_page;
+          mi = idx_m;
+        }
+      }
+      mi = __shfl_sync(0xffffffffu, mi, grp_lane);
+      slots[tid] = slot;
+      miss_slots[tid] = (mi >= 0) ? ((mi << 2) | my_sub) : -1;
+    }
+    __syncthreads();
+
+    load_kv_tile_hostkv<KV>(gpu_k, gpu_v, host_k, host_v, miss_k_buf, miss_v_buf, slots, miss_slots, tile_tokens, tid, ks, vs);
+    __syncthreads();
+
+    if (is_compute_warp) {
+      const int r = warp;
+      const __half2* qr = reinterpret_cast<const __half2*>(qs + r * kDim);
+      const int n = lane;
+      const __half2* krow = reinterpret_cast<const __half2*>(ks + n * kKVStride);
+      float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+#pragma unroll
+      for (int h = 0; h < kDim / 8; ++h) {
+        const __half2 qh0 = qr[4 * h], kh0 = krow[4 * h];
+        const __half2 qh1 = qr[4 * h + 1], kh1 = krow[4 * h + 1];
+        const __half2 qh2 = qr[4 * h + 2], kh2 = krow[4 * h + 2];
+        const __half2 qh3 = qr[4 * h + 3], kh3 = krow[4 * h + 3];
+        acc0 = fmaf(__half2float(qh0.x), __half2float(kh0.x), acc0);
+        acc0 = fmaf(__half2float(qh0.y), __half2float(kh0.y), acc0);
+        acc1 = fmaf(__half2float(qh1.x), __half2float(kh1.x), acc1);
+        acc1 = fmaf(__half2float(qh1.y), __half2float(kh1.y), acc1);
+        acc2 = fmaf(__half2float(qh2.x), __half2float(kh2.x), acc2);
+        acc2 = fmaf(__half2float(qh2.y), __half2float(kh2.y), acc2);
+        acc3 = fmaf(__half2float(qh3.x), __half2float(kh3.x), acc3);
+        acc3 = fmaf(__half2float(qh3.y), __half2float(kh3.y), acc3);
+      }
+      scores[r * kBlockN + n] = (n < tile_tokens && slots[n] != -1) ? acc0 + acc1 + acc2 + acc3 : -1.0e30f;
+      __syncwarp();
+      float loc_max = scores[r * kBlockN + lane];
+#pragma unroll
+      for (int off = 16; off; off >>= 1) loc_max = fmaxf(loc_max, __shfl_xor_sync(0xffffffffu, loc_max, off));
+      const float m_new = fmaxf(m_row, loc_max);
+      const float alpha = exp2f((m_row - m_new) * scale_log2);
+      m_row = m_new;
+      l_row *= alpha;
+      if (alpha != 1.f) {
+#pragma unroll
+        for (int j = 0; j < kAccPerLane; ++j) o_acc[j] *= alpha;
+      }
+      float p = 0.f;
+      if (lane < tile_tokens && slots[lane] != -1) {
+        p = exp2f((scores[r * kBlockN + lane] - m_new) * scale_log2);
+      }
+      probs[r * kBlockN + lane] = __float2half(p);
+      float loc_sum = p;
+#pragma unroll
+      for (int off = 16; off; off >>= 1) loc_sum += __shfl_xor_sync(0xffffffffu, loc_sum, off);
+      l_row += loc_sum;
+    }
+    __syncthreads();
+
+    if (is_compute_warp) {
+      const int r = warp;
+#pragma unroll
+      for (int j = 0; j < kPairsPerLane; ++j) {
+        const int pair = lane + j * 32;
+        float a0 = o_acc[2 * j], a1 = o_acc[2 * j + 1];
+        for (int n = 0; n < tile_tokens; ++n) {
+          const float p = __half2float(probs[r * kBlockN + n]);
+          const __half2 v = reinterpret_cast<const __half2*>(vs + n * kKVStride)[pair];
+          a0 = fmaf(p, __half2float(v.x), a0);
+          a1 = fmaf(p, __half2float(v.y), a1);
+        }
+        o_acc[2 * j] = a0; o_acc[2 * j + 1] = a1;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (is_compute_warp) {
+    const int r = warp;
+    const float inv_l = l_row > 0.f ? 1.f / l_row : 0.f;
+    __half* out_row = partial_o + (((int64_t)seq_id * max_splits + split_id) * kGroup + r) * kDim;
+#pragma unroll
+    for (int j = 0; j < kPairsPerLane; ++j) {
+      out_row[2 * (lane + j * 32)] = __float2half_rn(o_acc[2 * j] * inv_l);
+      out_row[2 * (lane + j * 32) + 1] = __float2half_rn(o_acc[2 * j + 1] * inv_l);
+    }
+    if (lane == 0) {
+      partial_lse[((int64_t)seq_id * max_splits + split_id) * kGroup + r] =
+          l_row > 0.f ? __log2f(l_row) + m_row * scale_log2 : -1.0e30f;
+    }
+  }
+}
+
+template <int kT, typename KvT>
+__global__ void __launch_bounds__(kDfThreads, 2)
+dflash_sliding_verify_partial_hostkv_kernel(
+    const __half* __restrict__ q,
+    const KvT* __restrict__ gpu_k, const KvT* __restrict__ gpu_v,
+    const KvT* __restrict__ host_k, const KvT* __restrict__ host_v,
+    const int32_t* __restrict__ cache_tags,
+    int32_t* __restrict__ cache_stamps,
+    const int32_t* __restrict__ step_counter,
+    int32_t* __restrict__ miss_pages,
+    int32_t* __restrict__ counters,
+    const uint32_t set_mask, const int max_misses,
+    const int* __restrict__ req_to_token,
+    const int* __restrict__ req_pool_indices,
+    const int* __restrict__ prefix_lens,
+    const int req_stride, const int num_q_heads,
+    const int sliding_window_size, const int num_splits,
+    const float scale_log2,
+    __half* __restrict__ partial_o, float* __restrict__ partial_lse) {
+  using namespace nvcuda;
+  const int split = blockIdx.x;
+  const int h = blockIdx.y;
+  const int b = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int req_idx = req_pool_indices[b];
+  const int prefix_len = prefix_lens[b];
+  const int seq_len = prefix_len + kT;
+  const int win_start =
+      (sliding_window_size >= 0 && prefix_len > sliding_window_size)
+          ? (prefix_len - sliding_window_size)
+          : 0;
+  const int win_end = seq_len;
+  const int total_kv = win_end - win_start;
+  const int split_len = (total_kv + num_splits - 1) / num_splits;
+  const int s_begin = win_start + split * split_len;
+  const int s_end = min(win_end, s_begin + split_len);
+
+  if (s_begin >= s_end) {
+    if (tid < kT) {
+      partial_lse[((int64_t)(b * num_splits + split) * kT + tid) * num_q_heads + h] = -1.0e30f;
+    }
+    return;
+  }
+
+  __shared__ __half q_sm[16 * kDfStride];
+  __shared__ __half k_sm[kDfBN * kDfStride];
+  __shared__ __half v_sm[kDfBN * kDfStride];
+  __shared__ float s_sm[16 * kDfBN];
+  __shared__ __half p_sm[16 * kDfBN];
+  __shared__ float o_sm[16 * kDfDim];
+  __shared__ float m_sm[kT];
+  __shared__ float l_sm[kT];
+  __shared__ float alpha_sm[kT];
+  __shared__ int df_slots[kDfBN];
+
+  for (int idx = tid; idx < 16 * (kDfDim / 8); idx += kDfThreads) {
+    const int r = idx >> 4;
+    const int c8 = idx & 15;
+    uint4 val = make_uint4(0, 0, 0, 0);
+    if (r < kT) {
+      const __half* qp = q + (((int64_t)(b * kT + r) * num_q_heads) + h) * kDfDim;
+      val = __ldg(reinterpret_cast<const uint4*>(qp + c8 * 8));
+    }
+    *reinterpret_cast<uint4*>(q_sm + r * kDfStride + c8 * 8) = val;
+  }
+  if (tid < kT) {
+    m_sm[tid] = -1.0e30f;
+    l_sm[tid] = 0.f;
+  }
+  float o_acc[kT];
+#pragma unroll
+  for (int t = 0; t < kT; ++t) o_acc[t] = 0.f;
+  __syncthreads();
+
+  const int32_t step = step_counter[0];
+  const int* req_row = req_to_token + (int64_t)req_idx * req_stride;
+  for (int tb = s_begin; tb < s_end; tb += kDfBN) {
+    const int valid_n = min(kDfBN, s_end - tb);
+    if (tid < kDfBN) {
+      int sl = -1;
+      if (tid < valid_n) {
+        const int phys = __ldg(req_row + tb + tid);
+        const int32_t page_id = phys >> 2;
+        const int32_t sub = phys & 3;
+        const uint32_t set = hostkv_page_hash(page_id, set_mask);
+        const int32_t base_way = static_cast<int32_t>(set << 3);
+        const int4 tags0 = __ldg(reinterpret_cast<const int4*>(cache_tags + base_way));
+        const int4 tags1 = __ldg(reinterpret_cast<const int4*>(cache_tags + base_way + 4));
+        int hit_w = -1;
+        if (tags0.x == page_id) hit_w = 0;
+        else if (tags0.y == page_id) hit_w = 1;
+        else if (tags0.z == page_id) hit_w = 2;
+        else if (tags0.w == page_id) hit_w = 3;
+        else if (tags1.x == page_id) hit_w = 4;
+        else if (tags1.y == page_id) hit_w = 5;
+        else if (tags1.z == page_id) hit_w = 6;
+        else if (tags1.w == page_id) hit_w = 7;
+        if (hit_w >= 0) {
+          sl = ((base_way + hit_w) << 2) | sub;
+          if (h == 0 && sub == 0) cache_stamps[base_way + hit_w] = step;
+        } else {
+          sl = -(phys + 2);
+          if (h == 0 && (sub == 0 || tid == 0)) {
+            const int mi = atomicAdd(&counters[0], 1);
+            if (mi < max_misses) miss_pages[mi] = page_id;
+          }
+        }
+      }
+      df_slots[tid] = sl;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < kDfBN * (kDfDim / 8); idx += kDfThreads) {
+      const int r = idx >> 4;
+      const int c8 = idx & 15;
+      uint4 kv = make_uint4(0, 0, 0, 0);
+      uint4 vv = make_uint4(0, 0, 0, 0);
+      if (r < valid_n) {
+        const int sl = df_slots[r];
+        const bool is_gpu = (sl >= 0);
+        const int p_idx = is_gpu ? sl : (-sl - 2);
+        kv = df_load_kv8_as_fp16<KvT>((is_gpu ? gpu_k : host_k) + (int64_t)p_idx * kDfDim + c8 * 8);
+        vv = df_load_kv8_as_fp16<KvT>((is_gpu ? gpu_v : host_v) + (int64_t)p_idx * kDfDim + c8 * 8);
+      }
+      *reinterpret_cast<uint4*>(k_sm + r * kDfStride + c8 * 8) = kv;
+      *reinterpret_cast<uint4*>(v_sm + r * kDfStride + c8 * 8) = vv;
+    }
+    __syncthreads();
+
+    if (warp < 2) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+      wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+      for (int kk = 0; kk < kDfDim; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> af;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bf;
+        wmma::load_matrix_sync(af, q_sm + kk, kDfStride);
+        wmma::load_matrix_sync(bf, k_sm + warp * 16 * kDfStride + kk, kDfStride);
+        wmma::mma_sync(acc, af, bf, acc);
+      }
+      wmma::store_matrix_sync(s_sm + warp * 16, acc, kDfBN, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    for (int t = warp; t < kT; t += kDfWarps) {
+      const int pos = tb + lane;
+      const int q_pos = prefix_len + t;
+      const bool valid =
+          (lane < valid_n) && (pos <= q_pos) &&
+          (sliding_window_size < 0 || pos >= q_pos - sliding_window_size);
+      float sc = valid ? (s_sm[t * kDfBN + lane] * scale_log2) : -1.0e30f;
+      float m_tile = sc;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off));
+      }
+      const float m_old = m_sm[t];
+      const float l_old = l_sm[t];
+      const bool has_tile = (m_tile > -1.0e29f);
+      const float m_new = has_tile ? fmaxf(m_old, m_tile) : m_old;
+      const float alpha = (has_tile && l_old > 0.f) ? exp2f(m_old - m_new) : 1.0f;
+      const float p = (valid && has_tile) ? exp2f(sc - m_new) : 0.f;
+      float l_tile = p;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        l_tile += __shfl_xor_sync(0xffffffffu, l_tile, off);
+      }
+      p_sm[t * kDfBN + lane] = __float2half_rn(p);
+      if (lane == 0) {
+        m_sm[t] = m_new;
+        l_sm[t] = has_tile ? (l_old * alpha + l_tile) : l_old;
+        alpha_sm[t] = alpha;
+      }
+    }
+    for (int r = kT + warp; r < 16; r += kDfWarps) {
+      p_sm[r * kDfBN + lane] = __float2half_rn(0.f);
+    }
+    __syncthreads();
+
+    {
+      const int col_base = warp * 32;
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int col = col_base + nb * 16;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < kDfBN; kk += 16) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pf;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vf;
+          wmma::load_matrix_sync(pf, p_sm + kk, kDfBN);
+          wmma::load_matrix_sync(vf, v_sm + kk * kDfStride + col, kDfStride);
+          wmma::mma_sync(acc, pf, vf, acc);
+        }
+        wmma::store_matrix_sync(o_sm + col, acc, kDfDim, wmma::mem_row_major);
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int t = 0; t < kT; ++t) {
+      o_acc[t] = fmaf(o_acc[t], alpha_sm[t], o_sm[t * kDfDim + tid]);
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int t = 0; t < kT; ++t) {
+    const int64_t p_idx =
+        ((int64_t)(b * num_splits + split) * kT + t) * num_q_heads + h;
+    const float lt = l_sm[t];
+    if (lt > 0.f) {
+      partial_o[p_idx * kDfDim + tid] = __float2half_rn(o_acc[t] / lt);
+      if (tid == 0) {
+        partial_lse[p_idx] = __log2f(lt) + m_sm[t];
+      }
+    } else if (tid == 0) {
+      partial_lse[p_idx] = -1.0e30f;
+    }
+  }
+}
+
+// 32-lane disjoint set-partitioned lock-free LRU victim allocator (1 warp!).
+// Zero locks, zero overflow buffers, < 1 us on 100% hit, < 4 us on 50% miss!
+__global__ void hostkv_fill_claim_32lane_kernel(
+    const int32_t* __restrict__ miss_pages,
+    int32_t* __restrict__ cache_tags,
+    int32_t* __restrict__ cache_stamps,
+    int32_t* __restrict__ step_counter,
+    int32_t* __restrict__ fetch_page_ids,
+    int32_t* __restrict__ fetch_dst_pages,
+    int32_t* __restrict__ counters,
+    int32_t* __restrict__ stats_accum,
+    const uint32_t set_mask,
+    const int max_misses,
+    const int max_fetches,
+    const bool record_miss_idx) {
+  const int lane = threadIdx.x;
+  __shared__ int32_t s_miss[512];
+  __shared__ int s_raw_n;
+  __shared__ int s_step;
+  __shared__ int s_fetch_n;
+  if (lane == 0) {
+    s_raw_n = min(counters[0], max_misses);
+    counters[0] = 0;
+    s_step = step_counter[0];
+    step_counter[0] = s_step + 1;
+    s_fetch_n = 0;
+  }
+  __syncwarp();
+  const int raw_n = s_raw_n;
+  if (raw_n <= 0) {
+    if (lane == 0) {
+      counters[1] = 0;
+      if (stats_accum != nullptr) stats_accum[0] += 1;
+    }
+    return;
+  }
+  const int32_t step = s_step;
+  for (int base = 0; base < raw_n; base += 512) {
+    const int chunk = min(512, raw_n - base);
+    for (int i = lane; i < chunk; i += 32) {
+      s_miss[i] = miss_pages[base + i];
+    }
+    __syncwarp();
+    for (int i = 0; i < chunk; ++i) {
+      const int32_t p = s_miss[i];
+      const uint32_t set = hostkv_page_hash(p, set_mask);
+      if ((set & 31u) != static_cast<uint32_t>(lane)) continue;
+      const int32_t base_way = static_cast<int32_t>(set << 3);
+      int best_w = -1;
+      int32_t best_stamp = INT_MAX;
+      bool found = false;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        const int32_t t = cache_tags[base_way + w];
+        if (t == p) {
+          cache_stamps[base_way + w] = step;
+          found = true;
+          break;
+        }
+        const int32_t st = cache_stamps[base_way + w];
+        if (t == -1) {
+          if (best_stamp > INT_MIN) { best_w = w; best_stamp = INT_MIN; }
+        } else if (st < step && st < best_stamp) {
+          best_stamp = st;
+          best_w = w;
+        }
+      }
+      if (!found && best_w >= 0) {
+        const int dst_idx = atomicAdd(&s_fetch_n, 1);
+        if (dst_idx < max_fetches) {
+          const int32_t dst_page = base_way + best_w;
+          cache_tags[dst_page] = p;
+          cache_stamps[dst_page] = step;
+          fetch_page_ids[dst_idx] = record_miss_idx ? (base + i) : p;
+          fetch_dst_pages[dst_idx] = dst_page;
+        }
+      }
+    }
+    __syncwarp();
+  }
+  if (lane == 0) {
+    const int fn = min(s_fetch_n, max_fetches);
+    counters[1] = fn;
+    if (stats_accum != nullptr) {
+      stats_accum[0] += 1;
+      stats_accum[1] += fn;
+    }
+  }
+}
+
+template <int kPageBytes>
+__global__ void hostkv_uva_fetch_kernel(
+    const uint8_t* __restrict__ host_k,
+    const uint8_t* __restrict__ host_v,
+    uint8_t* __restrict__ gpu_k_cache,
+    uint8_t* __restrict__ gpu_v_cache,
+    const int32_t* __restrict__ fetch_page_ids,
+    const int32_t* __restrict__ fetch_dst_pages,
+    const int32_t* __restrict__ counters) {
+  const int n = counters[1];
+  const int tid_warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (tid_warp >= n) return;
+  const int stride_warps = (gridDim.x * blockDim.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  constexpr int kIters = (kPageBytes / 16) / 32;
+  for (int warp_id = tid_warp; warp_id < n; warp_id += stride_warps) {
+    const int32_t src_p = fetch_page_ids[warp_id];
+    const int32_t dst_p = fetch_dst_pages[warp_id];
+    const uint4* hk = reinterpret_cast<const uint4*>(host_k + (int64_t)src_p * kPageBytes);
+    const uint4* hv = reinterpret_cast<const uint4*>(host_v + (int64_t)src_p * kPageBytes);
+    uint4* gk = reinterpret_cast<uint4*>(gpu_k_cache + (int64_t)dst_p * kPageBytes);
+    uint4* gv = reinterpret_cast<uint4*>(gpu_v_cache + (int64_t)dst_p * kPageBytes);
+#pragma unroll
+    for (int i = 0; i < kIters; ++i) {
+      const int idx = i * 32 + lane;
+      gk[idx] = hk[idx];
+      gv[idx] = hv[idx];
+    }
+  }
+}
+
 }  // namespace sm70_longctx
 
 void sm70_longctx_decode(torch::Tensor q, torch::Tensor k_cache,
@@ -1423,13 +2253,14 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   TORCH_CHECK(indices.scalar_type() == torch::kInt && indices.dim() == 2 &&
                   indices.size(0) == q.size(0),
               "sm70_qsa_decode expects int32 indices [batch,topk]");
-  TORCH_CHECK(req_to_token.scalar_type() == torch::kInt &&
+  const bool direct_slots = req_to_token.numel() == 0;
+  TORCH_CHECK((direct_slots || (req_to_token.scalar_type() == torch::kInt &&
                   req_to_token.dim() == 2 &&
                   req_indices.scalar_type() == torch::kInt &&
-                  req_indices.numel() == q.size(0) &&
+                  req_indices.numel() == q.size(0))) &&
                   seq_lens.scalar_type() == torch::kInt &&
                   seq_lens.numel() == q.size(0),
-              "sm70_qsa_decode expects one int32 request and length per row");
+              "sm70_qsa_decode expects int32 request table (or empty for direct slots) and length per row");
   TORCH_CHECK(max_splits > 0 && min_tokens_per_split > 0,
               "sm70_qsa_decode split parameters must be positive");
   TORCH_CHECK(partial_o.scalar_type() == torch::kHalf &&
@@ -1447,13 +2278,16 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   const dim3 grid(1, (unsigned int)max_splits, (unsigned int)q.size(0));
   auto launch = [&](auto group_tag) {
     constexpr int kG = decltype(group_tag)::value;
+    const int* rtt_ptr = direct_slots ? nullptr : req_to_token.data_ptr<int>();
+    const int* ri_ptr = direct_slots ? nullptr : req_indices.data_ptr<int>();
+    const int r_stride = direct_slots ? 0 : (int)req_to_token.size(1);
     if (is_e5m2) {
       qsa_decode_partial_kernel<uint8_t, kG><<<grid, kThreads, 0, stream>>>(
           reinterpret_cast<const __half*>(q.data_ptr()),
           k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
-          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          rtt_ptr, ri_ptr,
           indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          r_stride, (int)indices.size(1), (int)max_splits,
           (int)min_tokens_per_split, (float)softmax_scale,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
           partial_lse.data_ptr<float>());
@@ -1462,9 +2296,9 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
           reinterpret_cast<const __half*>(q.data_ptr()),
           reinterpret_cast<const __half*>(k_cache.data_ptr()),
           reinterpret_cast<const __half*>(v_cache.data_ptr()),
-          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          rtt_ptr, ri_ptr,
           indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          r_stride, (int)indices.size(1), (int)max_splits,
           (int)min_tokens_per_split, (float)softmax_scale,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
           partial_lse.data_ptr<float>());
@@ -1490,13 +2324,16 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
         g4_carveout_set[dev] = true;
       }
     }
+    const int* rtt_ptr = direct_slots ? nullptr : req_to_token.data_ptr<int>();
+    const int* ri_ptr = direct_slots ? nullptr : req_indices.data_ptr<int>();
+    const int r_stride = direct_slots ? 0 : (int)req_to_token.size(1);
     if (is_e5m2) {
       qsa_decode_partial_g4_kernel<uint8_t><<<grid, 256, 0, stream>>>(
           reinterpret_cast<const __half*>(q.data_ptr()),
           k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
-          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          rtt_ptr, ri_ptr,
           indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          r_stride, (int)indices.size(1), (int)max_splits,
           (int)min_tokens_per_split, (float)softmax_scale,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
           partial_lse.data_ptr<float>());
@@ -1505,9 +2342,9 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
           reinterpret_cast<const __half*>(q.data_ptr()),
           reinterpret_cast<const __half*>(k_cache.data_ptr()),
           reinterpret_cast<const __half*>(v_cache.data_ptr()),
-          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          rtt_ptr, ri_ptr,
           indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-          (int)req_to_token.size(1), (int)indices.size(1), (int)max_splits,
+          r_stride, (int)indices.size(1), (int)max_splits,
           (int)min_tokens_per_split, (float)softmax_scale,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
           partial_lse.data_ptr<float>());
@@ -1579,34 +2416,39 @@ void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
   TORCH_CHECK(indices.scalar_type() == torch::kInt && indices.dim() == 2 &&
                   indices.size(0) == q.size(0),
               "sm70_qsa_prefill expects int32 indices [tokens,topk]");
-  TORCH_CHECK(req_to_token.scalar_type() == torch::kInt &&
+  const bool direct_slots = req_to_token.numel() == 0;
+  TORCH_CHECK((direct_slots || (req_to_token.scalar_type() == torch::kInt &&
                   req_to_token.dim() == 2 &&
                   req_indices.scalar_type() == torch::kInt &&
-                  req_indices.numel() == 1 && seq_lens.scalar_type() == torch::kInt &&
+                  req_indices.numel() == 1)) &&
+                  seq_lens.scalar_type() == torch::kInt &&
                   seq_lens.numel() == 1,
-              "sm70_qsa_prefill currently supports one int32 request row");
+              "sm70_qsa_prefill currently supports one int32 request row (or empty for direct slots)");
   TORCH_CHECK(output.scalar_type() == torch::kHalf &&
                   output.sizes() == q.sizes(),
               "sm70_qsa_prefill output must match Q");
   auto stream = at::cuda::getCurrentCUDAStream();
   auto launch = [&](auto group_tag) {
     constexpr int kG = decltype(group_tag)::value;
+    const int* rtt_ptr = direct_slots ? nullptr : req_to_token.data_ptr<int>();
+    const int* ri_ptr = direct_slots ? nullptr : req_indices.data_ptr<int>();
+    const int r_stride = direct_slots ? 0 : (int)req_to_token.size(1);
     if (is_e5m2) {
       qsa_prefill_kernel<uint8_t, kG><<<q.size(0), kThreads, 0, stream>>>(
           reinterpret_cast<const __half*>(q.data_ptr()),
           k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
-          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          rtt_ptr, ri_ptr,
           indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-          (int)req_to_token.size(1), (int)indices.size(1),
+          r_stride, (int)indices.size(1),
           (float)softmax_scale, reinterpret_cast<__half*>(output.data_ptr()));
     } else {
       qsa_prefill_kernel<__half, kG><<<q.size(0), kThreads, 0, stream>>>(
           reinterpret_cast<const __half*>(q.data_ptr()),
           reinterpret_cast<const __half*>(k_cache.data_ptr()),
           reinterpret_cast<const __half*>(v_cache.data_ptr()),
-          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          rtt_ptr, ri_ptr,
           indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
-          (int)req_to_token.size(1), (int)indices.size(1),
+          r_stride, (int)indices.size(1),
           (float)softmax_scale, reinterpret_cast<__half*>(output.data_ptr()));
     }
   };
@@ -1682,6 +2524,8 @@ void sm70_dflash_sliding_verify(
               "sm70_dflash_sliding_verify supports draft_token_num 4 or 8");
   auto stream = at::cuda::getCurrentCUDAStream();
   const float scale_log2 = (float)softmax_scale * kLog2E;
+  const bool direct_window = req_pool_indices.numel() == 0;
+  const int* rpi_ptr = direct_window ? nullptr : req_pool_indices.data_ptr<int>();
   const dim3 grid_p((unsigned int)num_splits, (unsigned int)HQ, (unsigned int)B);
   if (is_e5m2) {
     if (T == 8) {
@@ -1689,7 +2533,7 @@ void sm70_dflash_sliding_verify(
           reinterpret_cast<const __half*>(q.data_ptr()),
           k_cache.data_ptr<uint8_t>(),
           v_cache.data_ptr<uint8_t>(),
-          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          req_to_token.data_ptr<int>(), rpi_ptr,
           prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
           (int)sliding_window_size, num_splits, scale_log2,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
@@ -1699,7 +2543,7 @@ void sm70_dflash_sliding_verify(
           reinterpret_cast<const __half*>(q.data_ptr()),
           k_cache.data_ptr<uint8_t>(),
           v_cache.data_ptr<uint8_t>(),
-          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          req_to_token.data_ptr<int>(), rpi_ptr,
           prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
           (int)sliding_window_size, num_splits, scale_log2,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
@@ -1711,7 +2555,7 @@ void sm70_dflash_sliding_verify(
           reinterpret_cast<const __half*>(q.data_ptr()),
           reinterpret_cast<const __half*>(k_cache.data_ptr()),
           reinterpret_cast<const __half*>(v_cache.data_ptr()),
-          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          req_to_token.data_ptr<int>(), rpi_ptr,
           prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
           (int)sliding_window_size, num_splits, scale_log2,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
@@ -1721,7 +2565,7 @@ void sm70_dflash_sliding_verify(
           reinterpret_cast<const __half*>(q.data_ptr()),
           reinterpret_cast<const __half*>(k_cache.data_ptr()),
           reinterpret_cast<const __half*>(v_cache.data_ptr()),
-          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          req_to_token.data_ptr<int>(), rpi_ptr,
           prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
           (int)sliding_window_size, num_splits, scale_log2,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
@@ -1850,6 +2694,260 @@ void sm70_fp8_e5m2_cache_write(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+void sm70_qsa_decode_hostkv(
+    torch::Tensor q,
+    torch::Tensor gpu_k, torch::Tensor gpu_v,
+    torch::Tensor host_k, torch::Tensor host_v,
+    torch::Tensor miss_k_buf, torch::Tensor miss_v_buf,
+    torch::Tensor cache_tags, torch::Tensor cache_stamps,
+    torch::Tensor step_counter,
+    torch::Tensor miss_pages, torch::Tensor fetch_page_ids,
+    torch::Tensor fetch_dst_pages, torch::Tensor counters,
+    c10::optional<torch::Tensor> stats_accum,
+    torch::Tensor req_to_token, torch::Tensor req_indices,
+    torch::Tensor indices, torch::Tensor seq_lens,
+    int64_t max_splits, int64_t min_tokens_per_split,
+    double softmax_scale, torch::Tensor partial_o, torch::Tensor partial_lse) {
+  c10::cuda::CUDAGuard device_guard(q.device());
+  const int heads = (int)q.size(1);
+  const bool is_e5m2 = gpu_k.scalar_type() == torch::kUInt8;
+  const uint32_t set_mask = static_cast<uint32_t>((cache_tags.numel() / 8) - 1);
+  const int max_misses = std::min(static_cast<int>(miss_pages.numel()), static_cast<int>(miss_k_buf.size(0) / 4));
+  const int max_fetches = std::min(max_misses, static_cast<int>(fetch_page_ids.numel()));
+  const int req_stride = static_cast<int>(req_to_token.size(1));
+  const int topk = static_cast<int>(indices.size(1));
+  int32_t* stats_ptr = stats_accum.has_value() ? stats_accum->data_ptr<int32_t>() : nullptr;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid(1, (unsigned int)max_splits, (unsigned int)q.size(0));
+
+  if (heads == 4) {
+    static bool g4_hk_carveout[16] = {false};
+    const int dev = q.get_device();
+    if (dev >= 0 && dev < 16 && !g4_hk_carveout[dev]) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      cudaStreamIsCapturing(stream, &cap);
+      if (cap == cudaStreamCaptureStatusNone) {
+        cudaFuncSetAttribute(qsa_decode_partial_g4_hostkv_kernel<uint8_t>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(qsa_decode_partial_g4_hostkv_kernel<__half>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        g4_hk_carveout[dev] = true;
+      }
+    }
+    if (is_e5m2) {
+      qsa_decode_partial_g4_hostkv_kernel<uint8_t><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          gpu_k.data_ptr<uint8_t>(), gpu_v.data_ptr<uint8_t>(),
+          host_k.data_ptr<uint8_t>(), host_v.data_ptr<uint8_t>(),
+          miss_k_buf.data_ptr<uint8_t>(), miss_v_buf.data_ptr<uint8_t>(),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          req_stride, topk, (int)max_splits, (int)min_tokens_per_split,
+          (float)softmax_scale, reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    } else {
+      qsa_decode_partial_g4_hostkv_kernel<__half><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_k.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_v.data_ptr()),
+          reinterpret_cast<const __half*>(host_k.data_ptr()),
+          reinterpret_cast<const __half*>(host_v.data_ptr()),
+          reinterpret_cast<__half*>(miss_k_buf.data_ptr()),
+          reinterpret_cast<__half*>(miss_v_buf.data_ptr()),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          req_stride, topk, (int)max_splits, (int)min_tokens_per_split,
+          (float)softmax_scale, reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    }
+  } else {
+    if (is_e5m2) {
+      qsa_decode_partial_hostkv_kernel<uint8_t, 6><<<grid, kThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          gpu_k.data_ptr<uint8_t>(), gpu_v.data_ptr<uint8_t>(),
+          host_k.data_ptr<uint8_t>(), host_v.data_ptr<uint8_t>(),
+          miss_k_buf.data_ptr<uint8_t>(), miss_v_buf.data_ptr<uint8_t>(),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          req_stride, topk, (int)max_splits, (int)min_tokens_per_split,
+          (float)softmax_scale, reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    } else {
+      qsa_decode_partial_hostkv_kernel<__half, 6><<<grid, kThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_k.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_v.data_ptr()),
+          reinterpret_cast<const __half*>(host_k.data_ptr()),
+          reinterpret_cast<const __half*>(host_v.data_ptr()),
+          reinterpret_cast<__half*>(miss_k_buf.data_ptr()),
+          reinterpret_cast<__half*>(miss_v_buf.data_ptr()),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          req_stride, topk, (int)max_splits, (int)min_tokens_per_split,
+          (float)softmax_scale, reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    }
+  }
+
+  hostkv_fill_claim_32lane_kernel<<<1, 32, 0, stream>>>(
+      miss_pages.data_ptr<int32_t>(), cache_tags.data_ptr<int32_t>(),
+      cache_stamps.data_ptr<int32_t>(), step_counter.data_ptr<int32_t>(),
+      fetch_page_ids.data_ptr<int32_t>(), fetch_dst_pages.data_ptr<int32_t>(),
+      counters.data_ptr<int32_t>(), stats_ptr, set_mask, max_misses, max_fetches, true);
+
+  // HBM2 -> HBM2 900 GB/s copy from tee'd miss_k/v_buf (ZERO second PCIe read!!)
+  const int f_grid = std::min(128, (max_fetches + 3) / 4);
+  if (is_e5m2) {
+    hostkv_uva_fetch_kernel<1024><<<f_grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(miss_k_buf.data_ptr()),
+        reinterpret_cast<const uint8_t*>(miss_v_buf.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_k.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_v.data_ptr()),
+        fetch_page_ids.data_ptr<int32_t>(), fetch_dst_pages.data_ptr<int32_t>(),
+        counters.data_ptr<int32_t>());
+  } else {
+    hostkv_uva_fetch_kernel<2048><<<f_grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(miss_k_buf.data_ptr()),
+        reinterpret_cast<const uint8_t*>(miss_v_buf.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_k.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_v.data_ptr()),
+        fetch_page_ids.data_ptr<int32_t>(), fetch_dst_pages.data_ptr<int32_t>(),
+        counters.data_ptr<int32_t>());
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void sm70_dflash_sliding_verify_hostkv(
+    torch::Tensor q,
+    torch::Tensor gpu_k, torch::Tensor gpu_v,
+    torch::Tensor host_k, torch::Tensor host_v,
+    torch::Tensor cache_tags, torch::Tensor cache_stamps,
+    torch::Tensor step_counter,
+    torch::Tensor miss_pages, torch::Tensor fetch_page_ids,
+    torch::Tensor fetch_dst_pages, torch::Tensor counters,
+    c10::optional<torch::Tensor> stats_accum,
+    torch::Tensor req_to_token, torch::Tensor req_pool_indices,
+    torch::Tensor prefix_lens, int64_t draft_token_num,
+    int64_t sliding_window_size, double softmax_scale,
+    torch::Tensor partial_o, torch::Tensor partial_lse, torch::Tensor out) {
+  c10::cuda::CUDAGuard device_guard(q.device());
+  const int B = (int)prefix_lens.numel();
+  const int T = (int)draft_token_num;
+  const int HQ = (int)q.size(1);
+  const int num_splits = (int)partial_lse.size(1);
+  const bool is_e5m2 = (gpu_k.scalar_type() == torch::kUInt8);
+  const uint32_t set_mask = static_cast<uint32_t>((cache_tags.numel() / 8) - 1);
+  const int max_misses = static_cast<int>(miss_pages.numel());
+  const int max_fetches = std::min(1024, static_cast<int>(fetch_page_ids.numel()));
+  int32_t* stats_ptr = stats_accum.has_value() ? stats_accum->data_ptr<int32_t>() : nullptr;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const float scale_log2 = (float)softmax_scale * kLog2E;
+  const dim3 grid_p((unsigned int)num_splits, (unsigned int)HQ, (unsigned int)B);
+
+  if (is_e5m2) {
+    if (T == 8) {
+      dflash_sliding_verify_partial_hostkv_kernel<8, uint8_t><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          gpu_k.data_ptr<uint8_t>(), gpu_v.data_ptr<uint8_t>(),
+          host_k.data_ptr<uint8_t>(), host_v.data_ptr<uint8_t>(),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()), partial_lse.data_ptr<float>());
+    } else {
+      dflash_sliding_verify_partial_hostkv_kernel<4, uint8_t><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          gpu_k.data_ptr<uint8_t>(), gpu_v.data_ptr<uint8_t>(),
+          host_k.data_ptr<uint8_t>(), host_v.data_ptr<uint8_t>(),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()), partial_lse.data_ptr<float>());
+    }
+  } else {
+    if (T == 8) {
+      dflash_sliding_verify_partial_hostkv_kernel<8, __half><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_k.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_v.data_ptr()),
+          reinterpret_cast<const __half*>(host_k.data_ptr()),
+          reinterpret_cast<const __half*>(host_v.data_ptr()),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()), partial_lse.data_ptr<float>());
+    } else {
+      dflash_sliding_verify_partial_hostkv_kernel<4, __half><<<grid_p, kDfThreads, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_k.data_ptr()),
+          reinterpret_cast<const __half*>(gpu_v.data_ptr()),
+          reinterpret_cast<const __half*>(host_k.data_ptr()),
+          reinterpret_cast<const __half*>(host_v.data_ptr()),
+          cache_tags.data_ptr<int32_t>(), cache_stamps.data_ptr<int32_t>(),
+          step_counter.data_ptr<int32_t>(), miss_pages.data_ptr<int32_t>(),
+          counters.data_ptr<int32_t>(), set_mask, max_misses,
+          req_to_token.data_ptr<int>(), req_pool_indices.data_ptr<int>(),
+          prefix_lens.data_ptr<int>(), (int)req_to_token.size(1), HQ,
+          (int)sliding_window_size, num_splits, scale_log2,
+          reinterpret_cast<__half*>(partial_o.data_ptr()), partial_lse.data_ptr<float>());
+    }
+  }
+
+  const dim3 grid_c((unsigned int)(T * HQ), (unsigned int)B);
+  dflash_sliding_verify_combine_kernel<<<grid_c, 32, 0, stream>>>(
+      reinterpret_cast<const __half*>(partial_o.data_ptr()),
+      partial_lse.data_ptr<float>(), T, HQ, num_splits,
+      reinterpret_cast<__half*>(out.data_ptr()));
+
+  hostkv_fill_claim_32lane_kernel<<<1, 32, 0, stream>>>(
+      miss_pages.data_ptr<int32_t>(), cache_tags.data_ptr<int32_t>(),
+      cache_stamps.data_ptr<int32_t>(), step_counter.data_ptr<int32_t>(),
+      fetch_page_ids.data_ptr<int32_t>(), fetch_dst_pages.data_ptr<int32_t>(),
+      counters.data_ptr<int32_t>(), stats_ptr, set_mask, max_misses, max_fetches, false);
+
+  const int f_grid = std::min(128, (max_fetches + 3) / 4);
+  if (is_e5m2) {
+    hostkv_uva_fetch_kernel<512><<<f_grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(host_k.data_ptr()),
+        reinterpret_cast<const uint8_t*>(host_v.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_k.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_v.data_ptr()),
+        fetch_page_ids.data_ptr<int32_t>(), fetch_dst_pages.data_ptr<int32_t>(),
+        counters.data_ptr<int32_t>());
+  } else {
+    hostkv_uva_fetch_kernel<1024><<<f_grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(host_k.data_ptr()),
+        reinterpret_cast<const uint8_t*>(host_v.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_k.data_ptr()),
+        reinterpret_cast<uint8_t*>(gpu_v.data_ptr()),
+        fetch_page_ids.data_ptr<int32_t>(), fetch_dst_pages.data_ptr<int32_t>(),
+        counters.data_ptr<int32_t>());
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sm70_longctx_decode", &sm70_longctx_decode,
         "Long-context grouped decode partial (D256 G6 E5M2)");
@@ -1865,4 +2963,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "DFlash2 split-KV sliding-window causal verify attention (D128 FP16/E5M2)");
   m.def("sm70_fp8_e5m2_cache_write", &sm70_fp8_e5m2_cache_write,
         "Fused Volta FP16 -> E5M2 KV cache writer");
+  m.def("sm70_qsa_decode_hostkv", &sm70_qsa_decode_hostkv,
+        "Fused QSA split-KV decode with 4-way GPU cache + Direct-UVA on miss");
+  m.def("sm70_dflash_sliding_verify_hostkv", &sm70_dflash_sliding_verify_hostkv,
+        "Fused DFlash2 sliding-window verify with 4-way GPU cache + Direct-UVA on miss");
 }

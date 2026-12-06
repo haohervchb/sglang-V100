@@ -31,6 +31,7 @@ ENV SGLANG_PYTHON=/opt/venv/bin/python \
     SGLANG_SM70_FP16_MOE_NATIVE=1 \
     SGLANG_SM70_INKLING2_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2 \
     SGLANG_SM70_INKLING2_MOE_BUILD_DIR=/opt/sglang-v100-prebuilt/inkling2_moe \
+    SGLANG_SM70_QSA_HOST_KV_BUILD_DIR=/opt/sglang-v100-prebuilt/host_kv \
     SGLANG_SM70_INKLING2_W8A16=1 \
     SGLANG_SM70_INKLING2_FP16_BLOCKS=1
 
@@ -84,6 +85,7 @@ from sglang.jit_kernel import (
     sm70_fp16_moe_v100,
     sm70_fp8_moe,
     sm70_grouped_qsa_hmma,
+    sm70_qsa_host_kv,
     sm70_nvfp4_moe_decode,
     sm70_nvfp4_moe_prefill,
     sm70_inkling2_ops,
@@ -104,6 +106,7 @@ for label, fn in [
     ("inkling2_ops", sm70_inkling2_ops._load_ext),
     ("inkling2_moe", sm70_inkling2_moe.load_moe_ext),
     ("longctx_decode", _decode_cuda._load_sm70_cuda_decode_ops),
+    ("qsa_host_kv", sm70_qsa_host_kv.load_host_kv_ext),
 ]:
     print(f"Prebuilding {label}...", flush=True)
     ext = fn()
@@ -112,6 +115,8 @@ for label, fn in [
         assert hasattr(ext, "sm70_dflash_sliding_verify"), "missing sm70_dflash_sliding_verify"
         assert hasattr(ext, "sm70_fp8_e5m2_cache_write"), "missing sm70_fp8_e5m2_cache_write"
         assert hasattr(ext, "sm70_qsa_indexer_decode_grouped"), "missing sm70_qsa_indexer_decode_grouped"
+        assert hasattr(ext, "sm70_qsa_decode_hostkv"), "missing sm70_qsa_decode_hostkv"
+        assert hasattr(ext, "sm70_dflash_sliding_verify_hostkv"), "missing sm70_dflash_sliding_verify_hostkv"
     elif label == "nv2_p2p":
         assert hasattr(ext, "nv2_local_top1_f16"), "missing nv2_local_top1_f16"
         assert hasattr(ext, "nv2_branch_mean_f16"), "missing nv2_branch_mean_f16"
@@ -129,7 +134,16 @@ for label, fn in [
         assert hasattr(ext, "shared_down_gate_add_inplace"), "missing shared_down_gate_add_inplace"
     elif label == "grouped_qsa_hmma":
         assert hasattr(ext, "fwd_g12"), "missing fwd_g12"
-print("All 12 SM70 C++/CUDA extensions pre-compiled & verified!", flush=True)
+        assert hasattr(ext, "plan_g12"), "missing plan_g12"
+        assert hasattr(ext, "attn_g12"), "missing attn_g12"
+    elif label == "qsa_host_kv":
+        assert hasattr(ext, "write"), "missing write"
+        assert hasattr(ext, "resolve_qsa"), "missing resolve_qsa"
+        assert hasattr(ext, "resolve_window"), "missing resolve_window"
+        assert hasattr(ext, "stage_g12"), "missing stage_g12"
+        assert hasattr(ext, "stage_g12_plan"), "missing stage_g12_plan"
+        assert hasattr(ext, "stage_g12_fetch"), "missing stage_g12_fetch"
+print("All 13 SM70 C++/CUDA extensions pre-compiled & verified!", flush=True)
 PY
 COPY scripts/serve_qwen38_flash_next_nvfp4_v100.sh \
      scripts/serve_qwen38_flash_next_nvfp4_v100_mtp.sh \

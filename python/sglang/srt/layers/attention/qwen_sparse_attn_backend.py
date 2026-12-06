@@ -1572,6 +1572,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
 
             bs = q_sel.shape[0]
+            host_kv_cache = pool.get_host_kv_cache() if hasattr(pool, "get_host_kv_cache") else None
+            layer_offset = pool.get_host_kv_layer_offset(layer.layer_id) if host_kv_cache is not None else 0
             output = sm70_cuda_qsa_decode(
                 q_sel.contiguous(),
                 k_buffer,
@@ -1581,6 +1583,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices.to(torch.int32).contiguous(),
                 forward_batch.seq_lens[:bs],
                 layer.scaling,
+                host_kv_cache=host_kv_cache,
+                layer_offset=layer_offset,
             )
             return output.reshape(bs, -1)
         num_output_rows = q.shape[0]
@@ -1680,6 +1684,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 self._sm70_sparse_prefill_logged = True
             qsa_page_size = self.page_size if self.compress_ratio == 4 else None
 
+            host_kv_cache = pool.get_host_kv_cache() if hasattr(pool, "get_host_kv_cache") else None
+            layer_offset = pool.get_host_kv_layer_offset(layer.layer_id) if host_kv_cache is not None else 0
+
             def _run_qsa_prefill(q_in, req_idx, topk_in, seq_l):
                 if q_in.shape[1] in (4, 6):
                     return sm70_cuda_qsa_prefill(
@@ -1692,6 +1699,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                         seq_l,
                         layer.scaling,
                         page_size=qsa_page_size,
+                        host_kv_cache=host_kv_cache,
+                        layer_offset=layer_offset,
                     )
                 half = q_in.shape[1] // 2
                 o0 = sm70_cuda_qsa_prefill(
@@ -1704,6 +1713,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     seq_l,
                     layer.scaling,
                     page_size=qsa_page_size,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
                 )
                 o1 = sm70_cuda_qsa_prefill(
                     q_in[:, half:, :].contiguous(),
@@ -1715,6 +1726,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     seq_l,
                     layer.scaling,
                     page_size=qsa_page_size,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
                 )
                 return torch.cat((o0, o1), dim=1)
 
@@ -2059,6 +2072,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     k_buffer.dtype,
                 )
                 self._sm70_sparse_decode_logged = True
+            host_kv_cache = pool.get_host_kv_cache() if hasattr(pool, "get_host_kv_cache") else None
+            layer_offset = pool.get_host_kv_layer_offset(layer.layer_id) if host_kv_cache is not None else 0
             if q.shape[1] in (4, 6):
                 output = sm70_cuda_qsa_decode(
                     q,
@@ -2069,6 +2084,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices,
                     seq_lengths,
                     layer.scaling,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
                 )
             else:
                 half = q.shape[1] // 2
@@ -2081,6 +2098,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices,
                     seq_lengths,
                     layer.scaling,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
                 )
                 o1 = sm70_cuda_qsa_decode(
                     q[:, half:, :].contiguous(),
@@ -2091,6 +2110,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices,
                     seq_lengths,
                     layer.scaling,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
                 )
                 output = torch.cat((o0, o1), dim=1)
             return output.reshape(q.shape[0], -1)
@@ -2223,6 +2244,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         dense_limit = _sm70_dense_prefill_max_tokens()
         return (
             dense_limit > 0
+            and k_buffer.is_cuda
             and self.max_context_len <= dense_limit
             and forward_batch.forward_mode.is_decode()
             and q.is_cuda

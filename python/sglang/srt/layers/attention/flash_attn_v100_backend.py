@@ -1189,6 +1189,7 @@ class FlashAttnV100Backend(AttentionBackend):
         logical_dense_kv = False
         if (
             use_fp8_prefill_scratch
+            and k_cache.is_cuda
             and k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
             and k_cache.shape == v_cache.shape
             and k_cache.shape[2:] == (layer.tp_k_head_num, layer.head_dim)
@@ -1256,6 +1257,16 @@ class FlashAttnV100Backend(AttentionBackend):
                     sm70_cuda_dflash_sliding_verify,
                 )
 
+                host_kv_cache = (
+                    self.token_to_kv_pool.get_host_kv_cache()
+                    if hasattr(self.token_to_kv_pool, "get_host_kv_cache")
+                    else None
+                )
+                layer_offset = (
+                    self.token_to_kv_pool.get_host_kv_layer_offset(layer.layer_id)
+                    if host_kv_cache is not None
+                    else 0
+                )
                 fast_out = sm70_cuda_dflash_sliding_verify(
                     q3,
                     k_cache,
@@ -1267,6 +1278,8 @@ class FlashAttnV100Backend(AttentionBackend):
                     sliding_window_size,
                     layer.scaling,
                     out=out,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
                 )
                 if fast_out is not None:
                     return fast_out.view(num_tokens, -1)

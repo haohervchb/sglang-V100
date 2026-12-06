@@ -77,7 +77,9 @@ def can_use_grouped_qsa(q, k, v, indices, page_size):
         and indices.dtype == torch.int32
         and k.dtype == v.dtype
         and k.dtype in (torch.float16, torch.float8_e5m2)
-        and k.device == v.device == indices.device == q.device
+        and indices.device == q.device
+        and k.device == v.device
+        and (k.device == q.device or k.is_pinned())
         and k.is_contiguous()
         and v.is_contiguous()
         and k.shape == v.shape
@@ -132,7 +134,9 @@ def _mask_future(
 _WORKSPACES_G12 = {}
 
 
-def _grouped_qsa_prefill_g12(q, k, v, table, req, indices, lens, scale, page_size, hmma_ext):
+def _grouped_qsa_prefill_g12(
+    q, k, v, table, req, indices, lens, scale, page_size, hmma_ext, host_kv_cache=None
+):
     pad = (-q.shape[0]) % 12
     if pad:
         q = torch.cat([q[:1].expand(pad, -1, -1), q]).contiguous()
@@ -173,32 +177,123 @@ def _grouped_qsa_prefill_g12(q, k, v, table, req, indices, lens, scale, page_siz
     output = torch.empty_like(q)
     k_raw = k.view(torch.uint8) if k.dtype == torch.float8_e5m2 else k
     v_raw = v.view(torch.uint8) if v.dtype == torch.float8_e5m2 else v
-    k4 = k_raw.view(-1, 4, 1, 256)
-    v4 = v_raw.view(-1, 4, 1, 256)
-    hmma_ext.fwd_g12(
-        q,
-        k4,
-        v4,
-        indices,
-        cap["blocks"],
-        seq_len_i32,
-        cap["pages12"][:groups],
-        cap["masks12"][:groups],
-        cap["lens12"][:groups],
-        output,
-        cap["lse"][:rows],
-        page_size,
-        pages,
-        float(scale),
-    )
+    if not k.is_cuda and host_kv_cache is not None and hasattr(hmma_ext, "plan_g12"):
+        hmma_ext.plan_g12(
+            indices,
+            cap["blocks"],
+            seq_len_i32,
+            cap["pages12"][:groups],
+            cap["masks12"][:groups],
+            cap["lens12"][:groups],
+            rows,
+            page_size,
+            pages,
+        )
+        k4_host = k_raw.view(-1, 4, 1, 256)
+        v4_host = v_raw.view(-1, 4, 1, 256)
+        env_stage = os.environ.get("SGLANG_SM70_QSA_HOST_KV_STAGE_PAGES", "").strip()
+        if env_stage:
+            max_stage = int(env_stage)
+        else:
+            # Dynamically size transient staging cap based on TRUE free VRAM
+            # (driver free + PyTorch reserved-but-unallocated cache blocks!).
+            free_b, total_b = torch.cuda.mem_get_info(q.device)
+            cached_free = max(
+                0,
+                torch.cuda.memory_reserved(q.device)
+                - torch.cuda.memory_allocated(q.device),
+            )
+            cap_str = os.environ.get("SGLANG_V100_VRAM_CAP_GIB", "").strip()
+            if cap_str:
+                cap_b = int(float(cap_str) * (1 << 30))
+                live_used = max(0, (total_b - free_b) - cached_free)
+                avail_b = max(0, cap_b - live_used)
+            else:
+                avail_b = free_b + cached_free
+            # Cap transient staging at 65,536 pages (128 MiB) on 16 GB cards so
+            # physical nvidia-smi stays strictly below 16,128 MiB even at 1M context!
+            eff_total = cap_b if cap_str else total_b
+            if eff_total > (20 << 30) and avail_b >= (640 << 20):
+                max_stage = 131072
+            elif avail_b >= (240 << 20):
+                max_stage = 65536
+            else:
+                max_stage = 32768
+
+        def _run_staged_slice(g0, g1, depth=0):
+            p_sl = cap["pages12"][g0:g1]
+            m_sl = cap["masks12"][g0:g1]
+            l_sl = cap["lens12"][g0:g1]
+            try:
+                u, sk, sv = host_kv_cache.stage_g12(
+                    k_raw, v_raw, p_sl, l_sl, max_staged_pages=max_stage
+                )
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                sk, sv, u = None, None, max_stage + 1
+            if sk is not None:
+                hmma_ext.attn_g12(
+                    q[g0 * 12 : g1 * 12],
+                    sk,
+                    sv,
+                    p_sl,
+                    m_sl,
+                    l_sl,
+                    output[g0 * 12 : g1 * 12],
+                    cap["lse"][g0 * 12 : g1 * 12],
+                    float(scale),
+                )
+                del sk, sv
+            elif depth < 3 and (g1 - g0) > 1:
+                mid = (g0 + g1) // 2
+                _run_staged_slice(g0, mid, depth + 1)
+                _run_staged_slice(mid, g1, depth + 1)
+            else:
+                # Direct UVA fallback: avoids multi-level PCIe re-fetch thrash on
+                # extreme 520K-1M zero-locality chunks (pages12 is untouched when u > max_stage!)
+                hmma_ext.attn_g12(
+                    q[g0 * 12 : g1 * 12],
+                    k4_host,
+                    v4_host,
+                    p_sl,
+                    m_sl,
+                    l_sl,
+                    output[g0 * 12 : g1 * 12],
+                    cap["lse"][g0 * 12 : g1 * 12],
+                    float(scale),
+                )
+
+        _run_staged_slice(0, groups, 0)
+    else:
+        k4 = k_raw.view(-1, 4, 1, 256)
+        v4 = v_raw.view(-1, 4, 1, 256)
+        hmma_ext.fwd_g12(
+            q,
+            k4,
+            v4,
+            indices,
+            cap["blocks"],
+            seq_len_i32,
+            cap["pages12"][:groups],
+            cap["masks12"][:groups],
+            cap["lens12"][:groups],
+            output,
+            cap["lse"][:rows],
+            page_size,
+            pages,
+            float(scale),
+        )
     logger.info_once(
         "SM70 QSA grouped-12 Page4 prefill active (2 CTAs/SM, fused GPU hash planner)."
     )
     return output[pad:] if pad else output
 
 
-def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16):
-    """Read a paged FP16 cache using up to 512 full Page4 groups plus their tail."""
+def grouped_qsa_prefill(
+    q, k, v, table, req, indices, lens, scale, page_size=16,
+    host_kv_cache=None, layer_offset: int = 0,
+):
+    """Read a paged FP16/E5M2 cache using up to 512 full Page4 groups plus their tail."""
     if (
         q.shape[1] == 4
         and os.environ.get("SGLANG_SM70_QSA_HMMA", "1") != "0"
@@ -209,7 +304,8 @@ def grouped_qsa_prefill(q, k, v, table, req, indices, lens, scale, page_size=16)
         hmma_ext = _hmma_qsa.load_ext()
         if hmma_ext is not None and hasattr(hmma_ext, "fwd_g12"):
             return _grouped_qsa_prefill_g12(
-                q, k, v, table, req, indices, lens, scale, page_size, hmma_ext
+                q, k, v, table, req, indices, lens, scale, page_size, hmma_ext,
+                host_kv_cache=host_kv_cache,
             )
     ops = load_grouped_qsa_ops()
     if ops is None:
