@@ -551,7 +551,12 @@ qsa_decode_partial_g4_kernel(
   const int split_id = blockIdx.y;
   const int seq_id = blockIdx.z;
   const int seq_len = seq_lens[seq_id];
-  const int context = min(seq_len, topk);
+  const bool compressed_g4 = (topk == 512 && req_stride > 0);
+  const int eff_topk = compressed_g4 ? 2051 : topk;
+  const int context = min(seq_len, eff_topk);
+  const int valid_tokens = compressed_g4 ? (min(seq_len >> 2, 512) << 2) : context;
+  const int tail_count = compressed_g4 ? (seq_len & 3) : 0;
+  const int tail_start = seq_len & ~3;
   const int active_splits =
       min(max_splits, max(1, (context + min_tokens_per_split - 1) /
                                  min_tokens_per_split));
@@ -598,7 +603,17 @@ qsa_decode_partial_g4_kernel(
       const int selected = tile_begin + tid;
       int slot = -1;
       if (selected < split_end) {
-        const int val = __ldg(indices + (int64_t)seq_id * topk + selected);
+        int val = -1;
+        if (compressed_g4) {
+          if (selected < valid_tokens) {
+            const int blk = __ldg(indices + (int64_t)seq_id * 512 + (selected >> 2));
+            if (blk >= 0) val = (blk << 2) | (selected & 3);
+          } else if (selected < valid_tokens + tail_count) {
+            val = tail_start + (selected - valid_tokens);
+          }
+        } else {
+          val = __ldg(indices + (int64_t)seq_id * topk + selected);
+        }
         if (req_stride == 0) {
           slot = val;
         } else if (val >= 0 && val < seq_len) {
@@ -3921,6 +3936,7 @@ __global__ void dflash_write_kv_stacked_prefix_valid_kernel(
     int B,
     int S,
     int row_dim,
+    int64_t src_layer_stride,
     int64_t dst_row_stride) {
   const int bs_idx = blockIdx.x;
   const int layer = blockIdx.y;
@@ -3930,7 +3946,7 @@ __global__ void dflash_write_kv_stacked_prefix_valid_kernel(
   const int64_t loc = loc_2d[bs_idx];
   if (loc < 0) return;
 
-  const int64_t src_base = (static_cast<int64_t>(layer) * (B * S) + bs_idx) * row_dim;
+  const int64_t src_base = static_cast<int64_t>(layer) * src_layer_stride + static_cast<int64_t>(bs_idx) * row_dim;
   const uint16_t* sk = cache_k + src_base;
   const uint16_t* sv = cache_v + src_base;
 
@@ -4448,6 +4464,9 @@ void sm70_write_dflash_kv_stacked_prefix_valid(
   const int S = static_cast<int>(loc_2d.size(1));
   if (L == 0 || B == 0 || S == 0) return;
   const int row_dim = static_cast<int>(cache_k.numel() / (static_cast<int64_t>(L) * B * S));
+  const int64_t src_layer_stride = cache_k.stride(0);
+  TORCH_CHECK(cache_v.stride(0) == src_layer_stride && cache_k.stride(1) == row_dim && cache_v.stride(1) == row_dim,
+              "sm70_write_dflash_kv_stacked_prefix_valid requires contiguous per-layer [B*S, row_dim]");
   c10::cuda::CUDAGuard guard(cache_k.device());
   auto stream = at::cuda::getCurrentCUDAStream();
   dim3 grid(static_cast<unsigned int>(B * S), static_cast<unsigned int>(L));
@@ -4460,7 +4479,7 @@ void sm70_write_dflash_kv_stacked_prefix_valid(
         v_ptrs.data_ptr<int64_t>(),
         loc_2d.data_ptr<int64_t>(),
         commit_lens.data_ptr<int32_t>(),
-        B, S, row_dim, dst_row_stride);
+        B, S, row_dim, src_layer_stride, dst_row_stride);
   } else {
     dflash_write_kv_stacked_prefix_valid_kernel<false><<<grid, threads, 0, stream>>>(
         reinterpret_cast<const uint16_t*>(cache_k.data_ptr()),
@@ -4469,7 +4488,7 @@ void sm70_write_dflash_kv_stacked_prefix_valid(
         v_ptrs.data_ptr<int64_t>(),
         loc_2d.data_ptr<int64_t>(),
         commit_lens.data_ptr<int32_t>(),
-        B, S, row_dim, dst_row_stride);
+        B, S, row_dim, src_layer_stride, dst_row_stride);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

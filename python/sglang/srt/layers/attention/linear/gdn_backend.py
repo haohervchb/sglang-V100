@@ -477,6 +477,59 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_parent_token=retrieve_parent_token,
             )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+            if (
+                retrieve_parent_token is None
+                and layer.num_q_heads == layer.num_k_heads
+                and layer.head_q_dim == 128
+                and layer.head_k_dim == 128
+                and layer.head_v_dim == 128
+            ):
+                from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+                _norm_req = _sm70_gdn.get_pending_verify_norm()
+                if _norm_req is not None:
+                    _z_n, _nw_n, _eps_n, _sig_n = _norm_req
+                    if _sm70_gdn.can_verify_norm_g1(
+                        mixed_qkv,
+                        a,
+                        b,
+                        layer.A_log,
+                        layer.dt_bias,
+                        ssm_states,
+                        cache_indices,
+                        intermediate_state_cache,
+                        intermediate_state_indices,
+                        _z_n,
+                        _nw_n,
+                        layer.num_k_heads,
+                        layer.num_v_heads,
+                        batch_size,
+                        draft_token_num,
+                    ):
+                        core_attn_out = _sm70_gdn.verify_norm_g1(
+                            mixed_qkv,
+                            a,
+                            b,
+                            layer.A_log,
+                            layer.dt_bias,
+                            ssm_states,
+                            cache_indices,
+                            intermediate_state_cache,
+                            intermediate_state_indices,
+                            _z_n,
+                            _nw_n,
+                            scale=layer.head_k_dim**-0.5,
+                            softplus_beta=1.0,
+                            softplus_threshold=20.0,
+                            norm_eps=_eps_n,
+                            H=layer.num_k_heads,
+                            HV=layer.num_v_heads,
+                            N=batch_size,
+                            T_step=draft_token_num,
+                            use_sigmoid=_sig_n,
+                        )
+                        _sm70_gdn.mark_pending_verify_norm_done()
+                        return core_attn_out
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv.transpose(0, 1)[

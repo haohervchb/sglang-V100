@@ -703,6 +703,288 @@ void verify(
 }
 
 
+
+// ===========================================================================
+// Wave 3a: 1-CTA-per-head Fused SM70 GDN Target-Verify + RMSNormGated (G=1)
+//   - Zero atomics, zero __threadfence(), zero intermediate core_attn_out HBM!
+//   - For N*HV <= 80 (e.g. BS=8 -> 64 CTAs): BV=4, NWARPS=32 (1024T, 1 CTA/SM, 1 wave!)
+//   - For N*HV > 80  (e.g. BS=12..16 -> 96..128 CTAs): BV=16, NWARPS=8 (256T, 2 CTAs/SM, 1 wave!)
+// ===========================================================================
+__device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+__device__ __forceinline__ int64_t load_idx_any(const void* ptr, int64_t i, bool is_i64) {
+  return is_i64 ? reinterpret_cast<const int64_t*>(ptr)[i]
+                : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ptr)[i]);
+}
+
+__device__ __forceinline__ float load_scalar_any(const void* ptr, int i, bool is_f32) {
+  return is_f32 ? reinterpret_cast<const float*>(ptr)[i]
+                : __half2float(reinterpret_cast<const __half*>(ptr)[i]);
+}
+
+template <int BV, int NWARPS, int MIN_BLKS, bool QUANTIZE>
+__global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS)
+sm70_gdn_verify_norm_g1_kernel(
+    const __half* __restrict__ mixed_qkv,
+    const __half* __restrict__ a_base,
+    const __half* __restrict__ b_base,
+    const void* __restrict__ A_log_ptr,
+    const void* __restrict__ dt_bias_ptr,
+    const __half* __restrict__ h0_source,
+    const void* __restrict__ h0_indices,
+    __half* __restrict__ inter_ssm,
+    const void* __restrict__ inter_indices,
+    const __half* __restrict__ z_base,
+    const void* __restrict__ norm_w_ptr,
+    __half* __restrict__ y_out,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    float norm_eps,
+    int64_t stride_qkv,
+    int64_t stride_a_t,
+    int64_t stride_b_t,
+    int64_t stride_h0_slot,
+    int64_t stride_is_slot,
+    int64_t stride_is_step,
+    int64_t stride_z_t,
+    int H,
+    int HV,
+    int T_step,
+    bool a_f32,
+    bool d_f32,
+    bool nw_f32,
+    bool idx_i64,
+    bool use_sigmoid) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int i_nhv = blockIdx.x;
+  const int i_n = i_nhv / HV;
+  const int i_hv = i_nhv - i_n * HV;
+  const int i_h = i_hv / (HV / H);
+  const int v0 = warp * BV;
+  const int bos = i_n * T_step;
+
+  __shared__ float4 s_q[4][32];
+  __shared__ float4 s_k[4][32];
+  __shared__ float s_decay[4];
+  __shared__ float s_beta[4];
+  __shared__ __half s_o[4][128];
+
+  if (warp < T_step) {
+    const int64_t tok = static_cast<int64_t>(bos + warp);
+    uint2 qr = __ldg(reinterpret_cast<const uint2*>(mixed_qkv + tok * stride_qkv + static_cast<int64_t>(i_h) * 128) + lane);
+    uint2 kr = __ldg(reinterpret_cast<const uint2*>(mixed_qkv + tok * stride_qkv + static_cast<int64_t>(H + i_h) * 128) + lane);
+    const __half2* qh = reinterpret_cast<const __half2*>(&qr);
+    const __half2* kh = reinterpret_cast<const __half2*>(&kr);
+    float2 q01 = __half22float2(qh[0]), q23 = __half22float2(qh[1]);
+    float2 k01 = __half22float2(kh[0]), k23 = __half22float2(kh[1]);
+    float q_inv = rsqrtf(warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y) + 1e-6f) * scale;
+    float k_inv = rsqrtf(warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y) + 1e-6f);
+    s_q[warp][lane] = make_float4(q01.x * q_inv, q01.y * q_inv, q23.x * q_inv, q23.y * q_inv);
+    s_k[warp][lane] = make_float4(k01.x * k_inv, k01.y * k_inv, k23.x * k_inv, k23.y * k_inv);
+    if (lane == 0) {
+      const float neg_exp_A = -expf(load_scalar_any(A_log_ptr, i_hv, a_f32));
+      const float dt_val = load_scalar_any(dt_bias_ptr, i_hv, d_f32);
+      const float av = __half2float(__ldg(a_base + tok * stride_a_t + i_hv));
+      const float bv = __half2float(__ldg(b_base + tok * stride_b_t + i_hv));
+      const float x = av + dt_val;
+      const float bx = softplus_beta * x;
+      const float sp = (bx <= softplus_threshold) ? (log1pf(expf(bx)) / softplus_beta) : x;
+      s_decay[warp] = expf(neg_exp_A * sp);
+      s_beta[warp] = 1.0f / (1.0f + expf(-bv));
+    }
+  }
+
+  const int64_t h0_idx = load_idx_any(h0_indices, i_n, idx_i64);
+  const int64_t inter_idx = (inter_indices != nullptr)
+                                ? load_idx_any(inter_indices, i_n, idx_i64)
+                                : -1;
+  float2 h01[BV], h23[BV];
+  if (h0_idx >= 0) {
+    const __half* h_head = h0_source + h0_idx * stride_h0_slot + static_cast<int64_t>(i_hv) * 16384;
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      uint2 raw = __ldg(reinterpret_cast<const uint2*>(h_head + static_cast<int64_t>(v0 + u) * 128) + lane);
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      h01[u] = __half22float2(hh[0]);
+      h23[u] = __half22float2(hh[1]);
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      h01[u] = make_float2(0.0f, 0.0f);
+      h23[u] = make_float2(0.0f, 0.0f);
+    }
+  }
+  __syncthreads();
+
+  __half* inter_slot = (inter_idx >= 0)
+                           ? (inter_ssm + inter_idx * stride_is_slot + static_cast<int64_t>(i_hv) * 16384)
+                           : nullptr;
+  for (int t = 0; t < T_step; ++t) {
+    const int64_t tok = static_cast<int64_t>(bos + t);
+    const __half* v_ptr = mixed_qkv + tok * stride_qkv + static_cast<int64_t>(2 * H + i_hv) * 128;
+    const float4 qv = s_q[t][lane];
+    const float4 kv4 = s_k[t][lane];
+    const float decay = s_decay[t];
+    const float beta = s_beta[t];
+    float v_lane = (lane < BV) ? __half2float(__ldg(v_ptr + v0 + lane)) : 0.0f;
+    float o_lane = 0.0f;
+    __half* c_head = (inter_slot != nullptr)
+                         ? (inter_slot + static_cast<int64_t>(t) * stride_is_step)
+                         : nullptr;
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      h01[u].x *= decay; h01[u].y *= decay;
+      h23[u].x *= decay; h23[u].y *= decay;
+
+      float kv = warp_reduce_sum(h01[u].x * kv4.x + h01[u].y * kv4.y +
+                                 h23[u].x * kv4.z + h23[u].y * kv4.w);
+      float v_val = __shfl_sync(0xffffffff, v_lane, u);
+      float dv = (v_val - kv) * beta;
+
+      h01[u].x = fmaf(kv4.x, dv, h01[u].x);
+      h01[u].y = fmaf(kv4.y, dv, h01[u].y);
+      h23[u].x = fmaf(kv4.z, dv, h23[u].x);
+      h23[u].y = fmaf(kv4.w, dv, h23[u].y);
+
+      float ov = warp_reduce_sum(h01[u].x * qv.x + h01[u].y * qv.y +
+                                 h23[u].x * qv.z + h23[u].y * qv.w);
+      if (lane == u) o_lane = ov;
+
+      if (c_head != nullptr) {
+        __half2 p01 = __floats2half2_rn(h01[u].x, h01[u].y);
+        __half2 p23 = __floats2half2_rn(h23[u].x, h23[u].y);
+        uint2 ho;
+        reinterpret_cast<__half2*>(&ho)[0] = p01;
+        reinterpret_cast<__half2*>(&ho)[1] = p23;
+        st_global_cs_u2(reinterpret_cast<uint2*>(c_head + static_cast<int64_t>(v0 + u) * 128) + lane, ho);
+        if constexpr (QUANTIZE) {
+          h01[u] = __half22float2(p01);
+          h23[u] = __half22float2(p23);
+        }
+      }
+    }
+    if (lane < BV) {
+      s_o[t][v0 + lane] = __float2half_rn(o_lane);
+    }
+  }
+
+  __syncthreads();
+  if (warp < T_step) {
+    const int t = warp;
+    const int64_t tok = static_cast<int64_t>(bos + t);
+    uint2 xr = *reinterpret_cast<const uint2*>(&s_o[t][lane * 4]);
+    const __half2* xh = reinterpret_cast<const __half2*>(&xr);
+    float2 x0 = __half22float2(xh[0]), x1 = __half22float2(xh[1]);
+    float ss = warp_reduce_sum(x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y);
+    float rstd = rsqrtf(ss * (1.0f / 128.0f) + norm_eps);
+
+    uint2 zr = __ldg(reinterpret_cast<const uint2*>(z_base + tok * stride_z_t + static_cast<int64_t>(i_hv) * 128) + lane);
+    const __half2* zh = reinterpret_cast<const __half2*>(&zr);
+    float2 z0 = __half22float2(zh[0]), z1 = __half22float2(zh[1]);
+
+    float2 w0, w1;
+    if (nw_f32) {
+      float4 wr = __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(norm_w_ptr) + lane * 4));
+      w0 = make_float2(wr.x, wr.y);
+      w1 = make_float2(wr.z, wr.w);
+    } else {
+      uint2 wr = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(norm_w_ptr) + lane * 4));
+      const __half2* wh = reinterpret_cast<const __half2*>(&wr);
+      w0 = __half22float2(wh[0]);
+      w1 = __half22float2(wh[1]);
+    }
+
+    auto gate_fn = [&](float v) -> float {
+      float sig = 1.0f / (1.0f + __expf(-v));
+      return use_sigmoid ? sig : (v * sig);
+    };
+    uint2 yr;
+    reinterpret_cast<__half2*>(&yr)[0] = __floats2half2_rn(
+        (x0.x * rstd * w0.x) * gate_fn(z0.x),
+        (x0.y * rstd * w0.y) * gate_fn(z0.y));
+    reinterpret_cast<__half2*>(&yr)[1] = __floats2half2_rn(
+        (x1.x * rstd * w1.x) * gate_fn(z1.x),
+        (x1.y * rstd * w1.y) * gate_fn(z1.y));
+    *reinterpret_cast<uint2*>(y_out + (tok * HV + i_hv) * 128 + lane * 4) = yr;
+  }
+}
+
+void verify_norm_g1(
+    torch::Tensor mixed_qkv,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor h0_source,
+    torch::Tensor h0_indices,
+    torch::Tensor inter_ssm,
+    torch::Tensor inter_indices,
+    torch::Tensor z,
+    torch::Tensor norm_w,
+    torch::Tensor y_out,
+    double scale,
+    double softplus_beta,
+    double softplus_threshold,
+    double norm_eps,
+    int N,
+    int T_step,
+    int H,
+    int HV,
+    bool use_sigmoid,
+    bool quantize_each_step) {
+  if (N <= 0 || T_step <= 0) return;
+  TORCH_CHECK(T_step <= 4 && quantize_each_step, "verify_norm_g1 requires 1 <= T_step <= 4 and quantize_each_step=true");
+  c10::cuda::CUDAGuard guard(mixed_qkv.device());
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+  const bool a_f32 = (A_log.scalar_type() == torch::kFloat32);
+  const bool d_f32 = (dt_bias.scalar_type() == torch::kFloat32);
+  const bool nw_f32 = (norm_w.scalar_type() == torch::kFloat32);
+  const bool idx_i64 = (h0_indices.scalar_type() == torch::kInt64);
+  TORCH_CHECK(inter_indices.scalar_type() == h0_indices.scalar_type(),
+              "h0_indices and inter_indices must share dtype");
+
+  const int total_heads = N * HV;
+  if (total_heads <= 80) {
+    sm70_gdn_verify_norm_g1_kernel<4, 32, 1, true><<<total_heads, 1024, 0, stream>>>(
+        reinterpret_cast<const __half*>(mixed_qkv.data_ptr()),
+        reinterpret_cast<const __half*>(a.data_ptr()),
+        reinterpret_cast<const __half*>(b.data_ptr()),
+        A_log.data_ptr(), dt_bias.data_ptr(),
+        reinterpret_cast<const __half*>(h0_source.data_ptr()), h0_indices.data_ptr(),
+        reinterpret_cast<__half*>(inter_ssm.data_ptr()), inter_indices.data_ptr(),
+        reinterpret_cast<const __half*>(z.data_ptr()), norm_w.data_ptr(),
+        reinterpret_cast<__half*>(y_out.data_ptr()),
+        static_cast<float>(scale), static_cast<float>(softplus_beta),
+        static_cast<float>(softplus_threshold), static_cast<float>(norm_eps),
+        mixed_qkv.stride(0), a.stride(a.dim() - 2), b.stride(b.dim() - 2),
+        h0_source.stride(0), inter_ssm.stride(0), inter_ssm.stride(1), z.stride(0),
+        H, HV, T_step, a_f32, d_f32, nw_f32, idx_i64, use_sigmoid);
+  } else {
+    sm70_gdn_verify_norm_g1_kernel<16, 8, 2, true><<<total_heads, 256, 0, stream>>>(
+        reinterpret_cast<const __half*>(mixed_qkv.data_ptr()),
+        reinterpret_cast<const __half*>(a.data_ptr()),
+        reinterpret_cast<const __half*>(b.data_ptr()),
+        A_log.data_ptr(), dt_bias.data_ptr(),
+        reinterpret_cast<const __half*>(h0_source.data_ptr()), h0_indices.data_ptr(),
+        reinterpret_cast<__half*>(inter_ssm.data_ptr()), inter_indices.data_ptr(),
+        reinterpret_cast<const __half*>(z.data_ptr()), norm_w.data_ptr(),
+        reinterpret_cast<__half*>(y_out.data_ptr()),
+        static_cast<float>(scale), static_cast<float>(softplus_beta),
+        static_cast<float>(softplus_threshold), static_cast<float>(norm_eps),
+        mixed_qkv.stride(0), a.stride(a.dim() - 2), b.stride(b.dim() - 2),
+        h0_source.stride(0), inter_ssm.stride(0), inter_ssm.stride(1), z.stride(0),
+        H, HV, T_step, a_f32, d_f32, nw_f32, idx_i64, use_sigmoid);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // ===========================================================================
 // Native Volta (SM70) WMMA Chunked GDN Prefill (K=V=128, BT=64)
 //   - prepare_packed: vectorized QK L2-norm + warp-shuffle gate cumsum
@@ -3061,6 +3343,216 @@ void mamba_state_scatter_with_mask(
 }
 
 
+
+// ============================================================================
+// Wave 3b: Single-launch fused Mamba state scatter (SSM + Conv + Optional Track
+//          + inline commit_lens / track_interval index computation).
+// ============================================================================
+__global__ void __launch_bounds__(256, 4)
+mamba_state_scatter_all_u4_kernel(
+    const uint8_t* __restrict__ ssm_src,
+    uint8_t* __restrict__ ssm_dst,
+    const uint8_t* __restrict__ conv_src,
+    uint8_t* __restrict__ conv_dst,
+    const void* __restrict__ state_indices,
+    const void* __restrict__ step_or_commit,
+    const void* __restrict__ track_indices,
+    const void* __restrict__ track_step_or_pre,
+    int64_t mamba_track_interval,
+    int64_t ssm_row_u4,
+    int64_t conv_row_u4,
+    int64_t ssm_src_l, int64_t ssm_src_r, int64_t ssm_src_s,
+    int64_t ssm_dst_l, int64_t ssm_dst_r,
+    int64_t conv_src_l, int64_t conv_src_r, int64_t conv_src_s,
+    int64_t conv_dst_l, int64_t conv_dst_r,
+    int64_t src_req_size,
+    int64_t src_step_size,
+    int64_t dst_req_size,
+    int64_t ssm_blks,
+    int64_t u4_per_cta,
+    bool state_i64,
+    bool step_i64,
+    bool track_idx_i64,
+    bool track_step_i64,
+    bool from_commit_lens) {
+  const int64_t req = blockIdx.x;
+  const int64_t layer = blockIdx.y;
+  const int64_t blk = blockIdx.z;
+  if (req >= src_req_size) return;
+
+  int64_t step_idx;
+  int64_t track_step = -1;
+  int64_t track_dst = -1;
+
+  if (from_commit_lens) {
+    const int64_t cl = load_idx_any(step_or_commit, req, step_i64);
+    step_idx = cl - 1;
+    if (track_indices != nullptr && track_step_or_pre != nullptr && mamba_track_interval > 0) {
+      const int64_t pre = load_idx_any(track_step_or_pre, req, track_step_i64);
+      const int64_t post = pre + cl;
+      const int64_t q_pre = pre / mamba_track_interval;
+      const int64_t q_post = post / mamba_track_interval;
+      if (q_pre != q_post) {
+        const int64_t track_pt = q_post * mamba_track_interval;
+        int64_t ith = track_pt - pre - 1;
+        if (ith < 0) ith = 0;
+        if (ith < cl) {
+          track_step = ith;
+          track_dst = load_idx_any(track_indices, req, track_idx_i64);
+        }
+      }
+    }
+  } else {
+    step_idx = load_idx_any(step_or_commit, req, step_i64);
+    if (track_indices != nullptr && track_step_or_pre != nullptr) {
+      track_step = load_idx_any(track_step_or_pre, req, track_step_i64);
+      if (track_step >= 0) {
+        track_dst = load_idx_any(track_indices, req, track_idx_i64);
+      }
+    }
+  }
+
+  const int64_t dst_idx = load_idx_any(state_indices, req, state_i64);
+  const bool do_main = (step_idx >= 0 && step_idx < src_step_size && dst_idx >= 0 && dst_idx < dst_req_size);
+  const bool do_track = (track_step >= 0 && track_step < src_step_size && track_dst >= 0 && track_dst < dst_req_size);
+  if (!do_main && !do_track) return;
+
+  const bool is_ssm = (blk < ssm_blks);
+  const uint8_t* src_base = is_ssm ? ssm_src : conv_src;
+  uint8_t* dst_base = is_ssm ? ssm_dst : conv_dst;
+  const int64_t src_l = is_ssm ? ssm_src_l : conv_src_l;
+  const int64_t src_r = is_ssm ? ssm_src_r : conv_src_r;
+  const int64_t src_s = is_ssm ? ssm_src_s : conv_src_s;
+  const int64_t dst_l = is_ssm ? ssm_dst_l : conv_dst_l;
+  const int64_t dst_r = is_ssm ? ssm_dst_r : conv_dst_r;
+  const int64_t row_u4 = is_ssm ? ssm_row_u4 : conv_row_u4;
+  const int64_t local_blk = is_ssm ? blk : (blk - ssm_blks);
+
+  const int64_t start = local_blk * u4_per_cta;
+  const int64_t end = (start + u4_per_cta < row_u4) ? (start + u4_per_cta) : row_u4;
+
+  const uint4* s_main = do_main
+      ? reinterpret_cast<const uint4*>(src_base + layer * src_l + req * src_r + step_idx * src_s)
+      : nullptr;
+  uint4* d_main = do_main
+      ? reinterpret_cast<uint4*>(dst_base + layer * dst_l + dst_idx * dst_r)
+      : nullptr;
+  const uint4* s_trk = do_track
+      ? reinterpret_cast<const uint4*>(src_base + layer * src_l + req * src_r + track_step * src_s)
+      : nullptr;
+  uint4* d_trk = do_track
+      ? reinterpret_cast<uint4*>(dst_base + layer * dst_l + track_dst * dst_r)
+      : nullptr;
+
+  if (do_main && !do_track) {
+    int64_t i = start + threadIdx.x;
+    for (; i + 3 * 256 < end; i += 4 * 256) {
+      uint4 v0 = __ldg(s_main + i);
+      uint4 v1 = __ldg(s_main + i + 256);
+      uint4 v2 = __ldg(s_main + i + 512);
+      uint4 v3 = __ldg(s_main + i + 768);
+      st_cs_u4(d_main + i, v0);
+      st_cs_u4(d_main + i + 256, v1);
+      st_cs_u4(d_main + i + 512, v2);
+      st_cs_u4(d_main + i + 768, v3);
+    }
+    for (; i < end; i += 256) {
+      st_cs_u4(d_main + i, __ldg(s_main + i));
+    }
+  } else if (do_main && do_track && track_step == step_idx) {
+    for (int64_t i = start + threadIdx.x; i < end; i += 256) {
+      uint4 v = __ldg(s_main + i);
+      st_cs_u4(d_main + i, v);
+      st_cs_u4(d_trk + i, v);
+    }
+  } else {
+    for (int64_t i = start + threadIdx.x; i < end; i += 256) {
+      if (do_main) st_cs_u4(d_main + i, __ldg(s_main + i));
+      if (do_track) st_cs_u4(d_trk + i, __ldg(s_trk + i));
+    }
+  }
+}
+
+void mamba_state_scatter_all(
+    torch::Tensor ssm_dst,
+    torch::Tensor ssm_src,
+    torch::Tensor conv_dst,
+    torch::Tensor conv_src,
+    torch::Tensor state_indices,
+    torch::Tensor step_or_commit,
+    c10::optional<torch::Tensor> track_indices_opt,
+    c10::optional<torch::Tensor> track_step_or_pre_opt,
+    int64_t mamba_track_interval,
+    bool from_commit_lens) {
+  const int64_t total_requests = step_or_commit.size(0);
+  if (total_requests == 0) return;
+  const int64_t num_layers = ssm_dst.size(0);
+  const int64_t dst_req_size = ssm_dst.size(1);
+  const int64_t src_req_size = ssm_src.size(1);
+  const int64_t src_step_size = ssm_src.size(2);
+
+  const int64_t ssm_es = ssm_dst.element_size();
+  const int64_t conv_es = conv_dst.element_size();
+  const int64_t ssm_row_bytes = (ssm_dst.numel() / (num_layers * dst_req_size)) * ssm_es;
+  const int64_t conv_row_bytes = (conv_dst.numel() / (num_layers * dst_req_size)) * conv_es;
+  TORCH_CHECK(ssm_row_bytes % 16 == 0 && conv_row_bytes % 16 == 0,
+              "mamba_state_scatter_all requires 16-byte aligned rows");
+
+  auto s_idx = state_indices.is_contiguous() ? state_indices : state_indices.contiguous();
+  auto st_in = step_or_commit.is_contiguous() ? step_or_commit : step_or_commit.contiguous();
+  torch::Tensor t_idx, t_st;
+  const void* t_idx_ptr = nullptr;
+  const void* t_st_ptr = nullptr;
+  bool t_idx_i64 = false, t_st_i64 = false;
+  if (track_indices_opt.has_value() && track_step_or_pre_opt.has_value()) {
+    t_idx = track_indices_opt->is_contiguous() ? *track_indices_opt : track_indices_opt->contiguous();
+    t_st = track_step_or_pre_opt->is_contiguous() ? *track_step_or_pre_opt : track_step_or_pre_opt->contiguous();
+    t_idx_ptr = t_idx.data_ptr();
+    t_st_ptr = t_st.data_ptr();
+    t_idx_i64 = (t_idx.scalar_type() == torch::kInt64);
+    t_st_i64 = (t_st.scalar_type() == torch::kInt64);
+  }
+
+  c10::cuda::CUDAGuard guard(ssm_dst.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int64_t ssm_row_u4 = ssm_row_bytes >> 4;
+  const int64_t conv_row_u4 = conv_row_bytes >> 4;
+  const int64_t u4_per_cta = (total_requests * num_layers >= 240) ? 2048 : 1024;
+  const int64_t ssm_blks = (ssm_row_u4 + u4_per_cta - 1) / u4_per_cta;
+  const int64_t conv_blks = (conv_row_u4 + u4_per_cta - 1) / u4_per_cta;
+
+  dim3 grid(static_cast<unsigned int>(total_requests),
+            static_cast<unsigned int>(num_layers),
+            static_cast<unsigned int>(ssm_blks + conv_blks));
+  mamba_state_scatter_all_u4_kernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const uint8_t*>(ssm_src.data_ptr()),
+      reinterpret_cast<uint8_t*>(ssm_dst.data_ptr()),
+      reinterpret_cast<const uint8_t*>(conv_src.data_ptr()),
+      reinterpret_cast<uint8_t*>(conv_dst.data_ptr()),
+      s_idx.data_ptr(),
+      st_in.data_ptr(),
+      t_idx_ptr,
+      t_st_ptr,
+      mamba_track_interval,
+      ssm_row_u4,
+      conv_row_u4,
+      ssm_src.stride(0) * ssm_es, ssm_src.stride(1) * ssm_es, ssm_src.stride(2) * ssm_es,
+      ssm_dst.stride(0) * ssm_es, ssm_dst.stride(1) * ssm_es,
+      conv_src.stride(0) * conv_es, conv_src.stride(1) * conv_es, conv_src.stride(2) * conv_es,
+      conv_dst.stride(0) * conv_es, conv_dst.stride(1) * conv_es,
+      src_req_size,
+      src_step_size,
+      dst_req_size,
+      ssm_blks,
+      u4_per_cta,
+      s_idx.scalar_type() == torch::kInt64,
+      st_in.scalar_type() == torch::kInt64,
+      t_idx_i64,
+      t_st_i64,
+      from_commit_lens);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // ---------------------------------------------------------------------------
 // Native SM70 row-major causal_conv1d_fwd (width=4, FP16, 1 row/CTA fast path)
 // Consumes row-major mixed_qkv [T, dim] (arbitrary row stride >= dim, % 8 == 0)
@@ -3342,5 +3834,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("x"), py::arg("z"), py::arg("w"), py::arg("y"), py::arg("Hv"), py::arg("eps"), py::arg("use_sigmoid") = false);
   m.def("qsa_qkv_strided_gemma_rmsnorm", &sglang::sm70_gdn::qsa_qkv_strided_gemma_rmsnorm, "SM70 QSA fused strided Q+K GemmaRMSNorm D=256 FP16");
   m.def("mamba_state_scatter_with_mask", &sglang::sm70_gdn::mamba_state_scatter_with_mask, "SM70 native vectorized mamba state scatter with mask");
+  m.def("verify_norm_g1", &sglang::sm70_gdn::verify_norm_g1, "SM70 GDN 1-CTA/head fused verify + rmsnorm_gated");
+  m.def("mamba_state_scatter_all", &sglang::sm70_gdn::mamba_state_scatter_all, "SM70 fused Mamba SSM+Conv+Track state scatter");
   m.def("causal_conv1d_fwd", &sglang::sm70_gdn::causal_conv1d_fwd, "SM70 native row-major causal_conv1d_fwd width=4 FP16");
 }

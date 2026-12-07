@@ -318,15 +318,43 @@ def sm70_cuda_qsa_decode(
         and torch.cuda.get_device_capability(q.device) == (7, 0)
         and os.environ.get("SGLANG_SM70_QSA_COMBINE", "1") == "1"
     ):
-        from sglang.jit_kernel.sm70_qsa_combine import combine
+        from sglang.jit_kernel.sm70_qsa_combine import (
+            combine,
+            mark_qsa_gate_consumed,
+            pop_pending_qsa_gate,
+        )
 
-        return combine(
+        eff_sel = (
+            2051
+            if (
+                indices.shape[1] == 512
+                and heads == 4
+                and req_to_token is not None
+                and req_to_token.numel() > 0
+                and not (host_kv_cache is not None and not k_cache.is_cuda)
+            )
+            else indices.shape[1]
+        )
+        pgate = pop_pending_qsa_gate()
+        use_gate = (
+            pgate is not None
+            and pgate.is_cuda
+            and pgate.dtype == torch.float16
+            and pgate.ndim == 3
+            and pgate.shape == (batch, heads, 256)
+            and pgate.stride(2) == 1
+        )
+        res = combine(
             partial_o,
             partial_lse,
             seq_lens,
-            indices.shape[1],
+            eff_sel,
             QSA_DECODE_TOKENS_PER_SPLIT,
+            gate=pgate if use_gate else None,
         )
+        if use_gate:
+            mark_qsa_gate_consumed()
+        return res
     from ._kernels_paged_decode import _decode_combine_kernel
 
     combine = _decode_combine_kernel(

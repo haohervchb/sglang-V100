@@ -327,7 +327,8 @@ class FusedKVMaterializeHelper:
 
         flat_kv_weight = torch.stack(kv_weights).reshape(
             self.n_layers * self.layer_out_dim, -1
-        )
+        ).contiguous()
+        self.flat_kv_weight_nk = flat_kv_weight
         self.flat_kv_weight_t = flat_kv_weight.transpose(0, 1).contiguous()
         self.k_norm_weights = torch.stack(k_norm_weights).contiguous()
         self.eps_values = torch.tensor(
@@ -429,15 +430,22 @@ class FusedKVMaterializeHelper:
         assert self._k_workspace is not None
         assert self._v_workspace is not None
 
-        proj_out_2d = self._proj_workspace[:total_ctx]
-        if self._mm_out_supported:
-            try:
-                torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
-            except Exception:
-                self._mm_out_supported = False
+        _used_sm70_gemm = False
+        if total_ctx <= 128 and ctx_hidden.dtype == torch.float16:
+            from sglang.jit_kernel import sm70_dense_gemv as _dgemv
+            if _dgemv.supported(ctx_hidden, self.flat_kv_weight_nk):
+                proj_out_2d = _dgemv.linear(ctx_hidden, self.flat_kv_weight_nk)
+                _used_sm70_gemm = True
+        if not _used_sm70_gemm:
+            proj_out_2d = self._proj_workspace[:total_ctx]
+            if self._mm_out_supported:
+                try:
+                    torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
+                except Exception:
+                    self._mm_out_supported = False
+                    proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+            else:
                 proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
-        else:
-            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
         tmp_k = self._k_workspace[:, :total_ctx]

@@ -752,6 +752,7 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
         verify_group_size: int = 1,
+        return_block_indices: bool = False,
     ) -> torch.Tensor:
         logits = qsa_mqa_decode(
             q,
@@ -778,6 +779,15 @@ class QSAIndexer(MultiPlatformOp):
             block_indices = qsa_fast_topk(
                 logits, row_starts, compressed_lengths, topk=self.block_topk
             )
+        if (
+            return_block_indices
+            and self.compress_ratio == 4
+            and self.block_topk == 512
+            and self.token_topk == 2048
+            and block_indices.is_cuda
+            and block_indices.shape[-1] == 512
+        ):
+            return block_indices
         return expand_qsa_block_indices(
             block_indices,
             query_positions,
@@ -930,6 +940,10 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 seqlens_i32,
                 verify_group_size=verify_group_size,
+                return_block_indices=(
+                    return_block_indices
+                    and indexer_metadata.decode_logical_positions is None
+                ),
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (

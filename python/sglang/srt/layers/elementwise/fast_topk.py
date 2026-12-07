@@ -23,6 +23,8 @@ _SPLITK_RADIX = 2048
 _SPLITK_META_STRIDE = 8
 _SPLITK_MAX_CANDS = 32768
 _SPLITK_NUM_SLOTS = 6
+_ZERO_STARTS: dict[int, torch.Tensor] = {}
+_ZERO_STARTS_CAP = 65536
 _SPLITK_POOL: dict[
     int, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
 ] = {}
@@ -33,6 +35,10 @@ _SPLITK_NEXT_SLOT: dict[int, int] = {}
 @torch.inference_mode(False)
 def ensure_fast_topk_splitk_pool(device: torch.device) -> None:
     idx = device.index if device.index is not None else torch.cuda.current_device()
+    if idx not in _ZERO_STARTS and not torch.cuda.is_current_stream_capturing():
+        _ZERO_STARTS[idx] = torch.zeros(
+            _ZERO_STARTS_CAP, dtype=torch.int32, device=device
+        )
     if idx in _SPLITK_POOL:
         return
     if torch.cuda.is_current_stream_capturing():
@@ -110,7 +116,15 @@ def fast_topk(
     """
     batch = score.shape[0]
     if row_starts is None:
-        row_starts = torch.zeros(batch, dtype=torch.int32, device=score.device)
+        dev_idx = score.device.index if score.device.index is not None else torch.cuda.current_device()
+        zs = _ZERO_STARTS.get(dev_idx)
+        if zs is None and not torch.cuda.is_current_stream_capturing():
+            zs = torch.zeros(_ZERO_STARTS_CAP, dtype=torch.int32, device=score.device)
+            _ZERO_STARTS[dev_idx] = zs
+        if zs is not None and batch <= _ZERO_STARTS_CAP:
+            row_starts = zs[:batch]
+        else:
+            row_starts = torch.zeros(batch, dtype=torch.int32, device=score.device)
     indices = score.new_empty((batch, topk), dtype=torch.int32)
     if batch == 0:
         return indices

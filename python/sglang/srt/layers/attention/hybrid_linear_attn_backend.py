@@ -1117,6 +1117,22 @@ class HybridLinearAttnBackend(AttentionBackend):
         intermediate_state_cache = mamba_caches.intermediate_ssm
         intermediate_conv_window_cache = mamba_caches.intermediate_conv_window[0]
 
+        from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+        if _sm70_gdn.mamba_state_scatter_all(
+            ssm_states,
+            intermediate_state_cache,
+            conv_states,
+            intermediate_conv_window_cache,
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            0,
+            False,
+        ):
+            return
+
         # Use fully fused kernel that handles masking internally
         # This avoids separate nonzero() and index_select() calls
         fused_mamba_state_scatter_with_mask(
@@ -1148,3 +1164,34 @@ class HybridLinearAttnBackend(AttentionBackend):
                 mamba_track_indices,
                 mamba_steps_to_track,
             )
+
+    def update_mamba_state_after_mtp_verify_fused(
+        self,
+        commit_lens: torch.Tensor,
+        mamba_track_indices: Optional[torch.Tensor],
+        seq_lens_pre_verify: Optional[torch.Tensor],
+        mamba_track_interval: int,
+    ) -> bool:
+        request_number = commit_lens.shape[0]
+        state_indices_tensor = (
+            self.linear_attn_backend.forward_metadata.mamba_cache_indices[
+                :request_number
+            ]
+        )
+        mamba_caches = (
+            self.linear_attn_backend.req_to_token_pool.get_speculative_mamba2_params_all_layers()
+        )
+        from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+        return _sm70_gdn.mamba_state_scatter_all(
+            mamba_caches.temporal,
+            mamba_caches.intermediate_ssm,
+            mamba_caches.conv[0],
+            mamba_caches.intermediate_conv_window[0],
+            state_indices_tensor,
+            commit_lens,
+            mamba_track_indices,
+            seq_lens_pre_verify,
+            int(mamba_track_interval),
+            True,
+        )

@@ -2111,8 +2111,11 @@ class Qwen4ExpAttentionDecoderLayer(
         capture_indices: bool,
         select_row_indices: Optional[torch.Tensor],
     ) -> bool:
+        fwd_mode = forward_batch.forward_mode
+        is_prefill_mode = fwd_mode.is_extend_without_speculative()
+        is_decode_mode = fwd_mode.is_decode() or getattr(fwd_mode, "is_target_verify", lambda: False)()
         if (
-            not forward_batch.forward_mode.is_extend_without_speculative()
+            not (is_prefill_mode or is_decode_mode)
             or capture_indices
             or select_row_indices is not None
             or not hidden_states.is_cuda
@@ -2130,6 +2133,22 @@ class Qwen4ExpAttentionDecoderLayer(
             or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
         ):
             return False
+        if is_decode_mode:
+            pool = getattr(sparse_backend, "token_to_kv_pool", None)
+            if pool is None:
+                return False
+            k_buf = pool.get_key_buffer(self.layer_id)
+            v_buf = pool.get_value_buffer(self.layer_id)
+            return (
+                k_buf.is_cuda
+                and v_buf.is_cuda
+                and k_buf.dtype == v_buf.dtype
+                and k_buf.dtype in (torch.float8_e5m2, torch.float16)
+                and k_buf.ndim == 3
+                and k_buf.shape == v_buf.shape
+                and tuple(k_buf.shape[1:]) == (1, 256)
+                and os.environ.get("SGLANG_SM70_QSA_COMBINE", "1") == "1"
+            )
         ext_lens = forward_batch.extend_seq_lens_cpu
         seq_lens = forward_batch.seq_lens_cpu
         if (
@@ -2317,9 +2336,36 @@ class Qwen4ExpAttentionDecoderLayer(
                 select_row_indices=select_row_indices,
             )
 
-        attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
-        if gate is not None:
-            if select_row_indices is not None:
+        _did_set_qsa_gate = False
+        _gate_for_fuse = None
+        if (
+            self.is_qsa
+            and gate is not None
+            and gate.is_cuda
+            and gate.dtype == torch.float16
+            and (
+                forward_batch.forward_mode.is_decode()
+                or getattr(forward_batch.forward_mode, "is_target_verify", lambda: False)()
+            )
+        ):
+            _gate_for_fuse = gate.index_select(0, select_row_indices) if select_row_indices is not None else gate
+            if _gate_for_fuse.ndim == 3 and _gate_for_fuse.stride(2) == 1:
+                from sglang.jit_kernel.sm70_qsa_combine import (
+                    clear_pending_qsa_gate,
+                    set_pending_qsa_gate,
+                    was_qsa_gate_consumed,
+                )
+                set_pending_qsa_gate(_gate_for_fuse)
+                _did_set_qsa_gate = True
+        try:
+            attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        finally:
+            if _did_set_qsa_gate:
+                clear_pending_qsa_gate()
+        if gate is not None and not (_did_set_qsa_gate and was_qsa_gate_consumed()):
+            if _gate_for_fuse is not None:
+                gate = _gate_for_fuse
+            elif select_row_indices is not None:
                 gate = gate.index_select(0, select_row_indices)
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the

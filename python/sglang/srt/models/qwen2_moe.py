@@ -604,10 +604,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         _precomputed_shared_gate = None
         if (
-            hidden_states.shape[0] >= 32
+            hidden_states.shape[0] >= 16
             and getattr(self, "_sm70_fused_rs_has_gate", False)
         ):
-            fused_out = F.linear(hidden_states, self._sm70_fused_rs_w)
+            if dgemv.supported(hidden_states, self._sm70_fused_rs_w):
+                fused_out = dgemv.linear(hidden_states, self._sm70_fused_rs_w)
+            else:
+                fused_out = F.linear(hidden_states, self._sm70_fused_rs_w)
             (
                 topk_weights,
                 topk_ids,
@@ -626,8 +629,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 fused_out, self._sm70_fused_rs_inter
             )
         from sglang.jit_kernel.sm70_fp8_moe import (
+            clear_pending_shared_down_reduce,
+            set_pending_shared_down_reduce,
             sm70_shared_down_gate_add_inplace,
             sm70_shared_gate_add_inplace,
+            was_shared_down_reduce_consumed,
         )
 
         _did_set_moe_rs = False
@@ -705,12 +711,32 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_ids=topk_ids,
             router_logits=fused_out[:, :256],
         )
+        _did_set_sd_reduce = False
+        if (
+            _use_fused_down_gate_add
+            and not _did_set_moe_rs
+            and 9 <= hidden_states.shape[0] <= 64
+            and shared_inter.shape[1] in (128, 256)
+            and topk_ids.shape[1] == 8
+        ):
+            set_pending_shared_down_reduce(
+                shared_inter,
+                self.shared_expert.down_proj.weight,
+                hidden_states,
+                self.shared_expert_gate.weight,
+                _precomputed_shared_gate,
+            )
+            _did_set_sd_reduce = True
         try:
             final_hidden_states = self.experts(hidden_states, topk_output)
         finally:
             if _did_set_moe_rs:
                 from sglang.jit_kernel import sm70_nv2_p2p as _nv2
                 _nv2.clear_pending_moe_rs()
+            if _did_set_sd_reduce:
+                clear_pending_shared_down_reduce()
+        if _did_set_sd_reduce and was_shared_down_reduce_consumed():
+            return final_hidden_states, None, False
         if _use_fused_down_gate_add:
             if sm70_shared_down_gate_add_inplace(
                 final_hidden_states,

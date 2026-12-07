@@ -292,6 +292,21 @@ def branch_hc_up_mul_push_ar_gemv_f16(
     return out_mixed
 
 
+def branch_hc_down_up_hmma_push_ar_f16(
+    x_norm_r: torch.Tensor,
+    w_down_gate_r: torch.Tensor,
+    w_up_r: torch.Tensor,
+    need_gate: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    m = x_norm_r.shape[0]
+    out_mixed = torch.empty_like(x_norm_r)
+    gate_r = torch.empty((m,), dtype=torch.float32, device=x_norm_r.device) if need_gate else None
+    _EXT.nv2_branch_hc_down_up_hmma_push_ar_f16(
+        x_norm_r, w_down_gate_r, w_up_r, out_mixed, gate_r
+    )
+    return out_mixed, gate_r
+
+
 def branch_hc_sig_mul_push_ar_f16(
     up_r: torch.Tensor,
     x_norm_r: torch.Tensor,

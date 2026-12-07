@@ -376,9 +376,17 @@ class DFlashMLP(nn.Module):
             else 1.0
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        input_prescaled: bool = False,
+        return_row_scales: bool = False,
+    ):
+        activation_scales = None
         if self.wide_output_scale != 1.0:
-            gate_up, _ = self.gate_up_proj(x / self.gate_up_input_scale)
+            inp = x if input_prescaled else (x / self.gate_up_input_scale)
+            gate_up, _ = self.gate_up_proj(inp)
             x, activation_scales = laguna_silu_and_mul_sm70(
                 gate_up,
                 gate_up_scale=self.gate_up_input_scale,
@@ -387,6 +395,8 @@ class DFlashMLP(nn.Module):
             gate_up, _ = self.gate_up_proj(x)
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
+        if return_row_scales:
+            return x, activation_scales
         if self.wide_output_scale != 1.0:
             x = laguna_scale_output_sm70(
                 x,
@@ -406,12 +416,17 @@ def _dflash_grouped_conv_taps2_kernel(
     delta_ptr,
     base_ptr,
     out_ptr,
+    row_scales_ptr,
     stride_xn,
     stride_dn,
     stride_dt,
     stride_dg,
     num_tokens,
     block_size,
+    out_scale,
+    in_inv_res_scale,
+    HAS_ROW_SCALES: tl.constexpr,
+    HAS_OUT_SCALE: tl.constexpr,
     HIDDEN_SIZE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     BLOCK_C: tl.constexpr,
@@ -422,6 +437,9 @@ def _dflash_grouped_conv_taps2_kernel(
     g = c // GROUP_SIZE
 
     x0 = tl.load(x_ptr + n * stride_xn + c, mask=mask, other=0.0).to(tl.float32)
+    if HAS_ROW_SCALES:
+        rs0 = tl.load(row_scales_ptr + n).to(tl.float32) * in_inv_res_scale
+        x0 = x0 * rs0
     b0 = tl.load(base_ptr + c, mask=mask, other=0.0).to(tl.float32)
     d0 = tl.load(delta_ptr + n * stride_dn + g * stride_dg, mask=mask, other=0.0).to(
         tl.float32
@@ -432,6 +450,9 @@ def _dflash_grouped_conv_taps2_kernel(
         x1 = tl.load(x_ptr + (n - 1) * stride_xn + c, mask=mask, other=0.0).to(
             tl.float32
         )
+        if HAS_ROW_SCALES:
+            rs1 = tl.load(row_scales_ptr + (n - 1)).to(tl.float32) * in_inv_res_scale
+            x1 = x1 * rs1
         b1 = tl.load(base_ptr + HIDDEN_SIZE + c, mask=mask, other=0.0).to(tl.float32)
         d1 = tl.load(
             delta_ptr + n * stride_dn + stride_dt + g * stride_dg,
@@ -440,6 +461,8 @@ def _dflash_grouped_conv_taps2_kernel(
         ).to(tl.float32)
         acc = acc + (b1 + d1) * x1
 
+    if HAS_OUT_SCALE:
+        acc = acc * out_scale
     tl.store(out_ptr + n * HIDDEN_SIZE + c, acc, mask=mask)
 
 
@@ -494,8 +517,17 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(
-        self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
+        self,
+        hidden_states: torch.Tensor,
+        delta: torch.Tensor,
+        side: int,
+        *,
+        out_scale: float = 1.0,
+        row_scales: Optional[torch.Tensor] = None,
+        in_inv_res_scale: float = 1.0,
     ) -> torch.Tensor:
+        has_row_scales = row_scales is not None
+        has_out_scale = out_scale != 1.0
         if (
             self.taps == 2
             and not _is_npu
@@ -517,23 +549,32 @@ class DFlashGroupedConv(nn.Module):
                     delta,
                     base,
                     out,
+                    row_scales if has_row_scales else hidden_states,
                     hidden_states.stride(0),
                     delta.stride(0),
                     delta.stride(1),
                     delta.stride(2),
                     num_tokens,
                     self.block_size,
+                    float(out_scale),
+                    float(in_inv_res_scale),
+                    HAS_ROW_SCALES=has_row_scales,
+                    HAS_OUT_SCALE=has_out_scale,
                     HIDDEN_SIZE=hidden_size,
                     GROUP_SIZE=self.group_size,
                     BLOCK_C=block_c,
                     num_warps=4,
                 )
             return out
+        if has_row_scales:
+            hidden_states = hidden_states * (
+                row_scales.unsqueeze(-1).to(torch.float32) * in_inv_res_scale
+            ).to(hidden_states.dtype)
         # Preserve these model constants when torch.compile traces dynamic batch size.
         torch._dynamo.mark_static(hidden_states, 1)
         torch._dynamo.mark_static(delta, 1)
         torch._dynamo.mark_static(delta, 2)
-        return _grouped_conv(
+        out = _grouped_conv(
             hidden_states,
             delta,
             self.base_kernel[side],
@@ -542,20 +583,41 @@ class DFlashGroupedConv(nn.Module):
             self.group_size,
             self.taps,
         )
+        if has_out_scale:
+            out = out * out_scale
+        return out
 
-    def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def prepare(
+        self, hidden_states: torch.Tensor, *, out_scale: float = 1.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         coefficients = _sm70_fast_linear(hidden_states, self.kernel_projection.weight, self.kernel_projection.bias).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
-            self._convolve(hidden_states, coefficients[..., 0, :, :], side=0),
+            self._convolve(
+                hidden_states,
+                coefficients[..., 0, :, :],
+                side=0,
+                out_scale=out_scale,
+            ),
             coefficients[..., 1, :, :],
         )
 
     def finish(
-        self, hidden_states: torch.Tensor, coefficients: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        coefficients: torch.Tensor,
+        *,
+        row_scales: Optional[torch.Tensor] = None,
+        in_inv_res_scale: float = 1.0,
     ) -> torch.Tensor:
-        return self._convolve(hidden_states, coefficients, side=1)
+        return self._convolve(
+            hidden_states,
+            coefficients,
+            side=1,
+            row_scales=row_scales,
+            in_inv_res_scale=in_inv_res_scale,
+        )
 
 
 class DFlashDecoderLayer(nn.Module):
@@ -618,11 +680,31 @@ class DFlashDecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
 
         mlp_kernel = None
+        _fuse_mlp_scale = (
+            self.mlp_conv is not None
+            and getattr(self.mlp, "wide_output_scale", 1.0) != 1.0
+        )
         if self.mlp_conv is not None:
-            hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        if mlp_kernel is not None:
-            hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
+            hidden_states, mlp_kernel = self.mlp_conv.prepare(
+                hidden_states,
+                out_scale=(
+                    1.0 / self.mlp.gate_up_input_scale if _fuse_mlp_scale else 1.0
+                ),
+            )
+        if _fuse_mlp_scale:
+            hidden_states, _mlp_row_scales = self.mlp(
+                hidden_states, input_prescaled=True, return_row_scales=True
+            )
+            hidden_states = self.mlp_conv.finish(
+                hidden_states,
+                mlp_kernel,
+                row_scales=_mlp_row_scales,
+                in_inv_res_scale=1.0 / self.mlp.wide_output_scale,
+            )
+        else:
+            hidden_states = self.mlp(hidden_states)
+            if mlp_kernel is not None:
+                hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
         return hidden_states, residual
 
 
@@ -1021,7 +1103,10 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
                 )
             normed[:, index, :] = normalized.to(runtime_dtype)
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
+        if isinstance(self.fc, nn.Linear):
+            projected = _sm70_fast_linear(fused, self.fc.weight, self.fc.bias)
+        else:
+            projected = self.fc(fused)
         output = self.hidden_norm(projected)
         return output
 

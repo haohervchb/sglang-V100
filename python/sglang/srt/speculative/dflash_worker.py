@@ -1517,9 +1517,18 @@ class DFlashWorker:
             meta = getattr(self, "_sm70_draft_kv_stacked_meta", None)
             if meta is None:
                 layers = self.draft_model.layers
+                def _is_unit_scale(sc):
+                    if sc is None:
+                        return True
+                    if isinstance(sc, (int, float)):
+                        return float(sc) == 1.0
+                    if isinstance(sc, torch.Tensor) and sc.numel() == 1:
+                        return float(sc.item()) == 1.0
+                    return False
+
                 if all(
-                    getattr(l.self_attn.attn, "k_scale", None) is None
-                    and getattr(l.self_attn.attn, "v_scale", None) is None
+                    _is_unit_scale(getattr(l.self_attn.attn, "k_scale", None))
+                    and _is_unit_scale(getattr(l.self_attn.attn, "v_scale", None))
                     for l in layers
                 ):
                     start_l = int(getattr(token_to_kv_pool, "start_layer", 0))
@@ -1542,7 +1551,13 @@ class DFlashWorker:
                 loc2d_c = ctx_cache_loc_2d if (ctx_cache_loc_2d.dtype == torch.int64 and ctx_cache_loc_2d.is_contiguous()) else ctx_cache_loc_2d.to(torch.int64).contiguous()
                 clens_c = commit_lens if (commit_lens.dtype == torch.int32 and commit_lens.is_contiguous()) else commit_lens.to(torch.int32).contiguous()
                 def _write_stacked_kv(ck: torch.Tensor, cv: torch.Tensor) -> bool:
-                    if ck.dtype != torch.float16 or not ck.is_contiguous() or not cv.is_contiguous():
+                    if (
+                        ck.dtype != torch.float16
+                        or cv.dtype != torch.float16
+                        or ck.stride(0) != cv.stride(0)
+                        or not ck[0].is_contiguous()
+                        or not cv[0].is_contiguous()
+                    ):
                         return False
                     from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import write_dflash_kv_stacked_prefix_valid
                     return write_dflash_kv_stacked_prefix_valid(
@@ -1576,6 +1591,19 @@ class DFlashWorker:
 
         bs = int(commit_lens.numel())
         has_track = batch.mamba_track_indices is not None
+        if (
+            bs > 0
+            and commit_lens.is_cuda
+            and (not has_track or seq_lens_pre_verify.is_cuda)
+            and hasattr(attn_backend, "update_mamba_state_after_mtp_verify_fused")
+            and attn_backend.update_mamba_state_after_mtp_verify_fused(
+                commit_lens=commit_lens,
+                mamba_track_indices=batch.mamba_track_indices,
+                seq_lens_pre_verify=seq_lens_pre_verify if has_track else None,
+                mamba_track_interval=int(self.server_args.mamba_track_interval),
+            )
+        ):
+            return
         if bs > 0 and commit_lens.is_cuda and (not has_track or seq_lens_pre_verify.is_cuda):
             last_correct_step_indices, mamba_steps_to_track = (
                 _compute_mamba_verify_indices_triton(

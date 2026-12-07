@@ -92,7 +92,7 @@ _GEMM_CONFIGS: dict[tuple[int, int], tuple[tuple[int, int, int, int, int], tuple
     (3088, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  2)),  # GDN_qkvzba TP4
     (3072, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  4), (4, 1, 4, 64,  2)),  # GDN_qkvz / DFlash gate_up TP4
     (2048, 1024):  ((2, 1, 4, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  1)),  # GDN/QSA out_proj TP4
-    (2560, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  2)),  # QSA qkv_proj TP4
+    (2560, 2048):  ((2, 1, 4, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  2)),  # QSA qkv_proj TP4
     (640,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # QSA idx_qk
     (256,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (2, 1, 4, 64,  8)),  # MoE router / Branch-HC down
     (264,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (2, 1, 4, 64,  8)),  # Branch-HC down+gate
@@ -103,7 +103,9 @@ _GEMM_CONFIGS: dict[tuple[int, int], tuple[tuple[int, int, int, int, int], tuple
     (2048,  512):  ((2, 1, 4, 64,  2), (2, 2, 2, 64,  2), (4, 2, 2, 64,  2)),  # Shared down EP4
     # Fused MoE Router+Shared gate_up, PLE key_proj, and DFlash2 draft shapes (benchmarked on V100)
     (512,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # Fused router+shared
-    (768,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), None),               # DFlash qkv_proj (cuBLAS ties M>32)
+    (520,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  4), (4, 1, 4, 64,  4)),  # Fused router+shared+gate (520)
+    (768,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # DFlash qkv_proj (zero splitKreduce)
+    (1280, 2048):  ((2, 1, 4, 64,  4), (4, 1, 4, 64,  4), (4, 1, 4, 64,  4)),  # DFlash stacked KV proj
     (2048, 1536):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 1, 4, 64,  2)),  # DFlash down_proj (2.80x-2.93x)
     (2048,10240):  ((2, 1, 4, 64,  8), None,               None),               # DFlash fc (cuBLAS wins M>16)
     (8192, 2048):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # PLE key_proj (2.12x-3.08x)
@@ -121,6 +123,18 @@ _GEMM_CONFIGS_M128: dict[tuple[int, int], tuple[int, int, int, int, int]] = {
 }
 
 
+_GEMM_CONFIGS_M8: dict[tuple[int, int], tuple[int, int, int, int, int]] = {
+    (3088, 2048): (1, 1, 4, 64, 4),  # GDN_qkvzba TP4 (-2.82 us/L at M=8)
+    (2048, 1024): (1, 1, 4, 64, 4),  # GDN/QSA out_proj TP4 (-1.02 us/L at M=8)
+    (2560, 2048): (1, 1, 4, 64, 4),  # QSA qkv_proj TP4 (-1.28 us/L at M=8)
+    (3072, 2048): (1, 1, 4, 64, 4),  # GDN_qkvz / DFlash gate_up (-1.79 us/L at M=8)
+    (768,  2048): (1, 1, 4, 64, 4),  # DFlash qkv_proj
+    (1280, 2048): (1, 1, 4, 64, 4),  # DFlash stacked KV proj
+    (2048, 2048): (1, 1, 4, 64, 4),  # DFlash o_proj / dense 2048
+    (2048, 1536): (1, 1, 4, 64, 4),  # DFlash down_proj
+}
+
+
 def _select_cfg(m: int, n: int, k: int) -> Optional[tuple[int, int, int, int, int]]:
     if m > 64:
         if m <= 128:
@@ -134,6 +148,10 @@ def _select_cfg(m: int, n: int, k: int) -> Optional[tuple[int, int, int, int, in
         if m > 32:
             return (8, 2, 2, 64, 1)
         return None
+    if m <= 8:
+        m8_cfg = _GEMM_CONFIGS_M8.get((n, k))
+        if m8_cfg is not None:
+            return m8_cfg
     entry = _GEMM_CONFIGS.get((n, k))
     if entry is None:
         return None

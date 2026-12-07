@@ -644,31 +644,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             hidden_states, allow_strided=_allow_strided
         )
 
-        core_attn_out = self.attn(
-            forward_batch,
-            mixed_qkv=mixed_qkv,
-            a=a,
-            b=b,
-        )
-
         z_shape_og = z.shape
-        _used_strided_norm = False
-        _x_norm = (
-            core_attn_out.squeeze(0)
-            if (core_attn_out.ndim == 4 and core_attn_out.shape[0] == 1)
-            else core_attn_out
-        )
         _norm_act = getattr(self.norm, "activation", "swish")
-        if (
+        _can_sm70_norm_meta = (
             z.ndim == 3
-            and _x_norm.ndim == 3
-            and _x_norm.shape == z.shape
             and self.norm.bias is None
             and getattr(self.norm, "norm_before_gate", True)
             and getattr(self.norm, "group_size", None) is None
             and _norm_act in ("swish", "silu", "sigmoid")
-        ):
-            from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+        )
+        _nw = None
+        _fused_verify_norm_done = False
+        _sm70_gdn_mod = None
+        if _can_sm70_norm_meta:
+            from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn_mod
 
             _nw = self.norm.weight
             if _nw.dtype == torch.bfloat16:
@@ -680,8 +669,42 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     self._sm70_norm_w_f32 = _nw_f32
                 if _nw_f32 is not None and _nw_f32.device == _nw.device:
                     _nw = _nw_f32
-            if _sm70_gdn.can_rmsnorm_gated_strided(_x_norm, z, _nw):
-                core_attn_out = _sm70_gdn.rmsnorm_gated_strided(
+            if (
+                forward_batch is not None
+                and forward_batch.forward_mode.is_target_verify()
+                and _nw.dtype in (torch.float32, torch.float16)
+            ):
+                _sm70_gdn_mod.set_pending_verify_norm(
+                    z, _nw, self.norm.eps, _norm_act == "sigmoid"
+                )
+        try:
+            core_attn_out = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+            )
+        finally:
+            if _sm70_gdn_mod is not None:
+                _fused_verify_norm_done = _sm70_gdn_mod.consume_pending_verify_norm_done()
+
+        _used_strided_norm = False
+        if _fused_verify_norm_done:
+            core_attn_out = core_attn_out.reshape(*z_shape_og[:-2], -1)
+            _used_strided_norm = True
+        else:
+            _x_norm = (
+                core_attn_out.squeeze(0)
+                if (core_attn_out.ndim == 4 and core_attn_out.shape[0] == 1)
+                else core_attn_out
+            )
+            if (
+                _can_sm70_norm_meta
+                and _x_norm.ndim == 3
+                and _x_norm.shape == z.shape
+                and _sm70_gdn_mod.can_rmsnorm_gated_strided(_x_norm, z, _nw)
+            ):
+                core_attn_out = _sm70_gdn_mod.rmsnorm_gated_strided(
                     _x_norm,
                     z,
                     _nw,

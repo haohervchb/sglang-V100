@@ -48,12 +48,31 @@ struct FastTopKSplitKParams {
   int32_t splits;
 };
 
+constexpr uint32_t kRadix11 = 2048;
+
 SGL_DEVICE uint32_t convert_to_uint8(float x) {
   const __half h = __float2half_rn(x);
   const uint16_t bits = __half_as_ushort(h);
   const uint16_t key = (bits & 0x8000u) ? static_cast<uint16_t>(~bits)
                                         : static_cast<uint16_t>(bits | 0x8000u);
   return static_cast<uint32_t>(key >> 8);
+}
+
+SGL_DEVICE uint32_t convert_to_uint11(float x) {
+  const __half h = __float2half_rn(x);
+  const uint16_t bits = __half_as_ushort(h);
+  const uint16_t key = (bits & 0x8000u) ? static_cast<uint16_t>(~bits)
+                                        : static_cast<uint16_t>(bits | 0x8000u);
+  return static_cast<uint32_t>(key >> 5);
+}
+
+SGL_DEVICE void warp_hist_add(int* __restrict__ s_hist, uint32_t bin) {
+  const unsigned active = __activemask();
+  const unsigned peers = __match_any_sync(active, bin);
+  const int leader = __ffs(peers) - 1;
+  if ((static_cast<int>(threadIdx.x) & 31) == leader) {
+    ::atomicAdd(&s_hist[bin], __popc(peers));
+  }
 }
 
 SGL_DEVICE uint32_t convert_to_uint32(float x) {
@@ -110,6 +129,105 @@ SGL_DEVICE void find_threshold_256(
     if (s_hist[tx] >= target && s_hist[tx + 1] < target) {
       *s_thresh = tx;
     }
+  }
+  __syncthreads();
+}
+
+// Descending suffix sum over 2048 bins using 256 threads (8 bins/thread, 2 barriers).
+SGL_DEVICE void suffix_sum_2048(int* __restrict__ s_hist, int* __restrict__ s_warp_sums, int tx) {
+  const int d0 = tx * 8;
+  int vals[8];
+  int run = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    run += s_hist[2047 - (d0 + j)];
+    vals[j] = run;
+  }
+  int scan = run;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int up = __shfl_up_sync(0xffffffffu, scan, d);
+    if ((tx & 31) >= d) scan += up;
+  }
+  if ((tx & 31) == 31) s_warp_sums[tx >> 5] = scan;
+  __syncthreads();
+
+  if (tx < 8) {
+    const int wv = s_warp_sums[tx];
+    int ws = wv;
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1) {
+      const int up = __shfl_up_sync(0xffu, ws, d);
+      if (tx >= d) ws += up;
+    }
+    s_warp_sums[tx] = ws - wv;
+  }
+  __syncthreads();
+
+  const int t_off = s_warp_sums[tx >> 5] + scan - run;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    s_hist[2047 - (d0 + j)] = vals[j] + t_off;
+  }
+  if (tx == 0) s_hist[2048] = 0;
+  __syncthreads();
+}
+
+SGL_DEVICE void find_threshold_2048(
+    const int* __restrict__ s_hist, int target, int* __restrict__ s_thresh, int tx) {
+  const int b0 = tx * 8;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int b = b0 + j;
+    if (s_hist[b] >= target && s_hist[b + 1] < target) {
+      *s_thresh = b;
+    }
+  }
+  __syncthreads();
+}
+
+template <int BLOCK_SIZE>
+SGL_DEVICE void hist11_range_f4(
+    const float* __restrict__ base,
+    int c_begin,
+    int c_end,
+    int* __restrict__ s_hist,
+    int tx) {
+  const int len = c_end - c_begin;
+  if (len <= 0) return;
+
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(base + c_begin);
+  const int misalign = static_cast<int>((addr >> 2) & 3u);
+  const int head = min(len, (4 - misalign) & 3);
+  if (tx < head) {
+    ::atomicAdd(&s_hist[convert_to_uint11(__ldg(base + c_begin + tx))], 1);
+  }
+
+  const int vec_start = c_begin + head;
+  const int rem = c_end - vec_start;
+  const int vec_cnt = rem >> 2;
+  const float4* __restrict__ f4_ptr = reinterpret_cast<const float4*>(base + vec_start);
+
+  int zero_cnt = 0;
+  int ninf_cnt = 0;
+  for (int vi = tx; vi < vec_cnt; vi += BLOCK_SIZE) {
+    const float4 v = __ldg(f4_ptr + vi);
+    const uint32_t ix = __float_as_uint(v.x);
+    const uint32_t iy = __float_as_uint(v.y);
+    const uint32_t iz = __float_as_uint(v.z);
+    const uint32_t iw = __float_as_uint(v.w);
+    if (ix == 0u) ++zero_cnt; else if (ix == 0xff800000u) ++ninf_cnt; else ::atomicAdd(&s_hist[convert_to_uint11(v.x)], 1);
+    if (iy == 0u) ++zero_cnt; else if (iy == 0xff800000u) ++ninf_cnt; else ::atomicAdd(&s_hist[convert_to_uint11(v.y)], 1);
+    if (iz == 0u) ++zero_cnt; else if (iz == 0xff800000u) ++ninf_cnt; else ::atomicAdd(&s_hist[convert_to_uint11(v.z)], 1);
+    if (iw == 0u) ++zero_cnt; else if (iw == 0xff800000u) ++ninf_cnt; else ::atomicAdd(&s_hist[convert_to_uint11(v.w)], 1);
+  }
+  if (zero_cnt) ::atomicAdd(&s_hist[1024], zero_cnt);
+  if (ninf_cnt) ::atomicAdd(&s_hist[31], ninf_cnt);
+
+  const int tail_start = vec_start + (vec_cnt << 2);
+  const int tail = c_end - tail_start;
+  if (tx < tail) {
+    ::atomicAdd(&s_hist[convert_to_uint11(__ldg(base + tail_start + tx))], 1);
   }
   __syncthreads();
 }
@@ -242,7 +360,7 @@ SGL_DEVICE void hist8_range_f4(
 }
 
 // Vectorized 16-byte aligned collect pass with warp __any_sync skip!
-template <int BLOCK_SIZE>
+template <int BLOCK_SIZE, bool USE_11BIT = false>
 SGL_DEVICE void collect8_range_f4(
     const float* __restrict__ base,
     int c_begin,
@@ -261,7 +379,7 @@ SGL_DEVICE void collect8_range_f4(
   if (len <= 0) return;
 
   auto handle_one = [&](int idx, float val, bool ok) __attribute__((always_inline)) {
-    const uint32_t bin = ok ? convert_to_uint8(val) : 0u;
+    const uint32_t bin = ok ? (USE_11BIT ? convert_to_uint11(val) : convert_to_uint8(val)) : 0u;
     const bool gt = ok && (take_all1 ? (bin >= thresh8) : (bin > thresh8));
     warp_emit_idx<BLOCK_SIZE>(indice, out_cnt_ptr, idx, gt);
     if (!take_all1) {
@@ -291,10 +409,10 @@ SGL_DEVICE void collect8_range_f4(
     const bool ok = (vi < vec_cnt);
     const int idx0 = vec_start + (vi << 2);
     const float4 v = ok ? __ldg(f4_ptr + vi) : make_float4(0.f, 0.f, 0.f, 0.f);
-    const uint32_t b0 = ok ? convert_to_uint8(v.x) : 0u;
-    const uint32_t b1 = ok ? convert_to_uint8(v.y) : 0u;
-    const uint32_t b2 = ok ? convert_to_uint8(v.z) : 0u;
-    const uint32_t b3 = ok ? convert_to_uint8(v.w) : 0u;
+    const uint32_t b0 = ok ? (USE_11BIT ? convert_to_uint11(v.x) : convert_to_uint8(v.x)) : 0u;
+    const uint32_t b1 = ok ? (USE_11BIT ? convert_to_uint11(v.y) : convert_to_uint8(v.y)) : 0u;
+    const uint32_t b2 = ok ? (USE_11BIT ? convert_to_uint11(v.z) : convert_to_uint8(v.z)) : 0u;
+    const uint32_t b3 = ok ? (USE_11BIT ? convert_to_uint11(v.w) : convert_to_uint8(v.w)) : 0u;
     const bool any_hit = ok && ((b0 >= thresh8) || (b1 >= thresh8) || (b2 >= thresh8) || (b3 >= thresh8));
     if (__any_sync(0xffffffffu, any_hit)) {
       const bool g0 = ok && (take_all1 ? (b0 >= thresh8) : (b0 > thresh8));
@@ -331,16 +449,18 @@ SGL_DEVICE void collect8_range_f4(
   }
 }
 
-// Exact 32-bit 4-byte radix refinement (skipping constant top bytes automatically!).
-// Guaranteed 100% exact on arbitrary float32 distributions, ties, and >cand_cap inputs.
-template <int BLOCK_SIZE>
+// Exact 32-bit MSB-aligned adaptive radix refinement.
+// Jumps straight to the highest differing bit (top_diff = 31 - __clz(min ^ max)),
+// spreading clustered/repetitive scores across all 256 bins in 1 pass, with
+// vectorized float4 fallback and __match_any_sync warp histogram aggregation.
+template <int BLOCK_SIZE, bool USE_11BIT = false>
 SGL_DEVICE void refine_32bit(
     const float* __restrict__ base,
     int length,
     int* __restrict__ indice,
     int out_cnt,
     int remain,
-    uint32_t thresh8,
+    uint32_t thresh_coarse,
     const int* __restrict__ cand_ptr,
     int cand_cnt,
     int cand_cap,
@@ -377,18 +497,31 @@ SGL_DEVICE void refine_32bit(
   uint32_t cur_min = min_u;
   uint32_t cur_max = max_u;
   int cur_remain = remain;
-  uint32_t matched_prefix = 0u;
-  int matched_bits = 0;  // top matched bits of uint32 u (for >cur_cap fallback)
+
+  auto coarse_bin = [](float v) __attribute__((always_inline)) -> uint32_t {
+    return USE_11BIT ? convert_to_uint11(v) : convert_to_uint8(v);
+  };
 
   int buf_sel = 0;
-  for (int round = 0; round < 4; ++round) {
-    const int shift = 24 - round * 8;
-    // Skip bytes where all candidates already have identical bits!
-    if (((cur_min ^ cur_max) >> shift) == 0u) {
-      matched_prefix |= (cur_min & (0xffu << shift));
-      matched_bits += 8;
-      continue;
+  for (int iter = 0; iter < 5 && cur_remain > 0; ++iter) {
+    const uint32_t diff_bits = cur_min ^ cur_max;
+    if (diff_bits == 0u) {
+      if (cur_cnt >= cur_remain && cur_cap >= cur_remain) {
+        const int base_out = s_out;
+        for (int i = tx; i < cur_remain; i += BLOCK_SIZE) {
+          indice[base_out + i] = cur_ptr[i];
+        }
+        __syncthreads();
+      }
+      return;
     }
+
+    const int top_diff = 31 - __clz(diff_bits);
+    const int shift = (top_diff >= 7) ? (top_diff - 7) : 0;
+    const int matched_bits = 31 - top_diff;
+    const uint32_t prefix_mask =
+        (matched_bits == 0) ? 0u : (0xffffffffu << (32 - matched_bits));
+    const uint32_t matched_prefix = cur_min & prefix_mask;
 
     if (tx <= 256) s_hist[tx] = 0;
     if (tx == 0) {
@@ -399,20 +532,54 @@ SGL_DEVICE void refine_32bit(
     __syncthreads();
 
     const bool use_buf = (cur_cnt <= cur_cap);
-    const uint32_t prefix_mask = matched_bits == 0 ? 0u : (0xffffffffu << (32 - matched_bits));
 
     if (use_buf) {
       for (int i = tx; i < cur_cnt; i += BLOCK_SIZE) {
         const uint32_t u = convert_to_uint32(__ldg(base + cur_ptr[i]));
-        ::atomicAdd(&s_hist[(u >> shift) & 0xffu], 1);
+        warp_hist_add(s_hist, (u >> shift) & 0xffu);
       }
     } else {
-      for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
-        const float val = __ldg(base + idx);
-        if (convert_to_uint8(val) == thresh8) {
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+      const int misalign = static_cast<int>((addr >> 2) & 3u);
+      const int head = min(length, (4 - misalign) & 3);
+      if (tx < head) {
+        const float val = __ldg(base + tx);
+        if (coarse_bin(val) == thresh_coarse) {
           const uint32_t u = convert_to_uint32(val);
           if ((u & prefix_mask) == matched_prefix) {
-            ::atomicAdd(&s_hist[(u >> shift) & 0xffu], 1);
+            warp_hist_add(s_hist, (u >> shift) & 0xffu);
+          }
+        }
+      }
+      const int rem_len = length - head;
+      const int vec_cnt = rem_len >> 2;
+      const float4* __restrict__ f4_ptr = reinterpret_cast<const float4*>(base + head);
+      for (int vi = tx; vi < vec_cnt; vi += BLOCK_SIZE) {
+        const float4 v = __ldg(f4_ptr + vi);
+        if (coarse_bin(v.x) == thresh_coarse) {
+          const uint32_t u = convert_to_uint32(v.x);
+          if ((u & prefix_mask) == matched_prefix) warp_hist_add(s_hist, (u >> shift) & 0xffu);
+        }
+        if (coarse_bin(v.y) == thresh_coarse) {
+          const uint32_t u = convert_to_uint32(v.y);
+          if ((u & prefix_mask) == matched_prefix) warp_hist_add(s_hist, (u >> shift) & 0xffu);
+        }
+        if (coarse_bin(v.z) == thresh_coarse) {
+          const uint32_t u = convert_to_uint32(v.z);
+          if ((u & prefix_mask) == matched_prefix) warp_hist_add(s_hist, (u >> shift) & 0xffu);
+        }
+        if (coarse_bin(v.w) == thresh_coarse) {
+          const uint32_t u = convert_to_uint32(v.w);
+          if ((u & prefix_mask) == matched_prefix) warp_hist_add(s_hist, (u >> shift) & 0xffu);
+        }
+      }
+      const int tail_start = head + (vec_cnt << 2);
+      if (tail_start + tx < length) {
+        const float val = __ldg(base + tail_start + tx);
+        if (coarse_bin(val) == thresh_coarse) {
+          const uint32_t u = convert_to_uint32(val);
+          if ((u & prefix_mask) == matched_prefix) {
+            warp_hist_add(s_hist, (u >> shift) & 0xffu);
           }
         }
       }
@@ -426,7 +593,7 @@ SGL_DEVICE void refine_32bit(
     const int above = s_hist[th + 1];
     const int next_rem = cur_remain - above;
     const bool take_all = (s_hist[th] == cur_remain);
-    const bool is_last = (round == 3);
+    const bool is_last = (shift == 0);
     if (tx == 0 && is_last) {
       s_tie_rem = next_rem;
     }
@@ -457,11 +624,8 @@ SGL_DEVICE void refine_32bit(
         }
       }
     } else {
-      for (int base_i = 0; base_i < length; base_i += BLOCK_SIZE) {
-        const int idx = base_i + tx;
-        const bool ok = (idx < length);
-        const float val = ok ? __ldg(base + idx) : 0.f;
-        const bool in_b = ok && (convert_to_uint8(val) == thresh8);
+      auto emit_fallback = [&](int idx, float val, bool ok) __attribute__((always_inline)) {
+        const bool in_b = ok && (coarse_bin(val) == thresh_coarse);
         const uint32_t u = in_b ? convert_to_uint32(val) : 0u;
         const bool match = in_b && ((u & prefix_mask) == matched_prefix);
         const uint32_t bin = (u >> shift) & 0xffu;
@@ -478,6 +642,38 @@ SGL_DEVICE void refine_32bit(
                 next_buf, &s_next_cnt, kRefineSmemCands, &s_next_min, &s_next_max, idx, u, eq);
           }
         }
+      };
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+      const int misalign = static_cast<int>((addr >> 2) & 3u);
+      const int head = min(length, (4 - misalign) & 3);
+      if (head > 0) {
+        const bool ok = (tx < head);
+        emit_fallback(tx, ok ? __ldg(base + tx) : 0.f, ok);
+      }
+      const int rem_len = length - head;
+      const int vec_cnt = rem_len >> 2;
+      const float4* __restrict__ f4_ptr = reinterpret_cast<const float4*>(base + head);
+      for (int vbase = 0; vbase < vec_cnt; vbase += BLOCK_SIZE) {
+        const int vi = vbase + tx;
+        const bool ok = (vi < vec_cnt);
+        const int idx0 = head + (vi << 2);
+        const float4 v = ok ? __ldg(f4_ptr + vi) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const bool m0 = ok && (coarse_bin(v.x) == thresh_coarse);
+        const bool m1 = ok && (coarse_bin(v.y) == thresh_coarse);
+        const bool m2 = ok && (coarse_bin(v.z) == thresh_coarse);
+        const bool m3 = ok && (coarse_bin(v.w) == thresh_coarse);
+        if (__any_sync(0xffffffffu, m0 || m1 || m2 || m3)) {
+          emit_fallback(idx0 + 0, v.x, m0);
+          emit_fallback(idx0 + 1, v.y, m1);
+          emit_fallback(idx0 + 2, v.z, m2);
+          emit_fallback(idx0 + 3, v.w, m3);
+        }
+      }
+      const int tail_start = head + (vec_cnt << 2);
+      const int tail = length - tail_start;
+      if (tail > 0) {
+        const bool ok = (tx < tail);
+        emit_fallback(tail_start + tx, ok ? __ldg(base + tail_start + tx) : 0.f, ok);
       }
     }
     __syncthreads();
@@ -490,17 +686,6 @@ SGL_DEVICE void refine_32bit(
     cur_min = s_next_min;
     cur_max = s_next_max;
     cur_remain = next_rem;
-    matched_prefix |= (th << shift);
-    matched_bits += 8;
-
-    if (cur_min == cur_max && cur_cnt >= cur_remain && cur_cap >= cur_remain) {
-      const int base_out = s_out;
-      for (int i = tx; i < cur_remain; i += BLOCK_SIZE) {
-        indice[base_out + i] = cur_ptr[i];
-      }
-      __syncthreads();
-      return;
-    }
   }
 }
 
@@ -626,26 +811,32 @@ __global__ __launch_bounds__(kSplitThreads, 6) void fast_topk_splitk_hist_kernel
   const int row_start = params.row_starts == nullptr ? 0 : params.row_starts[b];
   const float* const base = params.input + static_cast<uint64_t>(b) * params.input_stride + row_start;
 
-  __shared__ int s_h8[kHistCopies * kRadix8];  // 8 KB -> 8+ CTAs/SM!
-  __shared__ int s_hist[kRadix8 + 1];
+  __shared__ int s_hist[kRadix11 + 1];  // 8.2 KB -> 6+ CTAs/SM!
   __shared__ int s_warp_sums[8];
   __shared__ int s_is_last;
-  __shared__ int s_thresh8;
+  __shared__ int s_thresh11;
 
-  for (int i = tx; i < static_cast<int>(kHistCopies * kRadix8); i += kSplitThreads) {
-    s_h8[i] = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    s_hist[j * kSplitThreads + tx] = 0;
   }
+  if (tx == 0) s_hist[kRadix11] = 0;
   __syncthreads();
 
   const int chunk = (length + splits - 1) / splits;
   const int c_begin = s * chunk;
   const int c_end = min(length, c_begin + chunk);
 
-  hist8_range_f4<kSplitThreads>(base, c_begin, c_end, s_h8, s_hist, tx);
+  hist11_range_f4<kSplitThreads>(base, c_begin, c_end, s_hist, tx);
 
-  int32_t* const g_hist = params.d_hist + static_cast<size_t>(b) * kRadix8;
-  if (s_hist[tx] > 0) {
-    ::atomicAdd(g_hist + tx, s_hist[tx]);
+  int32_t* const g_hist = params.d_hist + static_cast<size_t>(b) * kRadix11;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int bin = j * kSplitThreads + tx;
+    const int cnt = s_hist[bin];
+    if (cnt > 0) {
+      ::atomicAdd(g_hist + bin, cnt);
+    }
   }
   __threadfence();
   __syncthreads();
@@ -658,23 +849,27 @@ __global__ __launch_bounds__(kSplitThreads, 6) void fast_topk_splitk_hist_kernel
 
   if (!s_is_last) return;
 
-  s_hist[tx] = g_hist[tx];
-  g_hist[tx] = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int bin = j * kSplitThreads + tx;
+    s_hist[bin] = g_hist[bin];
+    g_hist[bin] = 0;
+  }
   if (tx == 0) {
     params.d_done[b] = 0;
   }
   __syncthreads();
 
-  suffix_sum_256<kSplitThreads>(s_hist, s_warp_sums, tx);
-  find_threshold_256<kSplitThreads>(s_hist, kTopK, &s_thresh8, tx);
+  suffix_sum_2048(s_hist, s_warp_sums, tx);
+  find_threshold_2048(s_hist, kTopK, &s_thresh11, tx);
 
   if (tx == 0) {
-    const uint32_t thresh8 = static_cast<uint32_t>(s_thresh8);
-    const int above1 = s_hist[thresh8 + 1];
+    const uint32_t thresh11 = static_cast<uint32_t>(s_thresh11);
+    const int above1 = s_hist[thresh11 + 1];
     const int remain1 = kTopK - above1;
-    const uint32_t take_all1 = (s_hist[thresh8] == kTopK) ? 1u : 0u;
+    const uint32_t take_all1 = (s_hist[thresh11] == kTopK) ? 1u : 0u;
     uint32_t* const meta = params.d_meta + static_cast<size_t>(b) * kMetaStride;
-    meta[0] = thresh8;
+    meta[0] = thresh11;
     meta[1] = static_cast<uint32_t>(remain1);
     meta[2] = 0u;
     meta[3] = 0u;
@@ -700,7 +895,7 @@ __global__ __launch_bounds__(kSplitThreads, 3) void fast_topk_splitk_collect_ker
   uint32_t* const meta = params.d_meta + static_cast<size_t>(b) * kMetaStride;
   int32_t* const g_cands = params.d_cands + static_cast<size_t>(b) * kSplitMaxCands;
 
-  const uint32_t thresh8 = meta[0];
+  const uint32_t thresh11 = meta[0];
   const int remain1 = static_cast<int>(meta[1]);
   const bool take_all1 = (meta[6] != 0u);
 
@@ -709,11 +904,11 @@ __global__ __launch_bounds__(kSplitThreads, 3) void fast_topk_splitk_collect_ker
   const int c_end = min(length, c_begin + chunk);
 
   if (c_begin < c_end) {
-    collect8_range_f4<kSplitThreads>(
+    collect8_range_f4<kSplitThreads, true>(
         base,
         c_begin,
         c_end,
-        thresh8,
+        thresh11,
         take_all1,
         indice,
         reinterpret_cast<int*>(&meta[2]),
@@ -746,13 +941,13 @@ __global__ __launch_bounds__(kSplitThreads, 3) void fast_topk_splitk_collect_ker
   int* const s_buf0 = s_warp_sums + 16;
   int* const s_buf1 = s_buf0 + kRefineSmemCands;
 
-  refine_32bit<kSplitThreads>(
+  refine_32bit<kSplitThreads, true>(
       base,
       length,
       indice,
       static_cast<int>(meta[2]),
       remain1,
-      thresh8,
+      thresh11,
       g_cands,
       static_cast<int>(meta[3]),
       kSplitMaxCands,

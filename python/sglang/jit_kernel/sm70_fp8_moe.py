@@ -138,6 +138,41 @@ def _get_dummy(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     return pair
 
 
+import threading as _threading
+
+_PENDING_SD_REDUCE = _threading.local()
+
+
+def set_pending_shared_down_reduce(
+    shared_inter: torch.Tensor,
+    w_down: torch.Tensor,
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    pre_gate: Optional[torch.Tensor] = None,
+) -> None:
+    _PENDING_SD_REDUCE.payload = (shared_inter, w_down, x, w_gate, pre_gate)
+    _PENDING_SD_REDUCE.consumed = False
+
+
+def pop_pending_shared_down_reduce():
+    p = getattr(_PENDING_SD_REDUCE, "payload", None)
+    _PENDING_SD_REDUCE.payload = None
+    return p
+
+
+def mark_shared_down_reduce_consumed() -> None:
+    _PENDING_SD_REDUCE.consumed = True
+
+
+def was_shared_down_reduce_consumed() -> bool:
+    c = bool(getattr(_PENDING_SD_REDUCE, "consumed", False))
+    _PENDING_SD_REDUCE.consumed = False
+    return c
+
+
+def clear_pending_shared_down_reduce() -> None:
+    _PENDING_SD_REDUCE.payload = None
+
 def sm70_fp8_moe_forward(
     x: torch.Tensor,
     w13_q: torch.Tensor,
@@ -184,7 +219,7 @@ def sm70_fp8_moe_forward(
         mode = env_mode
     sel = mode
     if sel < 0:
-        if M <= 16:
+        if M <= 8:
             sel = 0
         elif M <= 256:
             sel = 1
@@ -208,6 +243,8 @@ def sm70_fp8_moe_forward(
             rs_active = False
             rs_shared = None
 
+    sd_reduce_payload = pop_pending_shared_down_reduce()
+    sd_reduce_active = False
     skip_reduce = False
     inv_perm = None
     if use_decode:
@@ -224,7 +261,7 @@ def sm70_fp8_moe_forward(
         total_tiles = sorted_routes
     else:
         bm = 8 if sel == 1 else (16 if sel == 2 else (32 if sel == 3 else 64))
-        max_tiles = (num_routes + bm - 1) // bm + E_local
+        max_tiles = min(num_routes, (num_routes + bm - 1) // bm + E_local)
         _inter_rows = (max_tiles * bm) if (bm in (32, 64) and I == 128 and os.environ.get("SGLANG_SM70_FP8_MOE_V5", "1") != "0") else num_routes
         inter = torch.empty((_inter_rows, I), dtype=torch.float16, device=x.device)
         total_mem = torch.cuda.get_device_properties(x.device).total_memory
@@ -250,6 +287,15 @@ def sm70_fp8_moe_forward(
                 else:
                     out_f32 = torch.empty((num_routes, H), dtype=torch.float16, device=x.device)
             else:
+                if (
+                    sd_reduce_payload is not None
+                    and sel == 1
+                    and n_slice == H
+                    and top_k == 8
+                    and hasattr(ext, "shared_down_gate_reduce_w2_f16")
+                ):
+                    skip_reduce = True
+                    sd_reduce_active = True
                 out_f32 = torch.empty((num_routes, n_slice), dtype=torch.float16, device=x.device)
         else:
             out_f32 = torch.empty((M, H), dtype=torch.float32, device=x.device)
@@ -285,6 +331,15 @@ def sm70_fp8_moe_forward(
                 out_f32.view(M, top_k, H), rs_shared
             )
         return _nv2.moe_sum_add_reduce_scatter_f16(out.unsqueeze(1), rs_shared)
+    if sd_reduce_active and sd_reduce_payload is not None:
+        si_p, wd_p, x_p, wg_p, pg_p = sd_reduce_payload
+        si_c = si_p if si_p.is_contiguous() else si_p.contiguous()
+        wd_c = wd_p if wd_p.is_contiguous() else wd_p.contiguous()
+        x_c = x_p if x_p.is_contiguous() else x_p.contiguous()
+        wg_c = wg_p if wg_p.is_contiguous() else wg_p.contiguous()
+        pg_c = (pg_p if pg_p.is_contiguous() else pg_p.contiguous()) if pg_p is not None else None
+        ext.shared_down_gate_reduce_w2_f16(out, out_f32, si_c, wd_c, x_c, wg_c, pg_c)
+        mark_shared_down_reduce_consumed()
     return out
 
 

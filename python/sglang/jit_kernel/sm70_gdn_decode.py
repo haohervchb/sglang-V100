@@ -613,3 +613,220 @@ def causal_conv1d_fwd(
         int(pad_slot_id),
     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Wave 3a: 1-CTA-per-head Fused SM70 GDN Verify + RMSNormGated (for N >= 5)
+# ---------------------------------------------------------------------------
+import threading as _threading
+
+_PENDING_GDN_NORM = _threading.local()
+
+
+def set_pending_verify_norm(
+    z: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+    use_sigmoid: bool,
+) -> None:
+    _PENDING_GDN_NORM.req = (z, norm_w, float(eps), bool(use_sigmoid))
+    _PENDING_GDN_NORM.done = False
+
+
+def get_pending_verify_norm():
+    return getattr(_PENDING_GDN_NORM, "req", None)
+
+
+def mark_pending_verify_norm_done() -> None:
+    _PENDING_GDN_NORM.done = True
+
+
+def consume_pending_verify_norm_done() -> bool:
+    done = bool(getattr(_PENDING_GDN_NORM, "done", False))
+    _PENDING_GDN_NORM.req = None
+    _PENDING_GDN_NORM.done = False
+    return done
+
+
+def can_verify_norm_g1(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    inter_ssm: Optional[torch.Tensor],
+    inter_indices: Optional[torch.Tensor],
+    z: torch.Tensor,
+    norm_w: torch.Tensor,
+    H: int,
+    HV: int,
+    N: int,
+    T_step: int,
+) -> bool:
+    if not enabled() or os.environ.get("SGLANG_SM70_GDN_VERIFY_NORM_G1", "1") == "0":
+        return False
+    # Benchmark-verified crossover on Volta 80 SMs:
+    # N <= 4 -> multi-CTA BV=2/4 + separate rmsnorm_gated is faster (higher SM fill)
+    # N >= 5 (N*HV >= 40) -> 1-CTA-per-head fused verify_norm_g1 beats unfused by 3-4 us/layer + kills 30 launches!
+    if (
+        not ((5 <= N <= 10) or N >= 16)
+        or not (1 <= T_step <= 4)
+        or H <= 0
+        or HV <= 0
+        or (HV % H) != 0
+        or mixed_qkv.ndim != 2
+        or mixed_qkv.shape[0] != N * T_step
+        or mixed_qkv.shape[1] != (2 * H + HV) * 128
+        or mixed_qkv.dtype != torch.float16
+        or mixed_qkv.stride(-1) != 1
+        or (mixed_qkv.stride(0) % 4) != 0
+        or a.dtype != torch.float16
+        or b.dtype != torch.float16
+        or A_log.dtype not in (torch.float32, torch.float16)
+        or dt_bias.dtype not in (torch.float32, torch.float16)
+        or ssm_states.dtype != torch.float16
+        or ssm_states.ndim != 4
+        or ssm_states.shape[1] != HV
+        or ssm_states.shape[2] != 128
+        or ssm_states.shape[3] != 128
+        or ssm_states.stride(-1) != 1
+        or ssm_states.stride(-2) != 128
+        or ssm_states.stride(-3) != 16384
+        or inter_ssm is None
+        or inter_ssm.dtype != torch.float16
+        or inter_ssm.ndim != 5
+        or inter_ssm.shape[1] < T_step
+        or inter_ssm.shape[2] != HV
+        or inter_ssm.shape[3] != 128
+        or inter_ssm.shape[4] != 128
+        or inter_ssm.stride(-1) != 1
+        or inter_ssm.stride(-2) != 128
+        or inter_ssm.stride(-3) != 16384
+        or cache_indices.dtype not in (torch.int32, torch.int64)
+        or inter_indices is None
+        or inter_indices.dtype != cache_indices.dtype
+        or z.dtype != torch.float16
+        or z.ndim != 3
+        or z.shape != (N * T_step, HV, 128)
+        or z.stride(2) != 1
+        or z.stride(1) != 128
+        or (z.stride(0) % 4) != 0
+        or norm_w.dtype not in (torch.float32, torch.float16)
+        or not norm_w.is_contiguous()
+        or norm_w.shape != (128,)
+    ):
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "verify_norm_g1")
+
+
+def verify_norm_g1(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    inter_ssm: torch.Tensor,
+    inter_indices: torch.Tensor,
+    z: torch.Tensor,
+    norm_w: torch.Tensor,
+    scale: float,
+    softplus_beta: float,
+    softplus_threshold: float,
+    norm_eps: float,
+    H: int,
+    HV: int,
+    N: int,
+    T_step: int,
+    use_sigmoid: bool = False,
+) -> torch.Tensor:
+    y_out = torch.empty((N * T_step, HV, 128), dtype=torch.float16, device=mixed_qkv.device)
+    _EXT.verify_norm_g1(
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        ssm_states,
+        cache_indices,
+        inter_ssm,
+        inter_indices,
+        z,
+        norm_w,
+        y_out,
+        float(scale),
+        float(softplus_beta),
+        float(softplus_threshold),
+        float(norm_eps),
+        int(N),
+        int(T_step),
+        int(H),
+        int(HV),
+        bool(use_sigmoid),
+        True,
+    )
+    return y_out
+
+
+def mamba_state_scatter_all(
+    ssm_dst: torch.Tensor,
+    ssm_src: torch.Tensor,
+    conv_dst: torch.Tensor,
+    conv_src: torch.Tensor,
+    state_indices: torch.Tensor,
+    step_or_commit: torch.Tensor,
+    track_indices: Optional[torch.Tensor] = None,
+    track_step_or_pre: Optional[torch.Tensor] = None,
+    mamba_track_interval: int = 0,
+    from_commit_lens: bool = False,
+) -> bool:
+    if (
+        not enabled()
+        or not ssm_dst.is_cuda
+        or not ssm_src.is_cuda
+        or not conv_dst.is_cuda
+        or not conv_src.is_cuda
+        or not ssm_dst.is_contiguous()
+        or not ssm_src.is_contiguous()
+        or not conv_dst.is_contiguous()
+        or not conv_src.is_contiguous()
+        or (ssm_dst.data_ptr() % 16) != 0
+        or (ssm_src.data_ptr() % 16) != 0
+        or (conv_dst.data_ptr() % 16) != 0
+        or (conv_src.data_ptr() % 16) != 0
+        or state_indices.dtype not in (torch.int32, torch.int64)
+        or step_or_commit.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    num_layers, dst_req = ssm_dst.shape[0], ssm_dst.shape[1]
+    if num_layers == 0 or dst_req == 0 or step_or_commit.numel() == 0:
+        return True
+    if conv_dst.shape[0] != num_layers or conv_dst.shape[1] != dst_req:
+        return False
+    ssm_row_bytes = (ssm_dst.numel() // (num_layers * dst_req)) * ssm_dst.element_size()
+    conv_row_bytes = (conv_dst.numel() // (num_layers * dst_req)) * conv_dst.element_size()
+    if (ssm_row_bytes % 16) != 0 or (conv_row_bytes % 16) != 0:
+        return False
+    if track_indices is not None and track_step_or_pre is not None:
+        if track_indices.dtype not in (torch.int32, torch.int64) or track_step_or_pre.dtype not in (torch.int32, torch.int64):
+            return False
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "mamba_state_scatter_all"):
+        return False
+    ext.mamba_state_scatter_all(
+        ssm_dst,
+        ssm_src,
+        conv_dst,
+        conv_src,
+        state_indices,
+        step_or_commit,
+        track_indices,
+        track_step_or_pre,
+        int(mamba_track_interval),
+        bool(from_commit_lens),
+    )
+    return True
