@@ -607,3 +607,119 @@ def fused_qwen4_short_conv_state(
             num_warps=8,
         )
     return conv_input
+
+
+@triton.jit
+def _qwen4_prefill_short_conv_silu_k4_kernel(
+    state_ptr,   # [1, C, STATE_LEN] contiguous (already indexed for this seq)
+    x_ptr,       # [T, C] contiguous
+    w_ptr,       # [C, 4] contiguous
+    out_ptr,     # [T, C] contiguous
+    T,
+    C: tl.constexpr,
+    DILATION: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    c_off = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_off < C
+
+    # Load all 4 depthwise filter taps ONCE per CTA (reused across BLOCK_T rows!)
+    w0 = tl.load(w_ptr + c_off * 4 + 0, mask=c_mask, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + c_off * 4 + 1, mask=c_mask, other=0.0).to(tl.float32)
+    w2 = tl.load(w_ptr + c_off * 4 + 2, mask=c_mask, other=0.0).to(tl.float32)
+    w3 = tl.load(w_ptr + c_off * 4 + 3, mask=c_mask, other=0.0).to(tl.float32)
+
+    t_start = pid_t * BLOCK_T
+    # Fast interior path: when t_start >= STATE_LEN, all 4 taps read directly from x (L2-hot!)
+    if t_start >= STATE_LEN:
+        for dt in range(BLOCK_T):
+            t = t_start + dt
+            if t < T:
+                v0 = tl.load(x_ptr + (t - 3 * DILATION) * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                v1 = tl.load(x_ptr + (t - 2 * DILATION) * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                v2 = tl.load(x_ptr + (t - 1 * DILATION) * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                v3 = tl.load(x_ptr + t * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                acc = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3
+                y = acc * tl.sigmoid(acc)
+                tl.store(out_ptr + t * C + c_off, y, mask=c_mask)
+    else:
+        for dt in range(BLOCK_T):
+            t = t_start + dt
+            if t < T:
+                idx0 = t
+                idx1 = t + DILATION
+                idx2 = t + 2 * DILATION
+                if idx0 < STATE_LEN:
+                    v0 = tl.load(state_ptr + c_off * STATE_LEN + idx0, mask=c_mask, other=0.0).to(tl.float32)
+                else:
+                    v0 = tl.load(x_ptr + (idx0 - STATE_LEN) * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                if idx1 < STATE_LEN:
+                    v1 = tl.load(state_ptr + c_off * STATE_LEN + idx1, mask=c_mask, other=0.0).to(tl.float32)
+                else:
+                    v1 = tl.load(x_ptr + (idx1 - STATE_LEN) * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                if idx2 < STATE_LEN:
+                    v2 = tl.load(state_ptr + c_off * STATE_LEN + idx2, mask=c_mask, other=0.0).to(tl.float32)
+                else:
+                    v2 = tl.load(x_ptr + (idx2 - STATE_LEN) * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                v3 = tl.load(x_ptr + t * C + c_off, mask=c_mask, other=0.0).to(tl.float32)
+                acc = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3
+                y = acc * tl.sigmoid(acc)
+                tl.store(out_ptr + t * C + c_off, y, mask=c_mask)
+
+
+def can_fuse_qwen4_prefill_short_conv_silu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state_len: int,
+    dilation: int,
+) -> bool:
+    return (
+        x.is_cuda
+        and x.ndim == 2
+        and x.is_contiguous()
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and weight.is_cuda
+        and weight.ndim == 3
+        and weight.shape[0] == x.shape[1]
+        and weight.shape[1] == 1
+        and weight.shape[2] == 4
+        and state_len == 3 * dilation
+        and state_len > 0
+    )
+
+
+def fused_qwen4_prefill_short_conv_silu(
+    st: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    dilation: int,
+) -> torch.Tensor:
+    """1-pass coalesced row-major dilated depthwise conv1d (K=4) + SiLU for prefill."""
+    T, C = x.shape
+    state_len = st.shape[2]
+    out = torch.empty_like(x)
+    if T == 0:
+        return out
+    st_c = st.to(dtype=x.dtype).contiguous()
+    w_c = weight.squeeze(1).to(dtype=x.dtype).contiguous()
+    BLOCK_T = 64
+    BLOCK_C = 128
+    grid = (triton.cdiv(T, BLOCK_T), triton.cdiv(C, BLOCK_C))
+    _qwen4_prefill_short_conv_silu_k4_kernel[grid](
+        st_c,
+        x,
+        w_c,
+        out,
+        T,
+        C=C,
+        DILATION=dilation,
+        STATE_LEN=state_len,
+        BLOCK_T=BLOCK_T,
+        BLOCK_C=BLOCK_C,
+        num_warps=4,
+    )
+    return out

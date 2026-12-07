@@ -44,7 +44,7 @@ def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
 
     if os.environ.get("SGLANG_SM70_DENSE_GEMV", "0") != "1":
         return False
-    if x.ndim == 2 and 5 <= x.shape[0] <= 64 and hmma_supported(x, weight, bias):
+    if x.ndim == 2 and 5 <= x.shape[0] <= 128 and hmma_supported(x, weight, bias):
         return True
     return (
         x.is_cuda
@@ -89,7 +89,7 @@ def _module(threads: int, lanes: int, vector: int):
 
 
 def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    if 5 <= x.shape[0] <= 64:
+    if 5 <= x.shape[0] <= 128:
         from sglang.jit_kernel.sm70_hmma_gemm import linear as hmma_linear
 
         return hmma_linear(x, weight)

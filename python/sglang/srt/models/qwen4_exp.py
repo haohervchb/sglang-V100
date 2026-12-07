@@ -654,20 +654,21 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, contexts: torch.Tensor, *, decode_sized: bool = False
     ) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if self.enable_ple_fusion:
             from sglang.srt.layers.qwen4_ple import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
             )
 
+            ctx_c = contexts if contexts.is_contiguous() else contexts.contiguous()
             if can_fuse_qwen4_ngram_hash(
-                contexts,
+                ctx_c,
                 self.layer_multipliers,
                 self.ngram_heads_vocab_sizes,
                 self.ngram_heads_offsets,
             ):
                 return fused_qwen4_ngram_hash(
-                    contexts,
+                    ctx_c,
                     self.layer_multipliers,
                     self.ngram_heads_vocab_sizes,
                     self.ngram_heads_offsets,
@@ -1166,6 +1167,40 @@ class Qwen4ExpPLELayer(nn.Module):
             if len(extend_lens_cpu) == 1:
                 seq_len = int(extend_lens_cpu[0])
                 st = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
+                from sglang.srt.layers.qwen4_ple import (
+                    can_fuse_qwen4_prefill_short_conv_silu,
+                    fused_qwen4_prefill_short_conv_silu,
+                )
+
+                if can_fuse_qwen4_prefill_short_conv_silu(
+                    x, weight, self.short_conv_state_len, self.short_conv_dilation
+                ):
+                    out = fused_qwen4_prefill_short_conv_silu(
+                        st, x, weight, self.short_conv_dilation
+                    )
+                    slen = self.short_conv_state_len
+
+                    def _slice_state(off: int) -> torch.Tensor:
+                        if off >= slen:
+                            return (
+                                x[off - slen : off]
+                                .transpose(0, 1)
+                                .unsqueeze(0)
+                                .to(dtype=conv_state.dtype)
+                            )
+                        take_st = slen - off
+                        parts = [st[:, :, slen - take_st :]]
+                        if off > 0:
+                            parts.append(x[:off].transpose(0, 1).unsqueeze(0))
+                        return torch.cat(parts, dim=-1).to(dtype=conv_state.dtype)
+
+                    conv_state[batch.state_indices] = _slice_state(seq_len)
+                    if track is not None:
+                        tr_idx, tr_off_t = track
+                        tr_off = int(tr_off_t[0].item())
+                        conv_state[tr_idx] = _slice_state(tr_off)
+                    return out
+
                 conv_in = torch.cat([st, x.transpose(0, 1).unsqueeze(0)], dim=-1)
                 del st
                 conv_out = F.conv1d(

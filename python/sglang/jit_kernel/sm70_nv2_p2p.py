@@ -486,24 +486,38 @@ def is_moe_rs_allowed() -> bool:
     return _ALLOW_MOE_RS
 
 
-def set_pending_moe_rs(shared_out: Optional[torch.Tensor]) -> None:
-    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_ACTIVE
+_PENDING_MOE_RS_SHARED_GATE: Optional[torch.Tensor] = None
+_CONSUMED_MOE_RS_SHARED_GATE: Optional[torch.Tensor] = None
+
+
+def set_pending_moe_rs(
+    shared_out: Optional[torch.Tensor],
+    shared_gate: Optional[torch.Tensor] = None,
+) -> None:
+    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_SHARED_GATE, _PENDING_MOE_RS_ACTIVE, _CONSUMED_MOE_RS_SHARED_GATE
     _PENDING_MOE_RS_SHARED = shared_out
+    _PENDING_MOE_RS_SHARED_GATE = shared_gate
+    _CONSUMED_MOE_RS_SHARED_GATE = None
     _PENDING_MOE_RS_ACTIVE = True
 
 
 def clear_pending_moe_rs() -> None:
-    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_ACTIVE
+    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_SHARED_GATE, _PENDING_MOE_RS_ACTIVE, _CONSUMED_MOE_RS_SHARED_GATE
     _PENDING_MOE_RS_SHARED = None
+    _PENDING_MOE_RS_SHARED_GATE = None
+    _CONSUMED_MOE_RS_SHARED_GATE = None
     _PENDING_MOE_RS_ACTIVE = False
 
 
 def pop_pending_moe_rs() -> tuple[bool, Optional[torch.Tensor]]:
-    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_ACTIVE
+    global _PENDING_MOE_RS_SHARED, _PENDING_MOE_RS_SHARED_GATE, _PENDING_MOE_RS_ACTIVE, _CONSUMED_MOE_RS_SHARED_GATE
     if not _PENDING_MOE_RS_ACTIVE:
+        _CONSUMED_MOE_RS_SHARED_GATE = None
         return False, None
     s = _PENDING_MOE_RS_SHARED
+    _CONSUMED_MOE_RS_SHARED_GATE = _PENDING_MOE_RS_SHARED_GATE
     _PENDING_MOE_RS_SHARED = None
+    _PENDING_MOE_RS_SHARED_GATE = None
     _PENDING_MOE_RS_ACTIVE = False
     return True, s
 
@@ -524,12 +538,18 @@ def can_moe_sum_add_rs(m: int, h: int, dtype: torch.dtype, device: torch.device)
 def moe_sum_add_reduce_scatter_f16(
     down_out: torch.Tensor,
     shared_out: Optional[torch.Tensor],
+    shared_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    global _CONSUMED_MOE_RS_SHARED_GATE
+    if shared_gate is None:
+        shared_gate = _CONSUMED_MOE_RS_SHARED_GATE
+    _CONSUMED_MOE_RS_SHARED_GATE = None
     m, _topk, h = down_out.shape
     out_local = torch.empty((m // 4, h), dtype=torch.float16, device=down_out.device)
     _EXT.nv2_moe_sum_add_reduce_scatter_f16(
         down_out.contiguous(),
         shared_out.contiguous() if shared_out is not None else None,
+        shared_gate.to(dtype=torch.float16).contiguous() if shared_gate is not None else None,
         out_local,
     )
     return out_local
@@ -537,18 +557,24 @@ def moe_sum_add_reduce_scatter_f16(
 
 def moe_unpermute_add_reduce_scatter_f16(
     sorted_out: torch.Tensor,
-    topk_weights: torch.Tensor,
+    topk_weights: Optional[torch.Tensor],
     inv_perm_idx: torch.Tensor,
     shared_out: Optional[torch.Tensor],
+    shared_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    m = topk_weights.shape[0]
+    global _CONSUMED_MOE_RS_SHARED_GATE
+    if shared_gate is None:
+        shared_gate = _CONSUMED_MOE_RS_SHARED_GATE
+    _CONSUMED_MOE_RS_SHARED_GATE = None
+    m = inv_perm_idx.shape[0]
     h = sorted_out.shape[1]
     out_local = torch.empty((m // 4, h), dtype=torch.float16, device=sorted_out.device)
     _EXT.nv2_moe_unpermute_add_reduce_scatter_f16(
         sorted_out.contiguous(),
-        topk_weights.to(dtype=torch.float32).contiguous(),
+        topk_weights.to(dtype=torch.float32).contiguous() if topk_weights is not None else None,
         inv_perm_idx.to(dtype=torch.int32).contiguous(),
         shared_out.contiguous() if shared_out is not None else None,
+        shared_gate.to(dtype=torch.float16).contiguous() if shared_gate is not None else None,
         out_local,
     )
     return out_local

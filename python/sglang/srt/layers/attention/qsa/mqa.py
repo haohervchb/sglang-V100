@@ -453,6 +453,23 @@ def qsa_mqa_prefill(
     row_ends: torch.Tensor,
     score_scale: Optional[float] = None,
 ) -> torch.Tensor:
+    if (
+        q.is_cuda
+        and get_device_capability(q.device.index) == (7, 0)
+        and q.ndim == 3
+        and q.shape[1:] == (4, 128)
+        and k.ndim == 3
+        and k.shape[1:] == (1, 128)
+    ):
+        from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
+            sm70_cuda_qsa_mqa_prefill,
+        )
+
+        out = sm70_cuda_qsa_mqa_prefill(
+            q, k, row_starts, row_ends, score_scale or math.sqrt(q.shape[-1])
+        )
+        if out is not None:
+            return out
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)

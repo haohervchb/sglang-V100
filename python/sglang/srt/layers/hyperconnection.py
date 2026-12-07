@@ -313,14 +313,14 @@ class GatedResidual(HyperConnectionBase):
                 down_silu, self._branch_w_up_r, normed_r
             )
         else:
-            if m <= 64 and hmma.supported(normed_r, self._branch_w_down_gate_r):
+            if m <= 128 and hmma.supported(normed_r, self._branch_w_down_gate_r):
                 dg_part = hmma.linear(normed_r, self._branch_w_down_gate_r)
             else:
                 dg_part = F.linear(normed_r, self._branch_w_down_gate_r)
             down_silu, gate_r = nv2.push_ar_hc_down_gate_f16(
                 dg_part, need_gate, hc_lowrank=hc_lowrank
             )
-            if m <= 64 and hmma.supported(down_silu, self._branch_w_up_r):
+            if m <= 128 and hmma.supported(down_silu, self._branch_w_up_r):
                 up_r = hmma.linear(down_silu, self._branch_w_up_r)
             else:
                 up_r = F.linear(down_silu, self._branch_w_up_r)

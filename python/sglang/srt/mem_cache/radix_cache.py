@@ -30,6 +30,7 @@ from array import array
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -56,42 +57,75 @@ if TYPE_CHECKING:
 class RadixKey:
     """is_bigram=True: token_ids holds raw tokens (N+1 for N bigrams); slices share one boundary token."""
 
-    __slots__ = ("token_ids", "extra_key", "is_bigram")
+    __slots__ = ("_raw", "_arr", "extra_key", "is_bigram")
 
     def __init__(
         self,
-        token_ids: array[int],
+        token_ids: Union[array[int], np.ndarray, list[int]],
         extra_key: Optional[str] = None,
         is_bigram: bool = False,
+        _arr: Optional[np.ndarray] = None,
     ):
-        # token ids sequence (raw ints in both modes)
-        self.token_ids = token_ids
-        # extra key (e.g. lora_id, cache_salt)
         self.extra_key = extra_key
-        # bigram view over token_ids: length = max(0, len(token_ids) - 1)
         self.is_bigram = is_bigram
+        if _arr is not None:
+            self._arr = _arr
+            self._raw = token_ids
+        elif isinstance(token_ids, np.ndarray):
+            self._arr = token_ids if token_ids.dtype == np.int64 else token_ids.astype(np.int64, copy=False)
+            self._raw = None
+        elif isinstance(token_ids, array) and token_ids.typecode == "q":
+            # Zero-copy O(1) int64 view over array('q') buffer!
+            self._arr = np.frombuffer(token_ids, dtype=np.int64)
+            self._raw = token_ids
+        else:
+            self._raw = token_ids
+            self._arr = np.asarray(token_ids, dtype=np.int64) if len(token_ids) else np.empty(0, dtype=np.int64)
+
+    @property
+    def token_ids(self):
+        raw = self._raw
+        if raw is not None:
+            return raw
+        a = array("q")
+        if self._arr.size:
+            a.frombytes(np.ascontiguousarray(self._arr, dtype=np.int64).tobytes())
+        self._raw = a
+        return a
+
+    @token_ids.setter
+    def token_ids(self, val):
+        if isinstance(val, array) and val.typecode == "q":
+            self._arr = np.frombuffer(val, dtype=np.int64)
+            self._raw = val
+        elif isinstance(val, np.ndarray):
+            self._arr = val if val.dtype == np.int64 else val.astype(np.int64, copy=False)
+            self._raw = None
+        else:
+            self._raw = val
+            self._arr = np.asarray(val, dtype=np.int64) if len(val) else np.empty(0, dtype=np.int64)
 
     def __len__(self) -> int:
+        n = int(self._arr.shape[0])
         if self.is_bigram:
-            n = len(self.token_ids)
             return n - 1 if n > 0 else 0
-        return len(self.token_ids)
+        return n
 
-    # TODO(Jialin): vectorize with numpy without PyLong boxing
     def __iter__(self) -> Iterator:
+        vals = self._arr.tolist()
         if self.is_bigram:
-            t = self.token_ids
-            for i in range(len(t) - 1):
-                yield (t[i], t[i + 1])
+            for i in range(len(vals) - 1):
+                yield (vals[i], vals[i + 1])
         else:
-            yield from self.token_ids
+            yield from vals
 
     def __getitem__(self, idx: Union[int, slice]) -> "RadixKey":
-        # Normalize int -> 1-element slice so the rest handles one shape.
+        # O(1) zero-copy numpy view slice!
         if isinstance(idx, int):
+            n = len(self)
             if idx < 0:
-                idx += len(self)
-            if idx < 0 or idx >= len(self):
+                idx += n
+            if idx < 0 or idx >= n:
                 raise IndexError(f"RadixKey index out of range: {idx}")
             idx = slice(idx, idx + 1)
         start, stop, step = idx.indices(len(self))
@@ -99,15 +133,13 @@ class RadixKey:
             raise ValueError("RadixKey slice step must be 1")
 
         if self.is_bigram:
-            # bigrams [start, stop) span raw tokens [start, stop + 1);
-            # empty slice -> empty raw tokens (not a dangling boundary token).
-            raw = self.token_ids[start : stop + 1] if stop > start else array("q")
-            return RadixKey(raw, self.extra_key, is_bigram=True)
-        return RadixKey(self.token_ids[start:stop], self.extra_key)
+            sub = self._arr[start : stop + 1] if stop > start else np.empty(0, dtype=np.int64)
+            return RadixKey(None, self.extra_key, is_bigram=True, _arr=sub)
+        return RadixKey(None, self.extra_key, is_bigram=False, _arr=self._arr[start:stop])
 
     def __repr__(self) -> str:
-        preview = self.token_ids[:10]
-        return f"RadixKey(extra_key={self.extra_key!r}, token_ids={preview}{'...' if len(self.token_ids) > 10 else ''}, is_bigram={self.is_bigram})"
+        preview = self._arr[:10].tolist()
+        return f"RadixKey(extra_key={self.extra_key!r}, token_ids={preview}{'...' if self._arr.shape[0] > 10 else ''}, is_bigram={self.is_bigram})"
 
     def page_aligned(self, page_size: int) -> "RadixKey":
         if page_size == 1:
@@ -120,8 +152,6 @@ class RadixKey:
         is_eagle: bool,
         value: Optional[torch.Tensor] = None,
     ) -> Tuple["RadixKey", Optional[torch.Tensor]]:
-        # O(1): flip the bigram flag instead of materializing a tuple list.
-        # value is paired with raw tokens and gets truncated to the bigram count.
         if is_eagle and not self.is_bigram:
             self.is_bigram = True
             if value is not None:
@@ -135,48 +165,44 @@ class RadixKey:
                 f"{self.extra_key=} != {other.extra_key=}"
             )
 
-    # TODO(Jialin): replace zip with numpy to skip per-element PyLong boxing
     def match(self, other: "RadixKey", page_size: int = 1) -> int:
         """Logical-unit prefix length shared with ``other``. Result is rounded down to ``page_size``."""
         self._check_compatible(other)
-        t0, t1 = self.token_ids, other.token_ids
+        a0, a1 = self._arr, other._arr
 
         if self.is_bigram:
-            # Walk raw tokens; L matching tokens imply L-1 matching bigrams.
-            i = 0
-            for a, b in zip(t0, t1):
-                if a != b:
-                    break
-                i += 1
+            m = min(int(a0.shape[0]), int(a1.shape[0]))
+            if m <= 1:
+                return 0
+            s0, s1 = a0[:m], a1[:m]
+            if np.array_equal(s0, s1):
+                i = m
+            else:
+                i = int(np.argmax(s0 != s1))
             matched = max(0, min(i - 1, len(self), len(other)))
             return (matched // page_size) * page_size if page_size > 1 else matched
 
-        if page_size == 1:
-            i = 0
-            for a, b in zip(t0, t1):
-                if a != b:
-                    break
-                i += 1
-            return i
-
-        min_len = min(len(self), len(other))
-        i = 0
-        while i < min_len:
-            if t0[i : i + page_size] != t1[i : i + page_size]:
-                break
-            i += page_size
-        return i
+        m = min(int(a0.shape[0]), int(a1.shape[0]))
+        if m == 0:
+            return 0
+        s0, s1 = a0[:m], a1[:m]
+        if np.array_equal(s0, s1):
+            i = m
+        else:
+            i = int(np.argmax(s0 != s1))
+        return (i // page_size) * page_size if page_size > 1 else i
 
     def child_key(self, page_size: int = 1):
         """Hashable dict-key for the first ``page_size`` logical units, namespaced by ``extra_key``."""
-        t = self.token_ids
+        a = self._arr
         if self.is_bigram:
+            vals = a[: page_size + 1].tolist()
             if page_size == 1:
-                plain = (t[0], t[1])
+                plain = (vals[0], vals[1])
             else:
-                plain = tuple((t[j], t[j + 1]) for j in range(page_size))
+                plain = tuple((vals[j], vals[j + 1]) for j in range(page_size))
         else:
-            plain = t[0] if page_size == 1 else tuple(t[:page_size])
+            plain = int(a[0]) if page_size == 1 else tuple(a[:page_size].tolist())
         return plain if self.extra_key is None else (self.extra_key, plain)
 
     def hash_page(self, start: int, end: int, prior_hash: Optional[str] = None) -> str:
@@ -184,14 +210,17 @@ class RadixKey:
         hasher = hashlib.sha256()
         if prior_hash:
             hasher.update(bytes.fromhex(prior_hash))
-        t = self.token_ids
+        a = self._arr
         if self.is_bigram:
-            for j in range(start, end):
-                hasher.update(t[j].to_bytes(4, byteorder="little", signed=False))
-                hasher.update(t[j + 1].to_bytes(4, byteorder="little", signed=False))
+            u32 = a[start : end + 1].astype("<u4", copy=False)
+            # Interleave (u32[:-1], u32[1:]) -> exact same byte stream as loop!
+            if u32.shape[0] > 1:
+                pairs = np.empty((u32.shape[0] - 1, 2), dtype="<u4")
+                pairs[:, 0] = u32[:-1]
+                pairs[:, 1] = u32[1:]
+                hasher.update(pairs.tobytes())
         else:
-            for j in range(start, end):
-                hasher.update(t[j].to_bytes(4, byteorder="little", signed=False))
+            hasher.update(a[start:end].astype("<u4", copy=False).tobytes())
         return hasher.hexdigest()
 
 

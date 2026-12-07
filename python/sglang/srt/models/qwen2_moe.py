@@ -380,12 +380,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             router_logits=topk_output.router_logits,
         )
 
-    def _forward_shared_experts(self, hidden_states: torch.Tensor):
+    def _forward_shared_experts(
+        self, hidden_states: torch.Tensor, defer_gate: bool = False
+    ):
         shared_output = None
+        shared_gate = None
         if self.shared_expert is not None:
             shared_output = self.shared_expert(hidden_states)
             if self.shared_expert_gate is not None:
-                if use_intel_amx_backend(self.shared_expert_gate):
+                if defer_gate:
+                    shared_gate = F.sigmoid(self.shared_expert_gate(hidden_states))
+                elif use_intel_amx_backend(self.shared_expert_gate):
                     shared_output = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
                         hidden_states,
                         self.shared_expert_gate.weight,
@@ -414,6 +419,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                             * shared_output
                         )
 
+        if defer_gate:
+            return shared_output, shared_gate
         return shared_output
 
     def _forward_deepep(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
@@ -609,6 +616,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output, _ = self.shared_expert.down_proj(
                 shared_inter, skip_all_reduce=False
             )
+        _pending_shared_gate = None
         if _can_moe_rs:
             from sglang.jit_kernel import sm70_nv2_p2p as _nv2
 
@@ -623,10 +631,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         hidden_states, self.shared_expert_gate.weight, shared_output
                     )
                 else:
-                    shared_output = (
-                        F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
+                    _pending_shared_gate = F.sigmoid(
+                        self.shared_expert_gate(hidden_states)
                     )
-            _nv2.set_pending_moe_rs(shared_output)
+            _nv2.set_pending_moe_rs(shared_output, _pending_shared_gate)
             _did_set_moe_rs = True
         elif _use_fused_down_gate_add:
             pass
@@ -675,6 +683,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output = (
                 F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
             )
+        if _pending_shared_gate is not None and shared_output is not None and not (
+            _did_set_moe_rs and final_hidden_states.shape[0] * 4 == hidden_states.shape[0]
+        ):
+            shared_output = _pending_shared_gate * shared_output
         return final_hidden_states, shared_output, _did_set_moe_rs
 
     def forward(
@@ -708,8 +720,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 hidden_states
             )
         else:
-            shared_output = self._forward_shared_experts(hidden_states)
-            _did_set_moe_rs = False
+            _can_nv2_rs = False
             if (
                 use_reduce_scatter
                 and self.tp_size == 4
@@ -724,8 +735,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 if _nv2.is_moe_rs_allowed() and _nv2.can_moe_sum_add_rs(
                     hidden_states.shape[0], hidden_dim, hidden_states.dtype, hidden_states.device
                 ):
-                    _nv2.set_pending_moe_rs(shared_output)
-                    _did_set_moe_rs = True
+                    _can_nv2_rs = True
+            _deferred_gate = None
+            if _can_nv2_rs:
+                shared_output, _deferred_gate = self._forward_shared_experts(
+                    hidden_states, defer_gate=True
+                )
+                _nv2.set_pending_moe_rs(shared_output, _deferred_gate)
+                _did_set_moe_rs = True
+            else:
+                shared_output = self._forward_shared_experts(hidden_states)
+                _did_set_moe_rs = False
             try:
                 final_hidden_states = self._forward_router_experts(hidden_states)
             finally:
@@ -734,6 +754,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     _nv2.clear_pending_moe_rs()
             if _did_set_moe_rs and final_hidden_states.shape[0] * 4 == num_tokens:
                 return final_hidden_states
+            if _deferred_gate is not None and shared_output is not None:
+                shared_output = _deferred_gate * shared_output
 
         if shared_output is not None:
             final_hidden_states += shared_output

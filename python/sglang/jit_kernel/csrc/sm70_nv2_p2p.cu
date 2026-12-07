@@ -125,6 +125,41 @@ __device__ __forceinline__ bool has_pos_zero_u4(uint4 v) {
          ((v.w & 0xFFFFu) == 0u) || ((v.w >> 16) == 0u);
 }
 
+__device__ __forceinline__ void push3_only(
+    uint4* const (&push_p)[kNumGPU], int rank, uint32_t offset, uint4 my_v) {
+  const int p1 = (rank + 1) & 3;
+  const int p2 = (rank + 2) & 3;
+  const int p3 = (rank + 3) & 3;
+  st_vol_u4(push_p[p1] + offset, my_v);
+  st_vol_u4(push_p[p2] + offset, my_v);
+  st_vol_u4(push_p[p3] + offset, my_v);
+}
+
+__device__ __forceinline__ void poll3_clear3_canonical(
+    uint4* const (&poll_p)[kNumGPU], int rank, uint32_t offset, uint4 my_v,
+    uint4& v0, uint4& v1, uint4& v2, uint4& v3) {
+  const int p1 = (rank + 1) & 3;
+  const int p2 = (rank + 2) & 3;
+  const int p3 = (rank + 3) & 3;
+  uint4 r1, r2, r3;
+  while (true) {
+    r1 = ld_vol_u4(poll_p[p1] + offset);
+    r2 = ld_vol_u4(poll_p[p2] + offset);
+    r3 = ld_vol_u4(poll_p[p3] + offset);
+    if (!has_pos_zero_u4(r1) && !has_pos_zero_u4(r2) && !has_pos_zero_u4(r3)) {
+      break;
+    }
+  }
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  st_vol_u4(poll_p[p1] + offset, z4);
+  st_vol_u4(poll_p[p2] + offset, z4);
+  st_vol_u4(poll_p[p3] + offset, z4);
+  if (rank == 0)      { v0 = my_v; v1 = r1;   v2 = r2;   v3 = r3;   }
+  else if (rank == 1) { v0 = r3;   v1 = my_v; v2 = r1;   v3 = r2;   }
+  else if (rank == 2) { v0 = r2;   v1 = r3;   v2 = my_v; v3 = r1;   }
+  else                { v0 = r1;   v1 = r2;   v2 = r3;   v3 = my_v; }
+}
+
 __device__ __forceinline__ uint4 add_4_f16_u4(uint4 a, uint4 b, uint4 c, uint4 d) {
   const __half2* ha = reinterpret_cast<const __half2*>(&a);
   const __half2* hb = reinterpret_cast<const __half2*>(&b);
@@ -411,39 +446,30 @@ nv2_push_ar_f16_kernel(
   for (int p = 0; p < kNumGPU; ++p) {
     push_dst[p] = reinterpret_cast<uint4*>(ptrs.data[p] + epoch_off + (size_t)rank * kPushRankBytes);
   }
-  for (uint32_t i = tid; i < total_u4; i += stride) {
-    const uint4 v = clear_pos_zero_u4(src[i]);
-#pragma unroll
-    for (int p = 0; p < kNumGPU; ++p) {
-      st_vol_u4(push_dst[p] + i, v);
-    }
-  }
-
   uint4* poll_src[kNumGPU];
 #pragma unroll
   for (int p = 0; p < kNumGPU; ++p) {
     poll_src[p] = reinterpret_cast<uint4*>(ptrs.data[rank] + epoch_off + (size_t)p * kPushRankBytes);
   }
   uint4* dst = reinterpret_cast<uint4*>(out);
-  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-
-  for (uint32_t i = tid; i < total_u4; i += stride) {
-    uint4 v0, v1, v2, v3;
-    while (true) {
-      v0 = ld_vol_u4(poll_src[0] + i);
-      v1 = ld_vol_u4(poll_src[1] + i);
-      v2 = ld_vol_u4(poll_src[2] + i);
-      v3 = ld_vol_u4(poll_src[3] + i);
-      if (!has_pos_zero_u4(v0) && !has_pos_zero_u4(v1) &&
-          !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) {
-        break;
-      }
+  if (total_u4 <= stride) {
+    if (tid < total_u4) {
+      const uint4 my_raw = src[tid];
+      const uint4 v = clear_pos_zero_u4(my_raw);
+      push3_only(push_dst, rank, tid, v);
+      uint4 v0, v1, v2, v3;
+      poll3_clear3_canonical(poll_src, rank, tid, my_raw, v0, v1, v2, v3);
+      dst[tid] = add_4_f16_u4(v0, v1, v2, v3);
     }
-    dst[i] = add_4_f16_u4(v0, v1, v2, v3);
-    st_vol_u4(poll_src[0] + i, z4);
-    st_vol_u4(poll_src[1] + i, z4);
-    st_vol_u4(poll_src[2] + i, z4);
-    st_vol_u4(poll_src[3] + i, z4);
+  } else {
+    for (uint32_t i = tid; i < total_u4; i += stride) {
+      push3_only(push_dst, rank, i, clear_pos_zero_u4(src[i]));
+    }
+    for (uint32_t i = tid; i < total_u4; i += stride) {
+      uint4 v0, v1, v2, v3;
+      poll3_clear3_canonical(poll_src, rank, i, src[i], v0, v1, v2, v3);
+      dst[i] = add_4_f16_u4(v0, v1, v2, v3);
+    }
   }
 
   if (threadIdx.x == 0) {
@@ -1436,8 +1462,7 @@ nv2_branch_hc_sig_mul_push_ar_kernel(
     poll_p[p] = reinterpret_cast<uint4*>(ptrs.data[rank] + epoch_off + (size_t)p * kPushRankBytes);
   }
 
-  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
-    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+  auto eval_pv = [&](uint32_t offset) -> uint4 {
     const uint4 u_raw = reinterpret_cast<const uint4*>(up_r)[offset];
     const uint4 x_raw = reinterpret_cast<const uint4*>(x_norm_r)[offset];
     const __half2* hu = reinterpret_cast<const __half2*>(&u_raw);
@@ -1452,31 +1477,46 @@ nv2_branch_hc_sig_mul_push_ar_kernel(
       float y1 = (1.0f / (1.0f + __expf(-fu.y))) * fx.y * 0.25f;
       hp[j] = __floats2half2_rn(y0, y1);
     }
-    pv = clear_pos_zero_u4(pv);
-#pragma unroll
-    for (int p = 0; p < kNumGPU; ++p) {
-      st_vol_u4(push_p[p] + offset, pv);
-    }
-  }
+    return pv;
+  };
 
-  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
-    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
-    uint4 v0, v1, v2, v3;
-    while (true) {
-      v0 = ld_vol_u4(poll_p[0] + offset);
-      v1 = ld_vol_u4(poll_p[1] + offset);
-      v2 = ld_vol_u4(poll_p[2] + offset);
-      v3 = ld_vol_u4(poll_p[3] + offset);
-      if (!has_pos_zero_u4(v0) && !has_pos_zero_u4(v1) &&
-          !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) {
-        break;
+  if (M <= kPushCTAs) {
+    if ((int)blockIdx.x < M) {
+      const uint32_t offset = (uint32_t)blockIdx.x * (uint32_t)kHU4 + (uint32_t)tid;
+      const uint4 pv_raw = eval_pv(offset);
+      push3_only(push_p, rank, offset, clear_pos_zero_u4(pv_raw));
+      uint4 v0, v1, v2, v3;
+      poll3_clear3_canonical(poll_p, rank, offset, pv_raw, v0, v1, v2, v3);
+      reinterpret_cast<uint4*>(out_mixed)[offset] = add_4_f16_u4_fp32(v0, v1, v2, v3);
+    }
+  } else {
+    for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+      const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+      const uint4 pv = clear_pos_zero_u4(eval_pv(offset));
+#pragma unroll
+      for (int p = 0; p < kNumGPU; ++p) {
+        st_vol_u4(push_p[p] + offset, pv);
       }
     }
-    st_vol_u4(poll_p[0] + offset, z4);
-    st_vol_u4(poll_p[1] + offset, z4);
-    st_vol_u4(poll_p[2] + offset, z4);
-    st_vol_u4(poll_p[3] + offset, z4);
-    reinterpret_cast<uint4*>(out_mixed)[offset] = add_4_f16_u4_fp32(v0, v1, v2, v3);
+    for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+      const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+      uint4 v0, v1, v2, v3;
+      while (true) {
+        v0 = ld_vol_u4(poll_p[0] + offset);
+        v1 = ld_vol_u4(poll_p[1] + offset);
+        v2 = ld_vol_u4(poll_p[2] + offset);
+        v3 = ld_vol_u4(poll_p[3] + offset);
+        if (!has_pos_zero_u4(v0) && !has_pos_zero_u4(v1) &&
+            !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) {
+          break;
+        }
+      }
+      st_vol_u4(poll_p[0] + offset, z4);
+      st_vol_u4(poll_p[1] + offset, z4);
+      st_vol_u4(poll_p[2] + offset, z4);
+      st_vol_u4(poll_p[3] + offset, z4);
+      reinterpret_cast<uint4*>(out_mixed)[offset] = add_4_f16_u4_fp32(v0, v1, v2, v3);
+    }
   }
 
   if (tid == 0) {
@@ -1686,6 +1726,7 @@ __global__ void __launch_bounds__(512, 2)
 nv2_moe_sum_add_reduce_scatter_f16_kernel(
     const __half* __restrict__ down_out,
     const __half* __restrict__ shared_out,
+    const __half* __restrict__ shared_gate,
     __half* __restrict__ out_local,
     PullPtrs ptrs,
     uint32_t* __restrict__ d_step,
@@ -1723,7 +1764,15 @@ nv2_moe_sum_add_reduce_scatter_f16_kernel(
     uint4* dst2 = peer_dst[p2];
     uint4* dst3 = peer_dst[p3];
 
-    auto add2_u4 = [](uint4 a, uint4 b) -> uint4 {
+    const bool h256_k1 = (H_u4 == 256u);
+    auto add2_u4_g = [&](uint32_t idx) -> uint4 {
+      uint4 a = __ldg(down_u4 + idx);
+      uint4 b = __ldg(shared_u4 + idx);
+      float sg = 1.0f;
+      if (shared_gate != nullptr) {
+        const uint32_t row = h256_k1 ? (idx >> 8) : (idx / H_u4);
+        sg = __half2float(__ldg(shared_gate + row));
+      }
       const __half2* ha = reinterpret_cast<const __half2*>(&a);
       const __half2* hb = reinterpret_cast<const __half2*>(&b);
       uint4 r;
@@ -1732,16 +1781,16 @@ nv2_moe_sum_add_reduce_scatter_f16_kernel(
       for (int j = 0; j < 4; ++j) {
         float2 fa = __half22float2(ha[j]);
         float2 fb = __half22float2(hb[j]);
-        hr[j] = __floats2half2_rn(fa.x + fb.x, fa.y + fb.y);
+        hr[j] = __floats2half2_rn(fmaf(sg, fb.x, fa.x), fmaf(sg, fb.y, fa.y));
       }
       return r;
     };
 
     if (shared_u4 != nullptr) {
       for (uint32_t li = tid; li < shard_u4; li += stride) {
-        dst1[li] = add2_u4(__ldg(down_u4 + b1 + li), __ldg(shared_u4 + b1 + li));
-        dst2[li] = add2_u4(__ldg(down_u4 + b2 + li), __ldg(shared_u4 + b2 + li));
-        dst3[li] = add2_u4(__ldg(down_u4 + b3 + li), __ldg(shared_u4 + b3 + li));
+        dst1[li] = add2_u4_g(b1 + li);
+        dst2[li] = add2_u4_g(b2 + li);
+        dst3[li] = add2_u4_g(b3 + li);
       }
     } else {
       for (uint32_t li = tid; li < shard_u4; li += stride) {
@@ -1760,7 +1809,7 @@ nv2_moe_sum_add_reduce_scatter_f16_kernel(
     uint4* dst = reinterpret_cast<uint4*>(out_local);
     if (shared_u4 != nullptr) {
       for (uint32_t li = tid; li < shard_u4; li += stride) {
-        uint4 v0 = add2_u4(__ldg(down_u4 + b0 + li), __ldg(shared_u4 + b0 + li));
+        uint4 v0 = add2_u4_g(b0 + li);
         dst[li] = add_4_f16_u4(v0, s1[li], s2[li], s3[li]);
       }
     } else {
@@ -1774,28 +1823,63 @@ nv2_moe_sum_add_reduce_scatter_f16_kernel(
     return;
   }
 
-  // Phase 1: Sum top-k routed outputs (+ shared) in FP32 and posted-write directly to target peer's NV2 slot!
-  for (uint32_t d = 0; d < 4u; ++d) {
-    const int p = (rank + (int)d) & 3;
-    const uint32_t base = (uint32_t)p * shard_u4;
-    uint4* dst_p = peer_dst[p];
-    for (uint32_t li = tid; li < shard_u4; li += stride) {
-      const uint32_t i = base + li;
-      const uint32_t row = i / H_u4;
-      const uint32_t col = i - row * H_u4;
-      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-      float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+  // Simultaneous 3-peer push + local-self fast path (saturates all 3x NVLink links & skips self HBM bounce!)
+  const int p1 = (rank + 1) & 3;
+  const int p2 = (rank + 2) & 3;
+  const int p3 = (rank + 3) & 3;
+  const uint32_t b0 = (uint32_t)rank * shard_u4;
+  const uint32_t b1 = (uint32_t)p1 * shard_u4;
+  const uint32_t b2 = (uint32_t)p2 * shard_u4;
+  const uint32_t b3 = (uint32_t)p3 * shard_u4;
+  uint4* dst1 = peer_dst[p1];
+  uint4* dst2 = peer_dst[p2];
+  uint4* dst3 = peer_dst[p3];
+  const bool h256 = (H_u4 == 256u);
+
+  auto sum_topk_u4 = [&](uint32_t i) -> uint4 {
+    const uint32_t row = h256 ? (i >> 8) : (i / H_u4);
+    const uint32_t col = h256 ? (i & 255u) : (i - row * H_u4);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    const size_t row_base = (size_t)row * topk * H_u4 + col;
+    if (topk == 8u) {
+      // Issue all 8 expert loads + optional shared_out/shared_gate in parallel!
+      const uint4 d0 = __ldg(down_u4 + row_base + (size_t)0 * H_u4);
+      const uint4 d1 = __ldg(down_u4 + row_base + (size_t)1 * H_u4);
+      const uint4 d2 = __ldg(down_u4 + row_base + (size_t)2 * H_u4);
+      const uint4 d3 = __ldg(down_u4 + row_base + (size_t)3 * H_u4);
+      const uint4 d4 = __ldg(down_u4 + row_base + (size_t)4 * H_u4);
+      const uint4 d5 = __ldg(down_u4 + row_base + (size_t)5 * H_u4);
+      const uint4 d6 = __ldg(down_u4 + row_base + (size_t)6 * H_u4);
+      const uint4 d7 = __ldg(down_u4 + row_base + (size_t)7 * H_u4);
       if (shared_u4 != nullptr) {
-        uint4 sv = __ldg(shared_u4 + i);
+        const uint4 sv = __ldg(shared_u4 + i);
+        const float sg = (shared_gate != nullptr) ? __half2float(__ldg(shared_gate + row)) : 1.0f;
         const __half2* sh = reinterpret_cast<const __half2*>(&sv);
-        float2 a0 = __half22float2(sh[0]);
-        float2 a1 = __half22float2(sh[1]);
-        float2 a2 = __half22float2(sh[2]);
-        float2 a3 = __half22float2(sh[3]);
-        s0 = a0.x; s1 = a0.y; s2 = a1.x; s3 = a1.y;
-        s4 = a2.x; s5 = a2.y; s6 = a3.x; s7 = a3.y;
+        float2 a0 = __half22float2(sh[0]); float2 a1 = __half22float2(sh[1]);
+        float2 a2 = __half22float2(sh[2]); float2 a3 = __half22float2(sh[3]);
+        s0 = sg * a0.x; s1 = sg * a0.y; s2 = sg * a1.x; s3 = sg * a1.y;
+        s4 = sg * a2.x; s5 = sg * a2.y; s6 = sg * a3.x; s7 = sg * a3.y;
       }
-      const size_t row_base = (size_t)row * topk * H_u4 + col;
+      const uint4 dv[8] = {d0, d1, d2, d3, d4, d5, d6, d7};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const __half2* dh = reinterpret_cast<const __half2*>(&dv[k]);
+        float2 a0 = __half22float2(dh[0]); float2 a1 = __half22float2(dh[1]);
+        float2 a2 = __half22float2(dh[2]); float2 a3 = __half22float2(dh[3]);
+        s0 += a0.x; s1 += a0.y; s2 += a1.x; s3 += a1.y;
+        s4 += a2.x; s5 += a2.y; s6 += a3.x; s7 += a3.y;
+      }
+    } else {
+      if (shared_u4 != nullptr) {
+        const uint4 sv = __ldg(shared_u4 + i);
+        const float sg = (shared_gate != nullptr) ? __half2float(__ldg(shared_gate + row)) : 1.0f;
+        const __half2* sh = reinterpret_cast<const __half2*>(&sv);
+        float2 a0 = __half22float2(sh[0]); float2 a1 = __half22float2(sh[1]);
+        float2 a2 = __half22float2(sh[2]); float2 a3 = __half22float2(sh[3]);
+        s0 = sg * a0.x; s1 = sg * a0.y; s2 = sg * a1.x; s3 = sg * a1.y;
+        s4 = sg * a2.x; s5 = sg * a2.y; s6 = sg * a3.x; s7 = sg * a3.y;
+      }
       for (uint32_t k = 0; k < topk; ++k) {
         uint4 dv = __ldg(down_u4 + row_base + (size_t)k * H_u4);
         const __half2* dh = reinterpret_cast<const __half2*>(&dv);
@@ -1806,27 +1890,38 @@ nv2_moe_sum_add_reduce_scatter_f16_kernel(
         s0 += a0.x; s1 += a0.y; s2 += a1.x; s3 += a1.y;
         s4 += a2.x; s5 += a2.y; s6 += a3.x; s7 += a3.y;
       }
-      uint4 packed;
-      __half2* ph = reinterpret_cast<__half2*>(&packed);
-      ph[0] = __floats2half2_rn(s0, s1);
-      ph[1] = __floats2half2_rn(s2, s3);
-      ph[2] = __floats2half2_rn(s4, s5);
-      ph[3] = __floats2half2_rn(s6, s7);
-      st_vol_u4(dst_p + li, packed);
     }
+    uint4 packed;
+    __half2* ph = reinterpret_cast<__half2*>(&packed);
+    ph[0] = __floats2half2_rn(s0, s1);
+    ph[1] = __floats2half2_rn(s2, s3);
+    ph[2] = __floats2half2_rn(s4, s5);
+    ph[3] = __floats2half2_rn(s6, s7);
+    return packed;
+  };
+
+  for (uint32_t li = tid; li < shard_u4; li += stride) {
+    dst1[li] = sum_topk_u4(b1 + li);
+    dst2[li] = sum_topk_u4(b2 + li);
+    dst3[li] = sum_topk_u4(b3 + li);
   }
 
   grid_p2p_barrier(ptrs, rank, step);
 
-  // Phase 2: All 4 peers' slices are now in LOCAL HBM — reduce locally in FP32!
-  const uint4* s0 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)0 * shard_u4;
-  const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)1 * shard_u4;
-  const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)2 * shard_u4;
-  const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)3 * shard_u4;
+  const uint4* s1_p = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p1 * shard_u4;
+  const uint4* s2_p = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p2 * shard_u4;
+  const uint4* s3_p = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p3 * shard_u4;
   uint4* dst = reinterpret_cast<uint4*>(out_local);
 
-  for (uint32_t i = tid; i < shard_u4; i += stride) {
-    dst[i] = add_4_f16_u4(s0[i], s1[i], s2[i], s3[i]);
+  for (uint32_t li = tid; li < shard_u4; li += stride) {
+    const uint4 r0 = sum_topk_u4(b0 + li);
+    const uint4 r1 = s1_p[li], r2 = s2_p[li], r3 = s3_p[li];
+    uint4 v0, v1, v2, v3;
+    if (rank == 0)      { v0 = r0; v1 = r1; v2 = r2; v3 = r3; }
+    else if (rank == 1) { v0 = r3; v1 = r0; v2 = r1; v3 = r2; }
+    else if (rank == 2) { v0 = r2; v1 = r3; v2 = r0; v3 = r1; }
+    else                { v0 = r1; v1 = r2; v2 = r3; v3 = r0; }
+    dst[li] = add_4_f16_u4(v0, v1, v2, v3);
   }
 
   if (threadIdx.x == 0) {
@@ -1848,6 +1943,7 @@ nv2_moe_unpermute_add_reduce_scatter_f16_kernel(
     const float* __restrict__ topk_weights,
     const int32_t* __restrict__ inv_perm_idx,
     const __half* __restrict__ shared_out,
+    const __half* __restrict__ shared_gate,
     __half* __restrict__ out_local,
     PullPtrs ptrs,
     uint32_t* __restrict__ d_step,
@@ -1872,30 +1968,75 @@ nv2_moe_unpermute_add_reduce_scatter_f16_kernel(
     peer_dst[p] = reinterpret_cast<uint4*>(ptrs.data[p] + slot_off) + (size_t)rank * shard_u4;
   }
 
-  for (uint32_t d = 0; d < 4u; ++d) {
-    const int p = (rank + (int)d) & 3;
-    const uint32_t base = (uint32_t)p * shard_u4;
-    uint4* dst_p = peer_dst[p];
-    for (uint32_t li = tid; li < shard_u4; li += stride) {
-      const uint32_t i = base + li;
-      const uint32_t row = i / H_u4;
-      const uint32_t col = i - row * H_u4;
-      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-      float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+  const int p1 = (rank + 1) & 3;
+  const int p2 = (rank + 2) & 3;
+  const int p3 = (rank + 3) & 3;
+  const uint32_t b0 = (uint32_t)rank * shard_u4;
+  const uint32_t b1 = (uint32_t)p1 * shard_u4;
+  const uint32_t b2 = (uint32_t)p2 * shard_u4;
+  const uint32_t b3 = (uint32_t)p3 * shard_u4;
+  uint4* dst1 = peer_dst[p1];
+  uint4* dst2 = peer_dst[p2];
+  uint4* dst3 = peer_dst[p3];
+  const bool h256 = (H_u4 == 256u);
+  const bool has_w = (topk_weights != nullptr);
+
+  auto unperm_u4 = [&](uint32_t i) -> uint4 {
+    const uint32_t row = h256 ? (i >> 8) : (i / H_u4);
+    const uint32_t col = h256 ? (i & 255u) : (i - row * H_u4);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    const size_t tk_base = (size_t)row * topk;
+    if (!has_w && topk == 8u) {
+      // Load all 8 inv_perm slots in 2 vectorized int4 loads, then issue all 8
+      // sorted_out 128-bit gathers + shared_out/shared_gate IN PARALLEL (8x HBM2 MLP)!
+      const int4 ip0 = __ldg(reinterpret_cast<const int4*>(inv_perm_idx + tk_base));
+      const int4 ip1 = __ldg(reinterpret_cast<const int4*>(inv_perm_idx + tk_base + 4));
+      const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+      auto load_s = [&](int32_t r) __attribute__((always_inline)) -> uint4 {
+        return (r >= 0 && r < max_sorted_rows)
+            ? __ldg(sorted_u4 + (size_t)r * H_u4 + col)
+            : z4;
+      };
+      const uint4 d0 = load_s(ip0.x);
+      const uint4 d1 = load_s(ip0.y);
+      const uint4 d2 = load_s(ip0.z);
+      const uint4 d3 = load_s(ip0.w);
+      const uint4 d4 = load_s(ip1.x);
+      const uint4 d5 = load_s(ip1.y);
+      const uint4 d6 = load_s(ip1.z);
+      const uint4 d7 = load_s(ip1.w);
       if (shared_u4 != nullptr) {
-        uint4 sv = __ldg(shared_u4 + i);
+        const uint4 sv = __ldg(shared_u4 + i);
+        const float sg = (shared_gate != nullptr) ? __half2float(__ldg(shared_gate + row)) : 1.0f;
         const __half2* sh = reinterpret_cast<const __half2*>(&sv);
-        float2 a0 = __half22float2(sh[0]);
-        float2 a1 = __half22float2(sh[1]);
-        float2 a2 = __half22float2(sh[2]);
-        float2 a3 = __half22float2(sh[3]);
-        s0 = a0.x; s1 = a0.y; s2 = a1.x; s3 = a1.y;
-        s4 = a2.x; s5 = a2.y; s6 = a3.x; s7 = a3.y;
+        float2 a0 = __half22float2(sh[0]); float2 a1 = __half22float2(sh[1]);
+        float2 a2 = __half22float2(sh[2]); float2 a3 = __half22float2(sh[3]);
+        s0 = sg * a0.x; s1 = sg * a0.y; s2 = sg * a1.x; s3 = sg * a1.y;
+        s4 = sg * a2.x; s5 = sg * a2.y; s6 = sg * a3.x; s7 = sg * a3.y;
       }
-      const size_t tk_base = (size_t)row * topk;
+      const uint4 dv[8] = {d0, d1, d2, d3, d4, d5, d6, d7};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const __half2* dh = reinterpret_cast<const __half2*>(&dv[k]);
+        float2 a0 = __half22float2(dh[0]); float2 a1 = __half22float2(dh[1]);
+        float2 a2 = __half22float2(dh[2]); float2 a3 = __half22float2(dh[3]);
+        s0 += a0.x; s1 += a0.y; s2 += a1.x; s3 += a1.y;
+        s4 += a2.x; s5 += a2.y; s6 += a3.x; s7 += a3.y;
+      }
+    } else {
+      if (shared_u4 != nullptr) {
+        const uint4 sv = __ldg(shared_u4 + i);
+        const float sg = (shared_gate != nullptr) ? __half2float(__ldg(shared_gate + row)) : 1.0f;
+        const __half2* sh = reinterpret_cast<const __half2*>(&sv);
+        float2 a0 = __half22float2(sh[0]); float2 a1 = __half22float2(sh[1]);
+        float2 a2 = __half22float2(sh[2]); float2 a3 = __half22float2(sh[3]);
+        s0 = sg * a0.x; s1 = sg * a0.y; s2 = sg * a1.x; s3 = sg * a1.y;
+        s4 = sg * a2.x; s5 = sg * a2.y; s6 = sg * a3.x; s7 = sg * a3.y;
+      }
       for (uint32_t k = 0; k < topk; ++k) {
         const int32_t src_row = __ldg(inv_perm_idx + tk_base + k);
-        const float w = __ldg(topk_weights + tk_base + k);
+        const float w = has_w ? __ldg(topk_weights + tk_base + k) : 1.0f;
         if (src_row >= 0 && src_row < max_sorted_rows && w != 0.0f) {
           uint4 dv = __ldg(sorted_u4 + (size_t)src_row * H_u4 + col);
           const __half2* dh = reinterpret_cast<const __half2*>(&dv);
@@ -1909,26 +2050,38 @@ nv2_moe_unpermute_add_reduce_scatter_f16_kernel(
           s6 = fmaf(w, a3.x, s6); s7 = fmaf(w, a3.y, s7);
         }
       }
-      uint4 packed;
-      __half2* ph = reinterpret_cast<__half2*>(&packed);
-      ph[0] = __floats2half2_rn(s0, s1);
-      ph[1] = __floats2half2_rn(s2, s3);
-      ph[2] = __floats2half2_rn(s4, s5);
-      ph[3] = __floats2half2_rn(s6, s7);
-      st_vol_u4(dst_p + li, packed);
     }
+    uint4 packed;
+    __half2* ph = reinterpret_cast<__half2*>(&packed);
+    ph[0] = __floats2half2_rn(s0, s1);
+    ph[1] = __floats2half2_rn(s2, s3);
+    ph[2] = __floats2half2_rn(s4, s5);
+    ph[3] = __floats2half2_rn(s6, s7);
+    return packed;
+  };
+
+  for (uint32_t li = tid; li < shard_u4; li += stride) {
+    dst1[li] = unperm_u4(b1 + li);
+    dst2[li] = unperm_u4(b2 + li);
+    dst3[li] = unperm_u4(b3 + li);
   }
 
   grid_p2p_barrier(ptrs, rank, step);
 
-  const uint4* s0 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)0 * shard_u4;
-  const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)1 * shard_u4;
-  const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)2 * shard_u4;
-  const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)3 * shard_u4;
+  const uint4* s1_p = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p1 * shard_u4;
+  const uint4* s2_p = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p2 * shard_u4;
+  const uint4* s3_p = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p3 * shard_u4;
   uint4* dst = reinterpret_cast<uint4*>(out_local);
 
-  for (uint32_t i = tid; i < shard_u4; i += stride) {
-    dst[i] = add_4_f16_u4(s0[i], s1[i], s2[i], s3[i]);
+  for (uint32_t li = tid; li < shard_u4; li += stride) {
+    const uint4 r0 = unperm_u4(b0 + li);
+    const uint4 r1 = s1_p[li], r2 = s2_p[li], r3 = s3_p[li];
+    uint4 v0, v1, v2, v3;
+    if (rank == 0)      { v0 = r0; v1 = r1; v2 = r2; v3 = r3; }
+    else if (rank == 1) { v0 = r3; v1 = r0; v2 = r1; v3 = r2; }
+    else if (rank == 2) { v0 = r2; v1 = r3; v2 = r0; v3 = r1; }
+    else                { v0 = r1; v1 = r2; v2 = r3; v3 = r0; }
+    dst[li] = add_4_f16_u4(v0, v1, v2, v3);
   }
 
   if (threadIdx.x == 0) {
@@ -2565,6 +2718,7 @@ void nv2_direct_gather_hc_weights_f16(
 void nv2_moe_sum_add_reduce_scatter_f16(
     torch::Tensor down_out,
     c10::optional<torch::Tensor> shared_out_opt,
+    c10::optional<torch::Tensor> shared_gate_opt,
     torch::Tensor out_local) {
   c10::cuda::CUDAGuard guard(down_out.device());
   const uint32_t M = static_cast<uint32_t>(down_out.size(0));
@@ -2574,35 +2728,45 @@ void nv2_moe_sum_add_reduce_scatter_f16(
   const __half* shared_ptr = shared_out_opt.has_value()
                                  ? reinterpret_cast<const __half*>(shared_out_opt->data_ptr())
                                  : nullptr;
+  const __half* gate_ptr = shared_gate_opt.has_value()
+                               ? reinterpret_cast<const __half*>(shared_gate_opt->data_ptr())
+                               : nullptr;
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   nv2_moe_sum_add_reduce_scatter_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
       reinterpret_cast<const __half*>(down_out.data_ptr()),
       shared_ptr,
+      gate_ptr,
       reinterpret_cast<__half*>(out_local.data_ptr()),
       make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M, topk, H_u4);
 }
 
 void nv2_moe_unpermute_add_reduce_scatter_f16(
     torch::Tensor sorted_out,
-    torch::Tensor topk_weights,
+    c10::optional<torch::Tensor> topk_weights_opt,
     torch::Tensor inv_perm_idx,
     c10::optional<torch::Tensor> shared_out_opt,
+    c10::optional<torch::Tensor> shared_gate_opt,
     torch::Tensor out_local) {
   c10::cuda::CUDAGuard guard(sorted_out.device());
-  const uint32_t M = static_cast<uint32_t>(topk_weights.size(0));
-  const uint32_t topk = static_cast<uint32_t>(topk_weights.size(1));
+  const uint32_t M = static_cast<uint32_t>(inv_perm_idx.size(0));
+  const uint32_t topk = static_cast<uint32_t>(inv_perm_idx.size(1));
   const uint32_t H = static_cast<uint32_t>(sorted_out.size(1));
   const uint32_t H_u4 = H >> 3;
   const int32_t max_sorted_rows = static_cast<int32_t>(sorted_out.size(0));
+  const float* w_ptr = topk_weights_opt.has_value() ? topk_weights_opt->data_ptr<float>() : nullptr;
   const __half* shared_ptr = shared_out_opt.has_value()
                                  ? reinterpret_cast<const __half*>(shared_out_opt->data_ptr())
                                  : nullptr;
+  const __half* gate_ptr = shared_gate_opt.has_value()
+                               ? reinterpret_cast<const __half*>(shared_gate_opt->data_ptr())
+                               : nullptr;
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   nv2_moe_unpermute_add_reduce_scatter_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
       reinterpret_cast<const __half*>(sorted_out.data_ptr()),
-      topk_weights.data_ptr<float>(),
+      w_ptr,
       inv_perm_idx.data_ptr<int32_t>(),
       shared_ptr,
+      gate_ptr,
       reinterpret_cast<__half*>(out_local.data_ptr()),
       make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M, topk, H_u4, max_sorted_rows);
 }

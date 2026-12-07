@@ -195,6 +195,21 @@ def sm70_fp8_moe_forward(
         else:
             sel = 4
     use_decode = sel == 0 and (H % 128 == 0) and (I % 128 == 0) and top_k <= 16
+    rs_active = False
+    rs_shared = None
+    _nv2 = None
+    if M >= 256:
+        from sglang.jit_kernel import sm70_nv2_p2p as _nv2_mod
+
+        rs_active, rs_shared = _nv2_mod.pop_pending_moe_rs()
+        if rs_active and _nv2_mod.can_moe_sum_add_rs(M, H, out.dtype, x.device):
+            _nv2 = _nv2_mod
+        else:
+            rs_active = False
+            rs_shared = None
+
+    skip_reduce = False
+    inv_perm = None
     if use_decode:
         base_ctas = (I >> 5) * num_routes
         if base_ctas <= 32:
@@ -209,13 +224,30 @@ def sm70_fp8_moe_forward(
     else:
         bm = 8 if sel == 1 else (16 if sel == 2 else (32 if sel == 3 else 64))
         max_tiles = (num_routes + bm - 1) // bm + E_local
+        total_mem = torch.cuda.get_device_properties(x.device).total_memory
         if H % 128 == 0:
-            if M > 2048 and torch.cuda.get_device_properties(x.device).total_memory < 24 * 1024 * 1024 * 1024:
+            if M > 2048 and total_mem < 24 * 1024 * 1024 * 1024:
                 n_slice = max(128, (((H * 2) // max(1, top_k)) // 128) * 128)
                 n_slice = min(H, n_slice)
             else:
                 n_slice = H
-            out_f32 = torch.empty((num_routes, n_slice), dtype=torch.float16, device=x.device)
+            if rs_active and n_slice == H and os.environ.get("SGLANG_SM70_FP8_MOE_FUSE_RS", "1") != "0":
+                skip_reduce = True
+                use_sorted_rs = (
+                    os.environ.get("SGLANG_SM70_FP8_MOE_SORTED_RS", "1") != "0"
+                    and os.environ.get("SGLANG_SM70_FP8_MOE_V5", "1") != "0"
+                    and I == 128
+                    and H % 256 == 0
+                    and bm in (32, 64)
+                    and total_mem >= 24 * 1024 * 1024 * 1024
+                )
+                if use_sorted_rs:
+                    inv_perm = torch.full((M, top_k), -1, dtype=torch.int32, device=x.device)
+                    out_f32 = torch.empty((max_tiles * bm, H), dtype=torch.float16, device=x.device)
+                else:
+                    out_f32 = torch.empty((num_routes, H), dtype=torch.float16, device=x.device)
+            else:
+                out_f32 = torch.empty((num_routes, n_slice), dtype=torch.float16, device=x.device)
         else:
             out_f32 = torch.empty((M, H), dtype=torch.float32, device=x.device)
         sorted_routes = torch.empty(max_tiles * bm, dtype=torch.int32, device=x.device)
@@ -237,13 +269,19 @@ def sm70_fp8_moe_forward(
         total_tiles,
         out,
         mode,
+        skip_reduce,
+        inv_perm,
     )
-    if M >= 256:
-        from sglang.jit_kernel import sm70_nv2_p2p as _nv2
-
-        rs_active, rs_shared = _nv2.pop_pending_moe_rs()
-        if rs_active and _nv2.can_moe_sum_add_rs(M, H, out.dtype, x.device):
-            return _nv2.moe_sum_add_reduce_scatter_f16(out.unsqueeze(1), rs_shared)
+    if rs_active and _nv2 is not None:
+        if skip_reduce:
+            if inv_perm is not None:
+                return _nv2.moe_unpermute_add_reduce_scatter_f16(
+                    out_f32, None, inv_perm, rs_shared
+                )
+            return _nv2.moe_sum_add_reduce_scatter_f16(
+                out_f32.view(M, top_k, H), rs_shared
+            )
+        return _nv2.moe_sum_add_reduce_scatter_f16(out.unsqueeze(1), rs_shared)
     return out
 
 

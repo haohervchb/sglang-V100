@@ -283,6 +283,18 @@ class QwenSparseAttnBackend(AttentionBackend):
             Tuple[torch.Tensor, torch.Tensor],
         ] = {}
         self._graph_seq_lens = None
+        if self.device is not None and (
+            (isinstance(self.device, torch.device) and self.device.type == "cuda")
+            or (isinstance(self.device, str) and self.device.startswith("cuda"))
+        ):
+            try:
+                from sglang.srt.layers.elementwise.fast_topk import (
+                    ensure_fast_topk_splitk_pool,
+                )
+
+                ensure_fast_topk_splitk_pool(torch.device(self.device))
+            except Exception:
+                pass
         self._graph_token_to_batch = None
         self._graph_cu_seqlens_q = None
         self._graph_fa2_valid_counts = None

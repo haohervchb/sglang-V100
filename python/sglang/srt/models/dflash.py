@@ -1264,7 +1264,12 @@ class DFlash2DraftModel(DFlashDraftModel):
             return w8a16_linear(
                 hidden, self._sm70_w8_lm_head_u8, self._sm70_w8_lm_head_scale
             )
-        return torch.matmul(hidden, weight[:nrows].T)
+        w_slice = weight[:nrows]
+        from sglang.jit_kernel import sm70_hmma_gemm as _hmma
+
+        if _hmma.supported(hidden, w_slice):
+            return _hmma.linear(hidden, w_slice)
+        return torch.matmul(hidden, w_slice.T)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()

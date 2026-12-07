@@ -87,28 +87,52 @@ _GEMM_CONFIGS: dict[tuple[int, int], tuple[tuple[int, int, int, int, int], tuple
     # Qwen4-35B-A3B (H=2048, HC_lowrank=256, I=512, E=256) TP4 & TP2 shapes
     (256,  8192):  ((2, 1, 4, 64, 16), (2, 1, 4, 64, 16), (4, 1, 4, 64, 16)),  # HC_down
     (8192,  256):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # HC_up
-    (3088, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  4), (4, 2, 2, 64,  1)),  # GDN_qkvzba TP4
+    (2048,  256):  ((2, 1, 4, 64,  1), (2, 1, 4, 64,  1), (4, 1, 4, 64,  1)),  # Branch-HC up TP4
+    (3088, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  2)),  # GDN_qkvzba TP4
     (3072, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  4), (4, 2, 2, 64,  1)),  # GDN_qkvz TP4
-    (2048, 1024):  ((2, 1, 4, 64,  4), None,               None),               # GDN/QSA out_proj TP4 (cuBLAS wins M>16)
-    (2560, 2048):  ((2, 2, 2, 64,  4), (4, 2, 2, 64,  4), None),               # QSA qkv_proj TP4 (cuBLAS wins M>32)
+    (2048, 1024):  ((2, 1, 4, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  1)),  # GDN/QSA out_proj TP4
+    (2560, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  2)),  # QSA qkv_proj TP4
     (640,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # QSA idx_qk
-    (256,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), None),               # MoE router / Shared gate_up (cuBLAS wins M>32)
-    (264,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # Branch-HC down+gate
-    (2048, 2048):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  4)),  # MTP fc / dense 2048
+    (256,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (2, 1, 4, 64,  8)),  # MoE router / Branch-HC down
+    (264,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (2, 1, 4, 64,  8)),  # Branch-HC down+gate
+    (2048, 2048):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 1, 4, 64,  2)),  # MTP fc / dense 2048
     (6144, 2048):  ((2, 2, 2, 64,  2), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # GDN_qkvz TP2
     (5120, 2048):  ((2, 2, 2, 64,  2), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # QSA_qkv TP2
     (1024, 2048):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  4)),  # Shared gate_up EP4
     (2048,  512):  ((2, 1, 4, 64,  2), (2, 2, 2, 64,  2), (4, 2, 2, 64,  2)),  # Shared down EP4
     # Fused MoE Router+Shared gate_up, PLE key_proj, and DFlash2 draft shapes (benchmarked on V100)
-    (512,  2048):  ((2, 1, 4, 64,  8), None,               None),               # Fused router+shared (cuBLAS wins M>16)
-    (768,  2048):  ((2, 1, 4, 64,  4), (2, 1, 4, 64,  4), None),               # DFlash qkv_proj (cuBLAS wins M>32)
-    (2048, 1536):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  2)),  # DFlash down_proj (2.80x-2.93x)
+    (512,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # Fused router+shared
+    (768,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), None),               # DFlash qkv_proj (cuBLAS ties M>32)
+    (2048, 1536):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 1, 4, 64,  2)),  # DFlash down_proj (2.80x-2.93x)
     (2048,10240):  ((2, 1, 4, 64,  8), None,               None),               # DFlash fc (cuBLAS wins M>16)
     (8192, 2048):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # PLE key_proj (2.12x-3.08x)
 }
 
+# L2-cold CUDA-graphed configs for M in [65, 128] (e.g. BS=16 with DFlash block=8)
+# where SM70 cuBLASLt still falls back to slow cutlass_70_wmma_s161616.
+_GEMM_CONFIGS_M128: dict[tuple[int, int], tuple[int, int, int, int, int]] = {
+    (2048,  256): (4, 2, 2, 64, 1),  # Branch-HC up TP4
+    (2048, 1024): (4, 2, 2, 64, 1),  # GDN/QSA out_proj TP4 (1.37x)
+    (2048, 1536): (4, 1, 4, 64, 1),  # DFlash down_proj (1.21x)
+    (2560, 2048): (4, 2, 2, 64, 1),  # QSA qkv_proj TP4
+    (3088, 2048): (4, 2, 2, 64, 1),  # GDN qkvzba TP4 (1.12x + fused split)
+    (640,  2048): (4, 1, 4, 64, 4),  # QSA idx_qk
+}
+
 
 def _select_cfg(m: int, n: int, k: int) -> Optional[tuple[int, int, int, int, int]]:
+    if m > 64:
+        if m <= 128:
+            return _GEMM_CONFIGS_M128.get((n, k))
+        return None
+    if k == 2048 and n >= 32768 and (n & 31) == 0:
+        # Lossless FP16 lm_head TP4 shard (e.g. 62080x2048): MB=8 (M_TILE=64) reads
+        # the 254 MB weight matrix once at M=33..64 (423-430us vs 671-677us cuBLAS!).
+        if m <= 16:
+            return (2, 2, 2, 64, 1)
+        if m > 32:
+            return (8, 2, 2, 64, 1)
+        return None
     entry = _GEMM_CONFIGS.get((n, k))
     if entry is None:
         return None
@@ -116,9 +140,7 @@ def _select_cfg(m: int, n: int, k: int) -> Optional[tuple[int, int, int, int, in
         return entry[0]
     if m <= 32:
         return entry[1]
-    if m <= 64:
-        return entry[2]
-    return None
+    return entry[2]
 
 
 def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
@@ -130,7 +152,7 @@ def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
         and weight.dtype == torch.float16
         and x.ndim == 2
         and weight.ndim == 2
-        and 5 <= x.shape[0] <= 64
+        and 5 <= x.shape[0] <= 128
         and x.shape[1] == weight.shape[1]
         and x.is_contiguous()
         and weight.is_contiguous()
@@ -282,8 +304,9 @@ def gdn_qkvzba_supported(x: torch.Tensor, merged_w: torch.Tensor) -> bool:
         and x.dtype == torch.float16
         and merged_w.dtype == torch.float16
         and x.ndim == 2
-        and 5 <= x.shape[0] <= 64
+        and 5 <= x.shape[0] <= 128
         and x.shape[1] == layout[0]
+        and _select_cfg(x.shape[0], merged_w.shape[0], merged_w.shape[1]) is not None
         and x.is_contiguous()
         and merged_w.is_contiguous()
         and x.data_ptr() % 16 == 0

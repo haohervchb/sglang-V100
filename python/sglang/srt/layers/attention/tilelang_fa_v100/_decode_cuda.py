@@ -463,3 +463,29 @@ def sm70_cuda_dflash_sliding_verify(
             out,
         )
     return out
+
+
+def sm70_cuda_qsa_mqa_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    score_scale: float,
+) -> torch.Tensor | None:
+    """Native Volta hmma.884 QSA indexer MQA prefill (H=4, D=128, FP16)."""
+    if os.environ.get("SGLANG_SM70_QSA_MQA_PREFILL_HMMA", "1") == "0":
+        return None
+    ext = _load_sm70_cuda_decode_ops()
+    if ext is None or not hasattr(ext, "sm70_qsa_mqa_prefill"):
+        return None
+    rows, keys = int(q.shape[0]), int(k.shape[0])
+    logits = torch.empty((rows, keys), dtype=torch.float32, device=q.device)
+    if rows == 0 or keys == 0:
+        return logits
+    q_c = q if (q.dtype == torch.float16 and q.is_contiguous()) else q.to(torch.float16).contiguous()
+    k2 = k[:, 0] if k.ndim == 3 else k
+    k_c = k2 if (k2.dtype == torch.float16 and k2.is_contiguous()) else k2.to(torch.float16).contiguous()
+    s_c = row_starts if (row_starts.device == q.device and row_starts.dtype == torch.int32 and row_starts.is_contiguous()) else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+    e_c = row_ends if (row_ends.device == q.device and row_ends.dtype == torch.int32 and row_ends.is_contiguous()) else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+    ext.sm70_qsa_mqa_prefill(q_c, k_c, s_c, e_c, logits, float(score_scale))
+    return logits

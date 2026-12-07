@@ -137,18 +137,14 @@ _WORKSPACES_G12 = {}
 def _grouped_qsa_prefill_g12(
     q, k, v, table, req, indices, lens, scale, page_size, hmma_ext, host_kv_cache=None
 ):
-    pad = (-q.shape[0]) % 12
-    if pad:
-        q = torch.cat([q[:1].expand(pad, -1, -1), q]).contiguous()
-        indices = torch.cat([indices[:1].expand(pad, -1), indices]).contiguous()
     rows = q.shape[0]
-    groups = rows // 12
+    groups = (rows + 11) // 12
     pages = triton.cdiv(table.shape[1], page_size)
     key = (q.device.index, torch.cuda.current_stream(q.device).cuda_stream, pages)
     cap = _WORKSPACES_G12.get(key)
     if cap is None or cap["rows"] < rows:
         cap_rows = rows if cap is None else max(rows, cap["rows"])
-        cap_groups = cap_rows // 12
+        cap_groups = (cap_rows + 11) // 12
         cap = dict(
             rows=cap_rows,
             blocks=torch.empty((1, pages), dtype=torch.int32, device=q.device),
@@ -286,7 +282,7 @@ def _grouped_qsa_prefill_g12(
     logger.info_once(
         "SM70 QSA grouped-12 Page4 prefill active (2 CTAs/SM, fused GPU hash planner)."
     )
-    return output[pad:] if pad else output
+    return output
 
 
 def grouped_qsa_prefill(
