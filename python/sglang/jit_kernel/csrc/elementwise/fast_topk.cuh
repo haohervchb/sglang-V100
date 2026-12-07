@@ -764,11 +764,227 @@ __global__ __launch_bounds__(kSplitThreads, 3) void fast_topk_splitk_collect_ker
       s_buf1);
 }
 
+
+struct FastTopKF16Params {
+  const __half* __restrict__ input;        // [B, input_stride]
+  const int32_t* __restrict__ row_starts;  // [B] or nullptr
+  int32_t* __restrict__ indices;           // [B, kTopK]
+  const int32_t* __restrict__ lengths;     // [B]
+  int64_t input_stride;
+};
+
+SGL_DEVICE uint32_t half_bits_to_key16(uint16_t bits) {
+  return (bits & 0x8000u) ? static_cast<uint32_t>(static_cast<uint16_t>(~bits))
+                          : static_cast<uint32_t>(static_cast<uint16_t>(bits | 0x8000u));
+}
+
+template <int BLOCK_SIZE>
+SGL_DEVICE void hist8_range_h8(
+    const __half* __restrict__ base,
+    int range_begin,
+    int range_end,
+    int* __restrict__ s_h8,
+    int* __restrict__ s_hist,
+    int tx) {
+  const int copy = tx & (kHistCopies - 1);
+  int* const my_h8 = s_h8 + copy * kRadix8;
+
+  const uintptr_t ptr_addr = reinterpret_cast<uintptr_t>(base + range_begin);
+  const int misalign_elems = static_cast<int>((ptr_addr & 15u) >> 1);
+  const int head_end = min(range_end, range_begin + ((8 - misalign_elems) & 7));
+  for (int i = range_begin + tx; i < head_end; i += BLOCK_SIZE) {
+    const uint16_t bits = __half_as_ushort(__ldg(base + i));
+    atomicAdd(my_h8 + (half_bits_to_key16(bits) >> 8), 1);
+  }
+
+  const int vec_start = head_end;
+  const int vec_count = max(0, (range_end - vec_start) >> 3);
+  if (vec_count > 0) {
+    const uint4* u4_ptr = reinterpret_cast<const uint4*>(base + vec_start);
+    for (int vi = tx; vi < vec_count; vi += BLOCK_SIZE) {
+      const uint4 v = __ldg(u4_ptr + vi);
+      const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        atomicAdd(my_h8 + (half_bits_to_key16(static_cast<uint16_t>(words[w] & 0xFFFFu)) >> 8), 1);
+        atomicAdd(my_h8 + (half_bits_to_key16(static_cast<uint16_t>(words[w] >> 16)) >> 8), 1);
+      }
+    }
+  }
+
+  const int tail_start = vec_start + (vec_count << 3);
+  for (int i = tail_start + tx; i < range_end; i += BLOCK_SIZE) {
+    const uint16_t bits = __half_as_ushort(__ldg(base + i));
+    atomicAdd(my_h8 + (half_bits_to_key16(bits) >> 8), 1);
+  }
+  __syncthreads();
+
+  if (tx < kRadix8) {
+    int sum = 0;
+#pragma unroll
+    for (int c = 0; c < kHistCopies; ++c) {
+      sum += s_h8[c * kRadix8 + tx];
+    }
+    s_hist[tx] = sum;
+  }
+  __syncthreads();
+}
+
+template <int kTopK, bool kUsePDL>
+__global__ __launch_bounds__(kSingleThreads, 2) void fast_topk_f16_kernel(
+    const FastTopKF16Params __grid_constant__ params) {
+  device::PDLWaitPrimary<kUsePDL>();
+
+  const uint64_t bid = static_cast<uint64_t>(blockIdx.x);
+  const int row_start = params.row_starts == nullptr ? 0 : params.row_starts[bid];
+  const int length = params.lengths[bid];
+  int32_t* const indice = params.indices + bid * kTopK;
+  const __half* const base = params.input + bid * params.input_stride + row_start;
+
+  if (length <= kTopK) {
+    naive_topk<kTopK, kSingleThreads>(indice, length);
+    device::PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+
+  extern __shared__ char raw_smem[];
+  auto& sm = *reinterpret_cast<SingleCtaSmem*>(raw_smem);
+  __shared__ int s_thresh8;
+  __shared__ int s_thresh_lo;
+  __shared__ int s_out_cnt;
+  __shared__ int s_cand_cnt;
+  __shared__ int s_tie_cnt;
+
+  const int tx = threadIdx.x;
+  for (int i = tx; i < static_cast<int>(kHistCopies * kRadix8); i += kSingleThreads) {
+    sm.u.h8[i] = 0;
+  }
+  if (tx == 0) {
+    s_out_cnt = 0;
+    s_cand_cnt = 0;
+    s_tie_cnt = 0;
+  }
+  __syncthreads();
+
+  // Pass 1: 8-way bank-replicated coarse 8-bit histogram over uint4 (8 FP16s/load!)
+  hist8_range_h8<kSingleThreads>(base, 0, length, sm.u.h8, sm.hist, tx);
+  suffix_sum_256<kSingleThreads>(sm.hist, sm.warp_sums, tx);
+  find_threshold_256<kSingleThreads>(sm.hist, kTopK, &s_thresh8, tx);
+
+  const uint32_t thresh8 = static_cast<uint32_t>(s_thresh8);
+  const int above1 = sm.hist[thresh8 + 1];
+  const int remain1 = kTopK - above1;
+  const bool take_all1 = (sm.hist[thresh8] == kTopK);
+  __syncthreads();
+  if (tx < kRadix8) sm.hist[tx] = 0;
+  __syncthreads();
+
+  // Pass 2: Collect > thresh8 directly + simultaneously build lower-8-bit histogram & SMEM cand list!
+  auto handle_one = [&](int idx, uint16_t bits, bool ok) __attribute__((always_inline)) {
+    const uint32_t key16 = ok ? half_bits_to_key16(bits) : 0u;
+    const uint32_t hi = key16 >> 8;
+    const bool emit_now = ok && (take_all1 ? (hi >= thresh8) : (hi > thresh8));
+    warp_emit_idx<kSingleThreads>(indice, &s_out_cnt, idx, emit_now);
+    const bool is_eq = ok && (!take_all1) && (hi == thresh8);
+    if (is_eq) {
+      const uint32_t lo = key16 & 0xFFu;
+      atomicAdd(sm.hist + lo, 1);
+      const int pos = atomicAdd(&s_cand_cnt, 1);
+      if (pos < kSingleSmemCands && idx < (1 << 24)) {
+        sm.cands[pos] = static_cast<int32_t>((lo << 24) | static_cast<uint32_t>(idx));
+      }
+    }
+  };
+
+  const uintptr_t ptr_addr = reinterpret_cast<uintptr_t>(base);
+  const int misalign_elems = static_cast<int>((ptr_addr & 15u) >> 1);
+  const int head_end = min(length, (8 - misalign_elems) & 7);
+  const int head_iters = (head_end + kSingleThreads - 1) / kSingleThreads;
+  for (int it = 0; it < head_iters; ++it) {
+    const int i = it * kSingleThreads + tx;
+    const bool ok = (i < head_end);
+    handle_one(i, ok ? __half_as_ushort(__ldg(base + i)) : 0u, ok);
+  }
+
+  const int vec_start = head_end;
+  const int vec_count = max(0, (length - vec_start) >> 3);
+  const int vec_iters = (vec_count + kSingleThreads - 1) / kSingleThreads;
+  const uint4* u4_ptr = reinterpret_cast<const uint4*>(base + vec_start);
+  for (int it = 0; it < vec_iters; ++it) {
+    const int vi = it * kSingleThreads + tx;
+    const bool ok = (vi < vec_count);
+    const uint4 v = ok ? __ldg(u4_ptr + vi) : make_uint4(0u, 0u, 0u, 0u);
+    const int base_idx = vec_start + (vi << 3);
+    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      handle_one(base_idx + w * 2,     static_cast<uint16_t>(words[w] & 0xFFFFu), ok);
+      handle_one(base_idx + w * 2 + 1, static_cast<uint16_t>(words[w] >> 16),     ok);
+    }
+  }
+
+  const int tail_start = vec_start + (vec_count << 3);
+  const int tail_len = length - tail_start;
+  const int tail_iters = (tail_len + kSingleThreads - 1) / kSingleThreads;
+  for (int it = 0; it < tail_iters; ++it) {
+    const int i = tail_start + it * kSingleThreads + tx;
+    const bool ok = (i < length);
+    handle_one(i, ok ? __half_as_ushort(__ldg(base + i)) : 0u, ok);
+  }
+  __syncthreads();
+
+  // Pass 3: Exact 16-bit refinement (ZERO HBM read when s_cand_cnt <= kSingleSmemCands!)
+  if (!take_all1) {
+    suffix_sum_256<kSingleThreads>(sm.hist, sm.warp_sums, tx);
+    find_threshold_256<kSingleThreads>(sm.hist, remain1, &s_thresh_lo, tx);
+    const uint32_t thresh_lo = static_cast<uint32_t>(s_thresh_lo);
+    const int above_lo = sm.hist[thresh_lo + 1];
+    const int tie_need = remain1 - above_lo;
+    const int tie_base = s_out_cnt + above_lo;
+    __syncthreads();
+
+    const int cand_cnt = s_cand_cnt;
+    if (cand_cnt <= kSingleSmemCands && length <= (1 << 24)) {
+      const int c_iters = (cand_cnt + kSingleThreads - 1) / kSingleThreads;
+      for (int it = 0; it < c_iters; ++it) {
+        const int ci = it * kSingleThreads + tx;
+        const bool ok = (ci < cand_cnt);
+        const uint32_t packed = ok ? static_cast<uint32_t>(sm.cands[ci]) : 0u;
+        const uint32_t lo = packed >> 24;
+        const int idx = static_cast<int>(packed & 0xFFFFFFu);
+        warp_emit_idx<kSingleThreads>(indice, &s_out_cnt, idx, ok && (lo > thresh_lo));
+        if (ok && (lo == thresh_lo)) {
+          const int tp = atomicAdd(&s_tie_cnt, 1);
+          if (tp < tie_need && (tie_base + tp) < kTopK) indice[tie_base + tp] = idx;
+        }
+      }
+    } else {
+      // Exact fallback for >4096 ties in thresh8 bucket
+      const int f_iters = (length + kSingleThreads - 1) / kSingleThreads;
+      for (int it = 0; it < f_iters; ++it) {
+        const int i = it * kSingleThreads + tx;
+        const bool ok = (i < length);
+        const uint32_t key16 = ok ? half_bits_to_key16(__half_as_ushort(__ldg(base + i))) : 0u;
+        const bool is_eq = ok && ((key16 >> 8) == thresh8);
+        const uint32_t lo = key16 & 0xFFu;
+        warp_emit_idx<kSingleThreads>(indice, &s_out_cnt, i, is_eq && (lo > thresh_lo));
+        if (is_eq && (lo == thresh_lo)) {
+          const int tp = atomicAdd(&s_tie_cnt, 1);
+          if (tp < tie_need && (tie_base + tp) < kTopK) indice[tie_base + tp] = i;
+        }
+      }
+    }
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
 }  // namespace fast_topk_detail
 
 template <int kTopK, bool kUsePDL>
 struct FastTopKKernel {
   static constexpr auto kernel = fast_topk_detail::fast_topk_kernel<kTopK, kUsePDL>;
+  static constexpr auto kernel_f16 = fast_topk_detail::fast_topk_f16_kernel<kTopK, kUsePDL>;
   static constexpr auto splitk_hist = fast_topk_detail::fast_topk_splitk_hist_kernel<kTopK>;
   static constexpr auto splitk_collect = fast_topk_detail::fast_topk_splitk_collect_kernel<kTopK>;
 
@@ -818,6 +1034,55 @@ struct FastTopKKernel {
         device.unwrap(),
         sizeof(fast_topk_detail::SingleCtaSmem))
         .enable_pdl(kUsePDL)(kernel, params);
+  }
+
+
+  static void
+  run_f16(const tvm::ffi::TensorView score,
+          const tvm::ffi::TensorView row_starts,
+          const tvm::ffi::TensorView indices,
+          const tvm::ffi::TensorView lengths) {
+    using namespace host;
+    auto B = SymbolicSize{"batch"};
+    auto L = SymbolicSize{"length"};
+    auto S = SymbolicSize{"input_stride"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({B, L})
+        .with_strides({S, 1})
+        .with_dtype<fp16_t>()
+        .with_device(device)
+        .verify(score);
+    TensorMatcher({B})
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(row_starts);
+    TensorMatcher({B, kTopK})
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(indices);
+    TensorMatcher({B})
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(lengths);
+
+    const auto params = fast_topk_detail::FastTopKF16Params{
+        .input = static_cast<const __half*>(score.data_ptr()),
+        .row_starts = static_cast<const int32_t*>(row_starts.data_ptr()),
+        .indices = static_cast<int32_t*>(indices.data_ptr()),
+        .lengths = static_cast<const int32_t*>(lengths.data_ptr()),
+        .input_stride = S.unwrap(),
+    };
+
+    const auto num_rows = static_cast<uint32_t>(B.unwrap());
+    if (num_rows == 0) return;
+    LaunchKernel(
+        num_rows,
+        fast_topk_detail::kSingleThreads,
+        device.unwrap(),
+        sizeof(fast_topk_detail::SingleCtaSmem))
+        .enable_pdl(kUsePDL)(kernel_f16, params);
   }
 
   static void

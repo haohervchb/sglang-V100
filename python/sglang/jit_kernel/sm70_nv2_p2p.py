@@ -703,6 +703,36 @@ def hc_sig_mul_mean_all_gather_f16(
     return out
 
 
+def hc_sig_mul_mean_all_gather_gate_f16(
+    up: torch.Tensor,
+    x: torch.Tensor,
+    inject_weight: torch.Tensor,
+    hidden_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty(
+        (up.shape[0] * 4, hidden_size), dtype=torch.float16, device=up.device
+    )
+    gate_out = torch.empty((up.shape[0], 4), dtype=torch.float16, device=up.device)
+    _EXT.nv2_hc_sig_mul_mean_push_ag_gate_f16(up, x, inject_weight, out, gate_out)
+    return out, gate_out
+
+
+def hc_combine_norm_precomputed_gate_f16(
+    y: torch.Tensor,
+    residual: torch.Tensor,
+    gate_buf: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = _EXT if _EXT is not None else _load_ext()
+    out = torch.empty_like(residual)
+    normed = torch.empty_like(residual)
+    ext.hc_combine_norm_precomputed_gate_f16(
+        y, residual, gate_buf, gamma, out, normed, float(eps)
+    )
+    return out, normed
+
+
 def can_hc_combine_norm_large_m(
     y: torch.Tensor,
     residual: torch.Tensor,

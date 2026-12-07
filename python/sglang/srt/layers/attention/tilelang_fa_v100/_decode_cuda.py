@@ -479,7 +479,16 @@ def sm70_cuda_qsa_mqa_prefill(
     if ext is None or not hasattr(ext, "sm70_qsa_mqa_prefill"):
         return None
     rows, keys = int(q.shape[0]), int(k.shape[0])
-    logits = torch.empty((rows, keys), dtype=torch.float32, device=q.device)
+    use_f16 = (
+        os.environ.get("SGLANG_SM70_QSA_MQA_PREFILL_FP16", "1") != "0"
+        and rows >= 64
+        and keys >= 4096
+    )
+    logits = torch.empty(
+        (rows, keys),
+        dtype=torch.float16 if use_f16 else torch.float32,
+        device=q.device,
+    )
     if rows == 0 or keys == 0:
         return logits
     q_c = q if (q.dtype == torch.float16 and q.is_contiguous()) else q.to(torch.float16).contiguous()
@@ -489,3 +498,29 @@ def sm70_cuda_qsa_mqa_prefill(
     e_c = row_ends if (row_ends.device == q.device and row_ends.dtype == torch.int32 and row_ends.is_contiguous()) else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
     ext.sm70_qsa_mqa_prefill(q_c, k_c, s_c, e_c, logits, float(score_scale))
     return logits
+
+
+def write_dflash_kv_stacked_prefix_valid(
+    cache_k: torch.Tensor,
+    cache_v: torch.Tensor,
+    k_ptrs: torch.Tensor,
+    v_ptrs: torch.Tensor,
+    loc_2d: torch.Tensor,
+    commit_lens: torch.Tensor,
+    dst_row_stride: int,
+    store_e5m2: bool,
+) -> bool:
+    ext = _load_sm70_cuda_decode_ops()
+    if ext is None or not hasattr(ext, "sm70_write_dflash_kv_stacked_prefix_valid"):
+        return False
+    ext.sm70_write_dflash_kv_stacked_prefix_valid(
+        cache_k,
+        cache_v,
+        k_ptrs,
+        v_ptrs,
+        loc_2d,
+        commit_lens,
+        int(dst_row_stride),
+        bool(store_e5m2),
+    )
+    return True

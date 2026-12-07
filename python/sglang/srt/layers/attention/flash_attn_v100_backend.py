@@ -334,6 +334,17 @@ class FlashAttnV100Backend(AttentionBackend):
     def _uses_native_linear_verify(self, forward_mode) -> bool:
         if not forward_mode.is_target_verify():
             return False
+        cached = getattr(self, "_native_linear_verify_cached", None)
+        if cached is not None:
+            return cached
+        res = self._compute_uses_native_linear_verify(forward_mode)
+        if getattr(self.model_runner, "model", None) is not None:
+            self._native_linear_verify_cached = res
+        return res
+
+    def _compute_uses_native_linear_verify(self, forward_mode) -> bool:
+        if not forward_mode.is_target_verify():
+            return False
         if self.model_runner.is_draft_worker:
             # FP8 sliding-window verify still uses Triton: the grouped
             # TileLang byte-decoding verifier currently represents full-prefix
@@ -792,6 +803,20 @@ class FlashAttnV100Backend(AttentionBackend):
         self._cg_prefix_kv_lens[:bs].zero_()
 
     def _uses_fast_dflash_sliding_verify(self, draft_token_num: int) -> bool:
+        cache = getattr(self, "_fast_dflash_sliding_verify_cache", None)
+        if cache is None:
+            cache = {}
+            self._fast_dflash_sliding_verify_cache = cache
+        cached = cache.get(draft_token_num)
+        if cached is not None:
+            return cached
+        res = self._compute_uses_fast_dflash_sliding_verify(draft_token_num)
+        # Only cache once model is attached (avoid caching False during early __init__)
+        if getattr(self.model_runner, "model", None) is not None:
+            cache[draft_token_num] = res
+        return res
+
+    def _compute_uses_fast_dflash_sliding_verify(self, draft_token_num: int) -> bool:
         if (
             not self.model_runner.is_draft_worker
             or self._uses_sm70_e4m3_kv

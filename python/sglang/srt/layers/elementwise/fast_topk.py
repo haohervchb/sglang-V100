@@ -88,6 +88,7 @@ def _jit_fast_topk_module(topk: int) -> Module:
         cuda_files=["elementwise/fast_topk.cuh"],
         cuda_wrappers=[
             ("fast_topk", f"sglang::FastTopKKernel<{args}>::run"),
+            ("fast_topk_f16", f"sglang::FastTopKKernel<{args}>::run_f16"),
             ("fast_topk_splitk", f"sglang::FastTopKKernel<{args}>::run_splitk"),
         ],
     )
@@ -115,6 +116,10 @@ def fast_topk(
         return indices
 
     module = _jit_fast_topk_module(topk)
+
+    if score.dtype == torch.float16:
+        module.fast_topk_f16(score, row_starts, indices, lengths)
+        return indices
 
     # Multi-CTA Split-K path for small-batch long-context decode (saturates all 80 SMs).
     if (

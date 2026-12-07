@@ -481,7 +481,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             projected_states_ba, _ = self.in_proj_ba(hidden_states)
         return projected_states_qkvz, projected_states_ba
 
-    def _prepare_input_projections(self, hidden_states: torch.Tensor):
+    def _prepare_input_projections(self, hidden_states: torch.Tensor, allow_strided: bool = False):
         from sglang.jit_kernel.sm70_qwen_fusions import qkvzba, qkvzba_supported
 
         qkv_weight, ba_weight = self._sm70_input_proj_weights()
@@ -498,6 +498,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # Write the QKV, Z, B and A layouts directly without intermediate copies.
             return qkvzba(hidden_states, qkv_weight, ba_weight)
 
+        if getattr(self, "_sm70_is_v100", None) is None and hidden_states.is_cuda:
+            self._sm70_is_v100 = torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
         if (
             _gdn_geom in ((512, 1536, 12, 128, 128), (512, 1024, 8, 128, 128))
             and qkv_weight is not None
@@ -513,7 +515,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 or (qkv_weight.shape == (3072, 2048) and ba_weight.shape == (16, 2048))
             )
             and os.environ.get("SGLANG_SM70_MERGE_GDN_QKVZBA", "1") == "1"
-            and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
+            and getattr(self, '_sm70_is_v100', None) is not False
         ):
             n_qkvz = qkv_weight.shape[0]
             merged_w = getattr(self, "_sm70_merged_qkvzba_w", None)
@@ -532,6 +534,32 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if gdn_qkvzba_supported(hidden_states, merged_w):
                 return gdn_qkvzba(hidden_states, merged_w)
             merged_out = torch.nn.functional.linear(hidden_states, merged_w)
+            # Zero-copy strided views for SM70 prefill (eliminates 3.04 GB split_gdn_qkvzba copy!):
+            # causal_conv1d_fn (Triton), sm70 prepare_packed, and sm70 rmsnorm_gated_strided all
+            # consume arbitrary row-stride merged_out slices directly!
+            if (
+                allow_strided
+                and os.environ.get("SGLANG_SM70_ZERO_COPY_GDN_SPLIT", "1") != "0"
+                and merged_out.ndim == 2
+                and merged_out.dtype == torch.float16
+                and merged_out.is_contiguous()
+                and merged_out.shape[0] > 128
+                and self.head_v_dim == 128
+                and (merged_out.shape[1] % 4) == 0
+            ):
+                k_tp = self.key_dim // self.attn_tp_size
+                v_tp = self.value_dim // self.attn_tp_size
+                nv_tp = self.num_v_heads // self.attn_tp_size
+                qkv_dim_t = 2 * k_tp + v_tp
+                z_end = qkv_dim_t + v_tp
+                if merged_out.shape[1] == z_end + 2 * nv_tp:
+                    mixed_qkv = merged_out[:, :qkv_dim_t]
+                    z = merged_out[:, qkv_dim_t:z_end].view(
+                        merged_out.shape[0], nv_tp, self.head_v_dim
+                    )
+                    b = merged_out[:, z_end : z_end + nv_tp]
+                    a = merged_out[:, z_end + nv_tp :]
+                    return mixed_qkv, z, b, a
             return split_gdn_qkvzba(merged_out)
 
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
@@ -607,7 +635,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
-        mixed_qkv, z, b, a = self._prepare_input_projections(hidden_states)
+        _allow_strided = (
+            forward_batch is not None
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+        )
+        mixed_qkv, z, b, a = self._prepare_input_projections(
+            hidden_states, allow_strided=_allow_strided
+        )
 
         core_attn_out = self.attn(
             forward_batch,
@@ -617,19 +652,42 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         z_shape_og = z.shape
-        # reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
+        _used_strided_norm = False
+        _x_norm = (
+            core_attn_out.squeeze(0)
+            if (core_attn_out.ndim == 4 and core_attn_out.shape[0] == 1)
+            else core_attn_out
+        )
+        if (
+            z.ndim == 3
+            and _x_norm.ndim == 3
+            and _x_norm.shape == z.shape
+            and self.norm.bias is None
+            and getattr(self.norm, "norm_before_gate", True)
+            and getattr(self.norm, "group_size", None) is None
+        ):
+            from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
 
-        # Add padding for DP-Attn
-        if core_attn_out.shape != z.shape:
-            core_attn_out_pad = torch.zeros_like(z)
-            core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
-            core_attn_out = core_attn_out_pad
+            if _sm70_gdn.can_rmsnorm_gated_strided(_x_norm, z, self.norm.weight):
+                core_attn_out = _sm70_gdn.rmsnorm_gated_strided(
+                    _x_norm, z, self.norm.weight, eps=self.norm.eps
+                )
+                core_attn_out = core_attn_out.reshape(*z_shape_og[:-2], -1)
+                _used_strided_norm = True
+        if not _used_strided_norm:
+            # reshape input data into 2D tensor
+            core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+            z = z.reshape(-1, z.shape[-1])
 
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(z_shape_og)
-        core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
+            # Add padding for DP-Attn
+            if core_attn_out.shape != z.shape:
+                core_attn_out_pad = torch.zeros_like(z)
+                core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
+                core_attn_out = core_attn_out_pad
+
+            core_attn_out = self.norm(core_attn_out, z)
+            core_attn_out = core_attn_out.reshape(z_shape_og)
+            core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
 
         output, _ = self.out_proj(core_attn_out)
         return output

@@ -26,6 +26,7 @@ _COUNTERS_INTS = 4096
 _WORKSPACE_POOL: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
 _STREAM_SLOTS: dict[tuple[int, int], int] = {}
 _NEXT_SLOT: dict[int, int] = {}
+_SM70_DEV_CACHE: dict[int, bool] = {}
 
 
 def _ensure_pool(device: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]]:
@@ -89,7 +90,7 @@ _GEMM_CONFIGS: dict[tuple[int, int], tuple[tuple[int, int, int, int, int], tuple
     (8192,  256):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # HC_up
     (2048,  256):  ((2, 1, 4, 64,  1), (2, 1, 4, 64,  1), (4, 1, 4, 64,  1)),  # Branch-HC up TP4
     (3088, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  2)),  # GDN_qkvzba TP4
-    (3072, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  4), (4, 2, 2, 64,  1)),  # GDN_qkvz TP4
+    (3072, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  4), (4, 1, 4, 64,  2)),  # GDN_qkvz / DFlash gate_up TP4
     (2048, 1024):  ((2, 1, 4, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  1)),  # GDN/QSA out_proj TP4
     (2560, 2048):  ((2, 2, 2, 64,  4), (4, 1, 4, 64,  2), (4, 1, 4, 64,  2)),  # QSA qkv_proj TP4
     (640,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # QSA idx_qk
@@ -163,7 +164,12 @@ def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
         return False
     if _select_cfg(x.shape[0], weight.shape[0], weight.shape[1]) is None:
         return False
-    return torch.cuda.get_device_capability(x.device) == (7, 0)
+    dev_idx = x.device.index if x.device.index is not None else 0
+    is_sm70 = _SM70_DEV_CACHE.get(dev_idx)
+    if is_sm70 is None:
+        is_sm70 = torch.cuda.get_device_capability(x.device) == (7, 0)
+        _SM70_DEV_CACHE[dev_idx] = is_sm70
+    return is_sm70
 
 
 @cache_once

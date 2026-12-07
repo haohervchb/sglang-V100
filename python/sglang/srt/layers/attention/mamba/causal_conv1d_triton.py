@@ -442,7 +442,10 @@ def causal_conv1d_fn(
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
-    out = torch.empty_like(x)
+    if x.ndim == 2 and x.stride(0) == 1 and x.stride(1) > x.shape[0]:
+        out = torch.empty((x.shape[1], x.shape[0]), dtype=x.dtype, device=x.device).transpose(0, 1)
+    else:
+        out = torch.empty_like(x)
 
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape

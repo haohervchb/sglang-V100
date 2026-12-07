@@ -1256,7 +1256,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             self._sm70_w8_lm_head_u8 is not None
             and self._sm70_w8_lm_head_u8.shape[0] == nrows
             and hidden.ndim == 2
-            and 1 <= hidden.shape[0] <= 28
+            and 1 <= hidden.shape[0] <= 64
             and hidden.dtype == torch.float16
         ):
             from sglang.jit_kernel.sm70_w8a16_dense import w8a16_linear

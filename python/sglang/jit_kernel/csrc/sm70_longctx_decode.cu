@@ -3462,13 +3462,14 @@ struct alignas(256) SmemQsaMqaPrefillQ64 {
 };
 static_assert(sizeof(SmemQsaMqaPrefillQ64) == 81920, "SmemQsaMqaPrefillQ64 must fit Volta 96 KB SMEM");
 
+template <bool LOGITS_F16 = false>
 __global__ void __launch_bounds__(512, 1)
 qsa_mqa_prefill_hmma_q64_kernel(
     const __half* __restrict__ q,
     const __half* __restrict__ k,
     const int* __restrict__ row_starts,
     const int* __restrict__ row_ends,
-    float* __restrict__ logits,
+    void* __restrict__ logits_raw,
     const int rows,
     const int keys,
     const float inv_scale,
@@ -3530,13 +3531,30 @@ qsa_mqa_prefill_hmma_q64_kernel(
       for (int it = 0; it < 4; ++it) {
         const int qr = q_base + r_loc + it * 16;
         if (qr < rows) {
-          float* out_row = logits + static_cast<int64_t>(qr) * keys + col;
-          if (aligned4 && col + 4 <= keys) {
-            *reinterpret_cast<float4*>(out_row) = make_float4(neg_inf, neg_inf, neg_inf, neg_inf);
-          } else {
+          if constexpr (LOGITS_F16) {
+            __half* out_h = reinterpret_cast<__half*>(logits_raw) + static_cast<int64_t>(qr) * keys + col;
+            const __half nh = __float2half_rn(neg_inf);
+            if (aligned4 && col + 4 <= keys) {
+              uint2 h4;
+              __half2* hp = reinterpret_cast<__half2*>(&h4);
+              hp[0] = __halves2half2(nh, nh);
+              hp[1] = __halves2half2(nh, nh);
+              *reinterpret_cast<uint2*>(out_h) = h4;
+            } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-              if (col + j < keys) out_row[j] = neg_inf;
+              for (int j = 0; j < 4; ++j) {
+                if (col + j < keys) out_h[j] = nh;
+              }
+            }
+          } else {
+            float* out_row = reinterpret_cast<float*>(logits_raw) + static_cast<int64_t>(qr) * keys + col;
+            if (aligned4 && col + 4 <= keys) {
+              *reinterpret_cast<float4*>(out_row) = make_float4(neg_inf, neg_inf, neg_inf, neg_inf);
+            } else {
+#pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                if (col + j < keys) out_row[j] = neg_inf;
+              }
             }
           }
         }
@@ -3663,24 +3681,44 @@ qsa_mqa_prefill_hmma_q64_kernel(
         if (store_lane && qr < rows && col < keys) {
           const int sq = st_q[mb];
           const int eq = en_q[mb];
-          float* out_ptr = logits + static_cast<int64_t>(qr) * keys + col;
-          if (aligned4 && col + 4 <= keys) {
-            float4 out4;
-            if (col >= sq && col + 4 <= eq) {
-              out4 = make_float4(lo0, lo1, hi0, hi1);
+          if constexpr (LOGITS_F16) {
+            __half* out_h = reinterpret_cast<__half*>(logits_raw) + static_cast<int64_t>(qr) * keys + col;
+            const float f0 = (col >= sq && col < eq) ? lo0 : neg_inf;
+            const float f1 = (col + 1 >= sq && col + 1 < eq) ? lo1 : neg_inf;
+            const float f2 = (col + 2 >= sq && col + 2 < eq) ? hi0 : neg_inf;
+            const float f3 = (col + 3 >= sq && col + 3 < eq) ? hi1 : neg_inf;
+            if (aligned4 && col + 4 <= keys) {
+              uint2 h4;
+              __half2* hp = reinterpret_cast<__half2*>(&h4);
+              hp[0] = __floats2half2_rn(f0, f1);
+              hp[1] = __floats2half2_rn(f2, f3);
+              *reinterpret_cast<uint2*>(out_h) = h4;
             } else {
-              out4 = make_float4(
-                  (col >= sq && col < eq) ? lo0 : neg_inf,
-                  (col + 1 >= sq && col + 1 < eq) ? lo1 : neg_inf,
-                  (col + 2 >= sq && col + 2 < eq) ? hi0 : neg_inf,
-                  (col + 3 >= sq && col + 3 < eq) ? hi1 : neg_inf);
+              if (col < keys) out_h[0] = __float2half_rn(f0);
+              if (col + 1 < keys) out_h[1] = __float2half_rn(f1);
+              if (col + 2 < keys) out_h[2] = __float2half_rn(f2);
+              if (col + 3 < keys) out_h[3] = __float2half_rn(f3);
             }
-            *reinterpret_cast<float4*>(out_ptr) = out4;
           } else {
-            if (col < keys) out_ptr[0] = (col >= sq && col < eq) ? lo0 : neg_inf;
-            if (col + 1 < keys) out_ptr[1] = (col + 1 >= sq && col + 1 < eq) ? lo1 : neg_inf;
-            if (col + 2 < keys) out_ptr[2] = (col + 2 >= sq && col + 2 < eq) ? hi0 : neg_inf;
-            if (col + 3 < keys) out_ptr[3] = (col + 3 >= sq && col + 3 < eq) ? hi1 : neg_inf;
+            float* out_ptr = reinterpret_cast<float*>(logits_raw) + static_cast<int64_t>(qr) * keys + col;
+            if (aligned4 && col + 4 <= keys) {
+              float4 out4;
+              if (col >= sq && col + 4 <= eq) {
+                out4 = make_float4(lo0, lo1, hi0, hi1);
+              } else {
+                out4 = make_float4(
+                    (col >= sq && col < eq) ? lo0 : neg_inf,
+                    (col + 1 >= sq && col + 1 < eq) ? lo1 : neg_inf,
+                    (col + 2 >= sq && col + 2 < eq) ? hi0 : neg_inf,
+                    (col + 3 >= sq && col + 3 < eq) ? hi1 : neg_inf);
+              }
+              *reinterpret_cast<float4*>(out_ptr) = out4;
+            } else {
+              if (col < keys) out_ptr[0] = (col >= sq && col < eq) ? lo0 : neg_inf;
+              if (col + 1 < keys) out_ptr[1] = (col + 1 >= sq && col + 1 < eq) ? lo1 : neg_inf;
+              if (col + 2 < keys) out_ptr[2] = (col + 2 >= sq && col + 2 < eq) ? hi0 : neg_inf;
+              if (col + 3 < keys) out_ptr[3] = (col + 3 >= sq && col + 3 < eq) ? hi1 : neg_inf;
+            }
           }
         }
       }
@@ -3722,18 +3760,27 @@ void sm70_qsa_mqa_prefill(
           cudaFuncAttributePreferredSharedMemoryCarveout,
           100);
       cudaFuncSetAttribute(
-          qsa_mqa_prefill_hmma_q64_kernel,
+          qsa_mqa_prefill_hmma_q64_kernel<false>,
           cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(sizeof(SmemQsaMqaPrefillQ64)));
       cudaFuncSetAttribute(
-          qsa_mqa_prefill_hmma_q64_kernel,
+          qsa_mqa_prefill_hmma_q64_kernel<false>,
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          100);
+      cudaFuncSetAttribute(
+          qsa_mqa_prefill_hmma_q64_kernel<true>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(sizeof(SmemQsaMqaPrefillQ64)));
+      cudaFuncSetAttribute(
+          qsa_mqa_prefill_hmma_q64_kernel<true>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           100);
       configured[dev] = true;
     }
   }
 
-  if (rows >= 64) {
+  const bool is_f16 = (logits.scalar_type() == at::kHalf);
+  if (rows >= 64 || is_f16) {
     const int total_ntiles128 = (keys + 127) / 128;
     const int grid_x = (rows + 63) / 64;
     int splits = (160 + grid_x - 1) / grid_x;
@@ -3743,17 +3790,31 @@ void sm70_qsa_mqa_prefill(
     const int per_split = (total_ntiles128 + splits - 1) / splits;
     splits = (total_ntiles128 + per_split - 1) / per_split;
     dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(splits));
-    qsa_mqa_prefill_hmma_q64_kernel<<<grid, 512, sizeof(SmemQsaMqaPrefillQ64), stream>>>(
-        reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
-        reinterpret_cast<const __half*>(k.data_ptr<at::Half>()),
-        row_starts.data_ptr<int>(),
-        row_ends.data_ptr<int>(),
-        logits.data_ptr<float>(),
-        rows,
-        keys,
-        1.0f / static_cast<float>(score_scale),
-        total_ntiles128,
-        per_split);
+    if (is_f16) {
+      qsa_mqa_prefill_hmma_q64_kernel<true><<<grid, 512, sizeof(SmemQsaMqaPrefillQ64), stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
+          reinterpret_cast<const __half*>(k.data_ptr<at::Half>()),
+          row_starts.data_ptr<int>(),
+          row_ends.data_ptr<int>(),
+          logits.data_ptr(),
+          rows,
+          keys,
+          1.0f / static_cast<float>(score_scale),
+          total_ntiles128,
+          per_split);
+    } else {
+      qsa_mqa_prefill_hmma_q64_kernel<false><<<grid, 512, sizeof(SmemQsaMqaPrefillQ64), stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr<at::Half>()),
+          reinterpret_cast<const __half*>(k.data_ptr<at::Half>()),
+          row_starts.data_ptr<int>(),
+          row_ends.data_ptr<int>(),
+          logits.data_ptr(),
+          rows,
+          keys,
+          1.0f / static_cast<float>(score_scale),
+          total_ntiles128,
+          per_split);
+    }
   } else {
     const int total_ntiles = (keys + 63) / 64;
     const int grid_x = (rows + 31) / 32;
@@ -3779,6 +3840,101 @@ void sm70_qsa_mqa_prefill(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+// ============================================================================
+// Single-launch multi-layer DFlash2 prefix-valid KV writer (FP16 -> FP16/E5M2)
+// Eliminates 5x Python/Triton dispatch + 10x FP8 cast kernels per decode step!
+// ============================================================================
+__device__ __forceinline__ uint8_t fp16_bits_to_e5m2_rne(uint16_t h) {
+  const uint16_t abs_h = h & 0x7fffu;
+  if (abs_h > 0x7c00u) return static_cast<uint8_t>((h >> 8) | 0x01u);  // NaN
+  if (abs_h == 0x7c00u) return static_cast<uint8_t>(h >> 8);           // Inf
+  const uint32_t rb = (static_cast<uint32_t>(h) >> 8) & 1u;
+  const uint32_t rounded = static_cast<uint32_t>(h) + 0x7fu + rb;
+  return static_cast<uint8_t>(rounded >> 8);
+}
+
+template <bool STORE_E5M2>
+__global__ void dflash_write_kv_stacked_prefix_valid_kernel(
+    const uint16_t* __restrict__ cache_k,  // [L, B*S, row_dim]
+    const uint16_t* __restrict__ cache_v,  // [L, B*S, row_dim]
+    const int64_t* __restrict__ k_ptrs,    // [L]
+    const int64_t* __restrict__ v_ptrs,    // [L]
+    const int64_t* __restrict__ loc_2d,    // [B, S]
+    const int32_t* __restrict__ commit_lens,  // [B]
+    int B,
+    int S,
+    int row_dim,
+    int64_t dst_row_stride) {
+  const int bs_idx = blockIdx.x;
+  const int layer = blockIdx.y;
+  const int b = bs_idx / S;
+  const int s = bs_idx - b * S;
+  if (b >= B || s >= commit_lens[b]) return;
+  const int64_t loc = loc_2d[bs_idx];
+  if (loc < 0) return;
+
+  const int64_t src_base = (static_cast<int64_t>(layer) * (B * S) + bs_idx) * row_dim;
+  const uint16_t* sk = cache_k + src_base;
+  const uint16_t* sv = cache_v + src_base;
+
+  if constexpr (STORE_E5M2) {
+    uint8_t* dk = reinterpret_cast<uint8_t*>(k_ptrs[layer]) + loc * dst_row_stride;
+    uint8_t* dv = reinterpret_cast<uint8_t*>(v_ptrs[layer]) + loc * dst_row_stride;
+    for (int d = threadIdx.x; d < row_dim; d += blockDim.x) {
+      dk[d] = fp16_bits_to_e5m2_rne(sk[d]);
+      dv[d] = fp16_bits_to_e5m2_rne(sv[d]);
+    }
+  } else {
+    uint16_t* dk = reinterpret_cast<uint16_t*>(k_ptrs[layer]) + loc * dst_row_stride;
+    uint16_t* dv = reinterpret_cast<uint16_t*>(v_ptrs[layer]) + loc * dst_row_stride;
+    for (int d = threadIdx.x; d < row_dim; d += blockDim.x) {
+      dk[d] = sk[d];
+      dv[d] = sv[d];
+    }
+  }
+}
+
+void sm70_write_dflash_kv_stacked_prefix_valid(
+    torch::Tensor cache_k,
+    torch::Tensor cache_v,
+    torch::Tensor k_ptrs,
+    torch::Tensor v_ptrs,
+    torch::Tensor loc_2d,
+    torch::Tensor commit_lens,
+    int64_t dst_row_stride,
+    bool store_e5m2) {
+  const int L = static_cast<int>(cache_k.size(0));
+  const int B = static_cast<int>(loc_2d.size(0));
+  const int S = static_cast<int>(loc_2d.size(1));
+  if (L == 0 || B == 0 || S == 0) return;
+  const int row_dim = static_cast<int>(cache_k.numel() / (static_cast<int64_t>(L) * B * S));
+  c10::cuda::CUDAGuard guard(cache_k.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned int>(B * S), static_cast<unsigned int>(L));
+  const int threads = (row_dim >= 256) ? 256 : ((row_dim >= 128) ? 128 : 64);
+  if (store_e5m2) {
+    dflash_write_kv_stacked_prefix_valid_kernel<true><<<grid, threads, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(cache_k.data_ptr()),
+        reinterpret_cast<const uint16_t*>(cache_v.data_ptr()),
+        k_ptrs.data_ptr<int64_t>(),
+        v_ptrs.data_ptr<int64_t>(),
+        loc_2d.data_ptr<int64_t>(),
+        commit_lens.data_ptr<int32_t>(),
+        B, S, row_dim, dst_row_stride);
+  } else {
+    dflash_write_kv_stacked_prefix_valid_kernel<false><<<grid, threads, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(cache_k.data_ptr()),
+        reinterpret_cast<const uint16_t*>(cache_v.data_ptr()),
+        k_ptrs.data_ptr<int64_t>(),
+        v_ptrs.data_ptr<int64_t>(),
+        loc_2d.data_ptr<int64_t>(),
+        commit_lens.data_ptr<int32_t>(),
+        B, S, row_dim, dst_row_stride);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sm70_longctx_decode", &sm70_longctx_decode,
         "Long-context grouped decode partial (D256 G6 E5M2)");
@@ -3800,4 +3956,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fused DFlash2 sliding-window verify with 4-way GPU cache + Direct-UVA on miss");
   m.def("sm70_qsa_mqa_prefill", &sm70_qsa_mqa_prefill,
         "Native Volta hmma.884 QSA indexer MQA prefill (H4 D128 FP16)");
+  m.def("sm70_write_dflash_kv_stacked_prefix_valid", &sm70_write_dflash_kv_stacked_prefix_valid,
+        "Single-launch multi-layer DFlash2 prefix-valid KV writer (FP16 -> FP16/E5M2)");
 }

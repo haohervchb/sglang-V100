@@ -491,9 +491,23 @@ class GatedResidual(HyperConnectionBase):
                     F.linear(hyper_input_normed, w_down_w).mul_(1.0 / self.hc_count)
                 )
                 _up = F.linear(_down, w_up_w)
-                mixed_input = _nv2.hc_sig_mul_mean_all_gather_f16(
-                    _up, hyper_input_normed, self.hidden_size
-                ).to(self.params_dtype)
+                _inj_w = self.block_inject_weight.weight
+                if (
+                    self.hidden_size == 2048
+                    and _inj_w.is_cuda
+                    and _inj_w.dtype == torch.float16
+                    and _inj_w.is_contiguous()
+                    and _inj_w.shape == (4, 4 * 2048)
+                    and hasattr(_nv2._EXT, "nv2_hc_sig_mul_mean_push_ag_gate_f16")
+                ):
+                    mixed_input, gate_partials = _nv2.hc_sig_mul_mean_all_gather_gate_f16(
+                        _up, hyper_input_normed, _inj_w, self.hidden_size
+                    )
+                    mixed_input = mixed_input.to(self.params_dtype)
+                else:
+                    mixed_input = _nv2.hc_sig_mul_mean_all_gather_f16(
+                        _up, hyper_input_normed, self.hidden_size
+                    ).to(self.params_dtype)
             elif _nv2.can_hc_sig_mul_mean(
                 hyper_input_normed, hyper_input_normed, self.hc_count, self.hidden_size
             ):
@@ -526,6 +540,35 @@ class GatedResidual(HyperConnectionBase):
         if supported(self, block_output, residuals, next_norm):
             return combine_norm(self, block_output, residuals, next_norm)
         if (
+            len(residuals) == 3
+            and getattr(next_norm, "group_size", None) == self.hidden_size
+            and residuals[2].ndim == 2
+            and residuals[2].shape == (block_output.shape[0], self.hc_count)
+            and residuals[2].dtype == torch.float16
+            and residuals[2].is_contiguous()
+        ):
+            from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+            if (
+                _nv2.can_hc_combine_norm_large_m(
+                    block_output,
+                    residuals[0],
+                    residuals[1],
+                    self.block_inject_weight.weight,
+                    next_norm.weight,
+                    self.hc_count,
+                    self.hidden_size,
+                )
+                and hasattr(_nv2._EXT, "hc_combine_norm_precomputed_gate_f16")
+            ):
+                return _nv2.hc_combine_norm_precomputed_gate_f16(
+                    block_output,
+                    residuals[0],
+                    residuals[2],
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                )
+        if (
             len(residuals) == 2
             and getattr(next_norm, "group_size", None) == self.hidden_size
         ):
@@ -552,6 +595,17 @@ class GatedResidual(HyperConnectionBase):
 
     def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:
         if len(residuals) == 3:
+            if (
+                residuals[2].ndim == 2
+                and residuals[2].shape == (block_output.shape[0], self.hc_count)
+                and block_output.shape[0] > 4
+            ):
+                m = block_output.shape[0]
+                a = (2.0 * torch.sigmoid(residuals[2].float() * 0.25)).to(block_output.dtype)
+                return (
+                    residuals[0].view(m, self.hc_count, self.hidden_size)
+                    + a.unsqueeze(-1) * block_output.unsqueeze(1)
+                ).view(m, self.hc_count * self.hidden_size)
             from sglang.jit_kernel.sm70_hc_mix import hc_apply_gate
 
             return hc_apply_gate(block_output, residuals[0], residuals[2])

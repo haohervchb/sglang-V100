@@ -178,7 +178,7 @@ def sm70_fp8_moe_forward(
     # Always allocate transient per-call workspaces so CUDA graph capture owns
     # private-pool buffers that can never be freed or overwritten by a larger
     # eager prefill call later.
-    inter = torch.empty((num_routes, I), dtype=torch.float16, device=x.device)
+
     env_mode = int(os.environ.get("SGLANG_SM70_FP8_MOE_MODE", "-1"))
     if mode < 0 and env_mode >= 0:
         mode = env_mode
@@ -211,6 +211,7 @@ def sm70_fp8_moe_forward(
     skip_reduce = False
     inv_perm = None
     if use_decode:
+        inter = torch.empty((num_routes, I), dtype=torch.float16, device=x.device)
         base_ctas = (I >> 5) * num_routes
         if base_ctas <= 32:
             out_f32 = torch.empty(num_routes * 2 * I * 4, dtype=torch.float32, device=x.device)
@@ -224,6 +225,8 @@ def sm70_fp8_moe_forward(
     else:
         bm = 8 if sel == 1 else (16 if sel == 2 else (32 if sel == 3 else 64))
         max_tiles = (num_routes + bm - 1) // bm + E_local
+        _inter_rows = (max_tiles * bm) if (bm in (32, 64) and I == 128 and os.environ.get("SGLANG_SM70_FP8_MOE_V5", "1") != "0") else num_routes
+        inter = torch.empty((_inter_rows, I), dtype=torch.float16, device=x.device)
         total_mem = torch.cuda.get_device_properties(x.device).total_memory
         if H % 128 == 0:
             if M > 2048 and total_mem < 24 * 1024 * 1024 * 1024:

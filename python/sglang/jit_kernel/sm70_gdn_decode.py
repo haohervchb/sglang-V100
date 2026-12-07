@@ -354,8 +354,40 @@ def wmma_prefill(
     device = q.device
     w_buf = torch.empty((1, tokens, value_heads, 128), dtype=torch.float16, device=device)
     u_buf = torch.empty((1, tokens, value_heads, 128), dtype=torch.float16, device=device)
-    h_buf = torch.empty((num_chunks, value_heads, 128, 128), dtype=torch.float16, device=device)
     vnew_buf = torch.empty((1, tokens, value_heads, 128), dtype=torch.float16, device=device)
+    use_hmma = (
+        os.environ.get("SGLANG_SM70_GDN_HMMA_PREFILL", "1") != "0"
+        and hasattr(_EXT, "hmma_prefill")
+    )
+    if use_hmma:
+        # Unified [num_chunks, Hv, V=128, K=128] layout: reuse checkpoints directly
+        # when store_checkpoints=True (eliminating 33.6 MB/layer duplicate h_buf!).
+        h_vk_buf = (
+            checkpoints
+            if store_checkpoints
+            else torch.empty((num_chunks, value_heads, 128, 128), dtype=torch.float16, device=device)
+        )
+        _EXT.hmma_prefill(
+            q,
+            k,
+            v,
+            g_cumsum,
+            beta,
+            state,
+            state_indices,
+            cu_seqlens,
+            chunk_indices,
+            chunk_offsets,
+            w_buf,
+            u_buf,
+            h_vk_buf,
+            vnew_buf,
+            output,
+            float(scale),
+            bool(packed_v),
+        )
+        return
+    h_buf = torch.empty((num_chunks, value_heads, 128, 128), dtype=torch.float16, device=device)
     _EXT.wmma_prefill(
         q,
         k,
@@ -377,3 +409,69 @@ def wmma_prefill(
         bool(packed_v),
         bool(store_checkpoints),
     )
+
+
+def can_rmsnorm_gated_strided(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+) -> bool:
+    if not enabled():
+        return False
+    if (
+        x.dtype != torch.float16
+        or z.dtype != torch.float16
+        or weight.dtype != torch.float16
+        or x.ndim != 3
+        or z.ndim != 3
+        or x.shape != z.shape
+        or x.shape[-1] != 128
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or weight.shape != (128,)
+        or z.stride(-1) != 1
+        or z.stride(1) != 128
+        or (z.stride(0) % 4) != 0
+    ):
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "rmsnorm_gated_strided")
+
+
+def rmsnorm_gated_strided(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    y = torch.empty_like(x)
+    _EXT.rmsnorm_gated_strided(x, z, weight, y, int(x.shape[1]), float(eps))
+    return y
+
+
+def mamba_state_scatter_with_mask(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    dst_indices_raw: torch.Tensor,
+    step_indices_raw: torch.Tensor,
+) -> bool:
+    if (
+        not dst.is_cuda
+        or not src.is_cuda
+        or not dst.is_contiguous()
+        or not src.is_contiguous()
+        or dst.data_ptr() % 16 != 0
+        or src.data_ptr() % 16 != 0
+    ):
+        return False
+    num_layers, dst_req = dst.shape[0], dst.shape[1]
+    if num_layers == 0 or dst_req == 0:
+        return True
+    row_bytes = (dst.numel() // (num_layers * dst_req)) * dst.element_size()
+    if row_bytes % 16 != 0:
+        return False
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "mamba_state_scatter_with_mask"):
+        return False
+    ext.mamba_state_scatter_with_mask(dst, src, dst_indices_raw, step_indices_raw)
+    return True

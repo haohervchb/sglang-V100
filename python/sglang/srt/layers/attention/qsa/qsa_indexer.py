@@ -1,6 +1,7 @@
+from __future__ import annotations
+import os
 """QSA indexer for Qwen4-Exp checkpoints."""
 
-from __future__ import annotations
 
 from typing import Tuple
 
@@ -34,7 +35,14 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     if rows <= 0 or keys <= 0:
         return max(rows, 1)
     block_q = max(1, 128 // heads)
-    bytes_per_row = keys * torch.float32.itemsize
+    _f16_prefill = (
+        os.environ.get('SGLANG_SM70_QSA_MQA_PREFILL_FP16', '1') != '0'
+        and rows >= 64
+        and keys >= 4096
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (7, 0)
+    )
+    bytes_per_row = keys * (torch.float16.itemsize if _f16_prefill else torch.float32.itemsize)
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)

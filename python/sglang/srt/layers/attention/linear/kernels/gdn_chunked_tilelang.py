@@ -1619,12 +1619,14 @@ def prepare_packed_gdn_sm70(
         raise ValueError("Packed SM70 GDN preparation requires contiguous FP16 QKV")
     if gate_a.dtype != torch.float16 or gate_b.dtype != torch.float16:
         raise ValueError("Packed SM70 GDN preparation requires FP16 gate inputs")
-    gate_a = gate_a.contiguous()
-    gate_b = gate_b.contiguous()
     if (
         not copy_v
         and a_log.dtype == torch.float32
         and dt_bias.dtype == torch.float16
+        and gate_a.ndim == 2
+        and gate_b.ndim == 2
+        and gate_a.stride(-1) == 1
+        and gate_b.stride(-1) == 1
     ):
         from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
 
@@ -1641,6 +1643,8 @@ def prepare_packed_gdn_sm70(
                 value_heads,
             )
             return q, k, mixed_qkv, gate_cumsum, beta
+    gate_a = gate_a.contiguous()
+    gate_b = gate_b.contiguous()
     q, k = _get_packed_qk_norm(q_heads, value_heads)(mixed_qkv)
     # The native chunk forward kernel can consume V directly from the
     # row-strided projection output.  Keep the compact copy available for the

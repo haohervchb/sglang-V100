@@ -674,6 +674,212 @@ w8a16_hmma_kernel(const __half* __restrict__ X,
 }
 
 // ============================================================================
+
+// ============================================================================
+// 6b. Wide-K (K_TILE=128, 16-byte uint4 W loads) W8A16 HMMA for large-N vocab
+//     (N >= 16384, K % 128 == 0, SK=1). Halves K-loop iterations & barriers and
+//     loads full 128B cache lines per row: 182us (M=12), 227us (M=24), 330us (M=48).
+// ============================================================================
+template <int MB, int WN, int WK>
+__global__ void __launch_bounds__(WN * WK * 32)
+w8a16_hmma_k128_kernel(const __half* __restrict__ X,
+                       const uint8_t* __restrict__ W_u8,
+                       const __half* __restrict__ scales,
+                       const __half* __restrict__ bias,
+                       __half* __restrict__ Y,
+                       int M, int N, int K) {
+  constexpr int M_TILE = MB * 8;
+  constexpr int N_TILE = WN * 32;
+  constexpr int K_TILE = 128;
+  constexpr int K_PAD = K_TILE + 8;
+  constexpr int NTHREADS = WN * WK * 32;
+  constexpr int W_ROWS_STEP = NTHREADS / 8;
+  constexpr int W_ITERS = (N_TILE + W_ROWS_STEP - 1) / W_ROWS_STEP;
+  constexpr int X_ROWS_STEP = NTHREADS / 16;
+  constexpr int X_ITERS = (M_TILE + X_ROWS_STEP - 1) / X_ROWS_STEP;
+
+  const int n_base = blockIdx.x * N_TILE;
+  const int m_base = blockIdx.y * M_TILE;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int wn = warp % WN;
+  const int wk = warp / WN;
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  union Smem {
+    struct {
+      __half sW[N_TILE * K_PAD];
+      __half sX[M_TILE * K_PAD];
+    } st;
+    float sRed[WK > 1 ? WK * M_TILE * N_TILE : 1];
+  };
+  __shared__ Smem smem;
+
+  const int w_col = tid & 7;
+  const int w_r0  = tid >> 3;
+  const int x_col = tid & 15;
+  const int x_r0  = tid >> 4;
+
+  const uint8_t* w_ptrs[W_ITERS];
+  bool w_ok[W_ITERS];
+#pragma unroll
+  for (int it = 0; it < W_ITERS; ++it) {
+    int dr = w_r0 + it * W_ROWS_STEP;
+    int nr = n_base + dr;
+    w_ok[it] = (dr < N_TILE && nr < N);
+    w_ptrs[it] = W_u8 + (size_t)(w_ok[it] ? nr : 0) * K + w_col * 16;
+  }
+  const __half* x_ptrs[X_ITERS];
+  bool x_ok[X_ITERS];
+#pragma unroll
+  for (int it = 0; it < X_ITERS; ++it) {
+    int dr = x_r0 + it * X_ROWS_STEP;
+    int mr = m_base + dr;
+    x_ok[it] = (dr < M_TILE && mr < M);
+    x_ptrs[it] = X + (size_t)(x_ok[it] ? mr : 0) * K + x_col * 8;
+  }
+
+  float c[MB][8];
+#pragma unroll
+  for (int mb = 0; mb < MB; ++mb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[mb][i] = 0.0f;
+
+  constexpr int WK_K = K_TILE / WK;
+  const int wk_k0 = wk * WK_K;
+  const int w_srow = wn * 32 + qp * 8 + r;
+  const int num_kt = K / K_TILE;
+
+  uint4 rW[W_ITERS];
+  uint4 rX[X_ITERS];
+
+  auto store_w_smem = [&](int it, uint4 qw) {
+    int dr = w_r0 + it * W_ROWS_STEP;
+    if (dr < N_TILE) {
+      __half2 h[8];
+      unpack_u8x4(qw.x, h[0], h[1]);
+      unpack_u8x4(qw.y, h[2], h[3]);
+      unpack_u8x4(qw.z, h[4], h[5]);
+      unpack_u8x4(qw.w, h[6], h[7]);
+      __half* dst = smem.st.sW + dr * K_PAD + w_col * 16;
+      *reinterpret_cast<uint4*>(dst)     = *reinterpret_cast<const uint4*>(&h[0]);
+      *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(&h[4]);
+    }
+  };
+
+#pragma unroll
+  for (int it = 0; it < W_ITERS; ++it) {
+    uint4 qw = w_ok[it] ? __ldcs(reinterpret_cast<const uint4*>(w_ptrs[it]))
+                        : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+    store_w_smem(it, qw);
+  }
+#pragma unroll
+  for (int it = 0; it < X_ITERS; ++it) {
+    int dr = x_r0 + it * X_ROWS_STEP;
+    if (dr < M_TILE) {
+      *reinterpret_cast<uint4*>(smem.st.sX + dr * K_PAD + x_col * 8) =
+          x_ok[it] ? __ldg(reinterpret_cast<const uint4*>(x_ptrs[it])) : make_uint4(0, 0, 0, 0);
+    }
+  }
+  __syncthreads();
+
+  for (int kt = 0; kt < num_kt; ++kt) {
+    if (kt + 1 < num_kt) {
+      const int k_off = (kt + 1) * K_TILE;
+#pragma unroll
+      for (int it = 0; it < W_ITERS; ++it)
+        rW[it] = w_ok[it] ? __ldcs(reinterpret_cast<const uint4*>(w_ptrs[it] + k_off))
+                          : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+#pragma unroll
+      for (int it = 0; it < X_ITERS; ++it)
+        rX[it] = x_ok[it] ? __ldg(reinterpret_cast<const uint4*>(x_ptrs[it] + k_off))
+                          : make_uint4(0, 0, 0, 0);
+    }
+    const __half* sW_row = smem.st.sW + w_srow * K_PAD + wk_k0;
+#pragma unroll
+    for (int kk = 0; kk < WK_K; kk += 8) {
+      uint4 b01 = *reinterpret_cast<const uint4*>(sW_row + kk);
+      const unsigned* B = reinterpret_cast<const unsigned*>(&b01);
+#pragma unroll
+      for (int mb = 0; mb < MB; ++mb) {
+        uint4 a01 = *reinterpret_cast<const uint4*>(
+            smem.st.sX + (mb * 8 + r) * K_PAD + wk_k0 + kk);
+        const unsigned* A = reinterpret_cast<const unsigned*>(&a01);
+        W8_HMMA_RC(c[mb], A[0], A[1], B[0], B[1]);
+        W8_HMMA_RC(c[mb], A[2], A[3], B[2], B[3]);
+      }
+    }
+    if (kt + 1 < num_kt) {
+      __syncthreads();
+#pragma unroll
+      for (int it = 0; it < W_ITERS; ++it) store_w_smem(it, rW[it]);
+#pragma unroll
+      for (int it = 0; it < X_ITERS; ++it) {
+        int dr = x_r0 + it * X_ROWS_STEP;
+        if (dr < M_TILE) *reinterpret_cast<uint4*>(smem.st.sX + dr * K_PAD + x_col * 8) = rX[it];
+      }
+      __syncthreads();
+    }
+  }
+
+  auto finish = [&](int row, int col, float acc) {
+    float v = acc * __half2float(scales[col]);
+    if (bias) v += __half2float(bias[col]);
+    Y[(size_t)row * N + col] = __float2half_rn(v);
+  };
+
+  if constexpr (WK == 1) {
+#pragma unroll
+    for (int mb = 0; mb < MB; ++mb) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int row = m_base + mb * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+        const int col = n_base + wn * 32 + qp * 8 +
+                        ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+        if (row < M && col < N) finish(row, col, c[mb][i]);
+      }
+    }
+    return;
+  }
+
+  __syncthreads();
+#pragma unroll
+  for (int mb = 0; mb < MB; ++mb) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int lrow = mb * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+      const int lcol = wn * 32 + qp * 8 +
+                       ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      smem.sRed[(wk * M_TILE + lrow) * N_TILE + lcol] = c[mb][i];
+    }
+  }
+  __syncthreads();
+
+  constexpr int TOTAL = M_TILE * N_TILE;
+  for (int idx = tid; idx < TOTAL; idx += NTHREADS) {
+    const int lrow = idx / N_TILE;
+    const int lcol = idx - lrow * N_TILE;
+    const int row = m_base + lrow;
+    const int col = n_base + lcol;
+    if (row < M && col < N) {
+      float acc = 0.0f;
+#pragma unroll
+      for (int k = 0; k < WK; ++k) acc += smem.sRed[k * TOTAL + idx];
+      finish(row, col, acc);
+    }
+  }
+}
+
+template <int MB, int WN, int WK>
+void launch_hmma_k128(const __half* x, const uint8_t* w, const __half* sc, const __half* b,
+                      __half* y, int M, int N, int K, cudaStream_t stream) {
+  dim3 grid((N + WN * 32 - 1) / (WN * 32), (M + MB * 8 - 1) / (MB * 8));
+  dim3 block(WN * WK * 32);
+  w8a16_hmma_k128_kernel<MB, WN, WK><<<grid, block, 0, stream>>>(x, w, sc, b, y, M, N, K);
+}
+
 // 7. Fused sigmoid(up) * x_norm -> mean(dim=hc) for M = 9..64 HC up
 // ============================================================================
 __global__ void __launch_bounds__(256, 4)
@@ -829,10 +1035,17 @@ torch::Tensor w8a16_hmma(torch::Tensor x,
     else launch_hmma<4, 2, 2, 64, 2, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else if (N >= 16384) {
     // Very large N (e.g. vocab/lm_head [62080, 2048]): 970+ N-tiles already saturate
-    // all 80 V100 SMs; use SK=1 (zero split-K partials, zero atomic reduction).
-    if (M <= 8) launch_hmma<1, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    // all 80 V100 SMs; use wide-K (K_TILE=128, uint4 16B loads) for M<=48 when K%128==0.
+    if (K % 128 == 0 && M <= 48) {
+      if (M <= 8) launch_hmma_k128<1, 2, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K, stream);
+      else if (M <= 16) launch_hmma_k128<2, 2, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K, stream);
+      else if (M <= 32) launch_hmma_k128<4, 2, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K, stream);
+      else launch_hmma_k128<6, 2, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, M, N, K, stream);
+    } else if (M <= 8) launch_hmma<1, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
     else if (M <= 16) launch_hmma<2, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
-    else launch_hmma<4, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else if (M <= 32) launch_hmma<4, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else if (M <= 48) launch_hmma<6, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
+    else launch_hmma<8, 2, 2, 64, 1, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);
   } else {
     // Large N (e.g. GDN qkvz [4096/8192, 2560], QSA qkv [3584/7168, 2560])
     if (M <= 16) launch_hmma<2, 2, 2, 64, 4, 0>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, 1.0f, stream);

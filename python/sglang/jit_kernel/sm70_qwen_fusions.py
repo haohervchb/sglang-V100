@@ -186,7 +186,7 @@ def _gdn_module(rows, k_dim=2560, n_qkv=2560, n_z=1536, n_ba=12):
         "sm70_qwen_gdn",
         rows, k_dim, n_qkv, n_z, n_ba,
         cuda_files=["elementwise/sm70_qwen_gdn.cuh"],
-        cuda_wrappers=[("run", f"sglang::sm70_qwen_gdn::run<{rows},64,{k_dim},{n_qkv},{n_z},{n_ba}>")],
+        cuda_wrappers=[("run", f"sglang::sm70_qwen_gdn::run<{rows},128,{k_dim},{n_qkv},{n_z},{n_ba},64>")],
     )
 
 

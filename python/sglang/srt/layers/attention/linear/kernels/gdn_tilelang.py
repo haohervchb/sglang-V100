@@ -268,8 +268,8 @@ def _run_packed_gdn(
         raise ValueError("a and b must have matching [tokens, value_heads] shapes.")
     if a.dtype != torch.float16 or b.dtype != torch.float16:
         raise ValueError("TileLang GDN requires FP16 gating inputs on SM70.")
-    if not a.is_contiguous() or not b.is_contiguous():
-        raise ValueError("TileLang GDN requires contiguous packed gating inputs.")
+    if a.stride(-1) != 1 or b.stride(-1) != 1:
+        raise ValueError("TileLang GDN requires unit inner stride for gating inputs.")
     if ssm_states.ndim != 4:
         raise ValueError("ssm_states must have shape [slots, Hv, V, K].")
 
@@ -294,6 +294,10 @@ def _run_packed_gdn(
     # path already provides these packed tensors; keep a safe fallback for
     # other models without silently interpreting widened row strides.
     mixed_qkv = mixed_qkv.contiguous()
+    if not a.is_contiguous():
+        a = a.contiguous()
+    if not b.is_contiguous():
+        b = b.contiguous()
     cache_indices = cache_indices.contiguous().to(dtype=torch.int32)
     query_start_loc = query_start_loc.contiguous().to(dtype=torch.int32)
     tokens = mixed_qkv.shape[0]

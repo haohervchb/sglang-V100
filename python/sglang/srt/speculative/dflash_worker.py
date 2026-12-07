@@ -1506,10 +1506,55 @@ class DFlashWorker:
                     attn.v_scale,
                 )
 
+        write_stacked_kv = None
+        if (
+            ctx_cache_loc_2d is not None
+            and commit_lens is not None
+            and getattr(token_to_kv_pool, "dtype", None) in (torch.float16, torch.float8_e5m2)
+            and getattr(token_to_kv_pool, "k_buffer", None) is not None
+            and len(token_to_kv_pool.k_buffer) >= len(self.draft_model.layers)
+        ):
+            meta = getattr(self, "_sm70_draft_kv_stacked_meta", None)
+            if meta is None:
+                layers = self.draft_model.layers
+                if all(
+                    getattr(l.self_attn.attn, "k_scale", None) is None
+                    and getattr(l.self_attn.attn, "v_scale", None) is None
+                    for l in layers
+                ):
+                    start_l = int(getattr(token_to_kv_pool, "start_layer", 0))
+                    k_bufs = [token_to_kv_pool.k_buffer[l.self_attn.attn.layer_id - start_l] for l in layers]
+                    v_bufs = [token_to_kv_pool.v_buffer[l.self_attn.attn.layer_id - start_l] for l in layers]
+                    if all(kb.is_cuda and kb.is_contiguous() and vb.is_contiguous() for kb, vb in zip(k_bufs, v_bufs)):
+                        dev = k_bufs[0].device
+                        k_ptrs = torch.tensor([kb.data_ptr() for kb in k_bufs], dtype=torch.int64, device=dev)
+                        v_ptrs = torch.tensor([vb.data_ptr() for vb in v_bufs], dtype=torch.int64, device=dev)
+                        dst_row_stride = int(k_bufs[0].stride(0))
+                        store_e5m2 = (token_to_kv_pool.dtype == torch.float8_e5m2)
+                        meta = (k_ptrs, v_ptrs, dst_row_stride, store_e5m2)
+                    else:
+                        meta = False
+                else:
+                    meta = False
+                self._sm70_draft_kv_stacked_meta = meta
+            if meta:
+                k_ptrs, v_ptrs, dst_row_stride, store_e5m2 = meta
+                loc2d_c = ctx_cache_loc_2d if (ctx_cache_loc_2d.dtype == torch.int64 and ctx_cache_loc_2d.is_contiguous()) else ctx_cache_loc_2d.to(torch.int64).contiguous()
+                clens_c = commit_lens if (commit_lens.dtype == torch.int32 and commit_lens.is_contiguous()) else commit_lens.to(torch.int32).contiguous()
+                def _write_stacked_kv(ck: torch.Tensor, cv: torch.Tensor) -> bool:
+                    if ck.dtype != torch.float16 or not ck.is_contiguous() or not cv.is_contiguous():
+                        return False
+                    from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import write_dflash_kv_stacked_prefix_valid
+                    return write_dflash_kv_stacked_prefix_valid(
+                        ck, cv, k_ptrs, v_ptrs, loc2d_c, clens_c, dst_row_stride, store_e5m2
+                    )
+                write_stacked_kv = _write_stacked_kv
+
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            write_stacked_kv=write_stacked_kv,
         )
 
     def _update_target_mamba_state_after_verify(
