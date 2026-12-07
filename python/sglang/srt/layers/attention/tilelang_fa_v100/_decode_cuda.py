@@ -208,6 +208,10 @@ def sm70_cuda_qsa_prefill(
             )
             if result is not None:
                 return result
+    if indices.ndim == 2 and indices.shape[1] == 512:
+        raise RuntimeError(
+            "Direct QSA compressed block_indices (width=512) require SM70 grouped-12 HMMA prefill."
+        )
     ext = _load_sm70_cuda_decode_ops()
     if ext is None:
         raise RuntimeError("SM70 CUDA QSA prefill extension is unavailable.")
@@ -528,8 +532,22 @@ def sm70_cuda_qsa_mqa_prefill_topk(
     s_c = row_starts if (row_starts.device == q.device and row_starts.dtype == torch.int32 and row_starts.is_contiguous()) else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
     e_c = row_ends if (row_ends.device == q.device and row_ends.dtype == torch.int32 and row_ends.is_contiguous()) else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
     num_b32 = (keys + 31) >> 5
-    logits_f16 = torch.empty((rows, keys), dtype=torch.float16, device=q.device)
-    bmax32_f16 = torch.empty((rows, num_b32), dtype=torch.float16, device=q.device)
+    need_logits = rows * keys
+    # Round allocation up to 64 MiB buckets (32M FP16 elems) so growing chunks
+    # (e.g. 400K->408K->416K) reuse cached allocator blocks with zero cudaMalloc stalls.
+    if need_logits > (16 << 20):
+        bkt = 32 << 20
+        alloc_logits = ((need_logits + bkt - 1) // bkt) * bkt
+        logits_f16 = torch.empty((alloc_logits,), dtype=torch.float16, device=q.device)[:need_logits].view(rows, keys)
+    else:
+        logits_f16 = torch.empty((rows, keys), dtype=torch.float16, device=q.device)
+    need_bmax = rows * num_b32
+    if need_bmax > (1 << 20):
+        bbkt = 2 << 20
+        alloc_bmax = ((need_bmax + bbkt - 1) // bbkt) * bbkt
+        bmax32_f16 = torch.empty((alloc_bmax,), dtype=torch.float16, device=q.device)[:need_bmax].view(rows, num_b32)
+    else:
+        bmax32_f16 = torch.empty((rows, num_b32), dtype=torch.float16, device=q.device)
     out_indices = torch.empty((rows, 512), dtype=torch.int32, device=q.device)
     ext.sm70_qsa_mqa_prefill_topk(
         q_c, k_c, s_c, e_c, logits_f16, bmax32_f16, out_indices, float(score_scale)

@@ -1694,6 +1694,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                     layer.scaling,
                 )
                 return self._pad_extend_output(output, num_output_rows)
+            if topk_indices.ndim == 2 and topk_indices.shape[1] == 512:
+                raise RuntimeError(
+                    "Direct QSA block_indices (width=512) unexpectedly reached no-prefix Triton sparse prefill."
+                )
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
                 k[:num_valid_rows].contiguous(),
@@ -1803,6 +1807,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                     else q.new_empty(q.shape)
                 )
             return self._pad_extend_output(output, num_output_rows)
+        if topk_indices.ndim == 2 and topk_indices.shape[1] == 512:
+            raise RuntimeError(
+                "Direct QSA block_indices (width=512) unexpectedly missed SM70 grouped-12 prefill."
+            )
         req_to_token = self.req_to_token_pool.req_to_token
         req_indices = forward_batch.req_pool_indices.tolist()
         k_parts = [

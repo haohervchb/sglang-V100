@@ -71,7 +71,15 @@ def can_use_grouped_qsa(q, k, v, indices, page_size):
         and q.ndim == 3
         and tuple(q.shape[1:]) in ((6, 256), (4, 256))
         and 0 < q.shape[0] <= _MAX_GROUPED_ROWS
-        and tuple(indices.shape) == (q.shape[0], 2051)
+        and (
+            tuple(indices.shape) == (q.shape[0], 2051)
+            or (
+                tuple(indices.shape) == (q.shape[0], 512)
+                and q.shape[1] == 4
+                and os.environ.get("SGLANG_SM70_QSA_HMMA", "1") != "0"
+                and os.environ.get("SGLANG_SM70_QSA_G12", "1") != "0"
+            )
+        )
         and q.is_contiguous()
         and indices.is_contiguous()
         and indices.dtype == torch.int32
@@ -303,6 +311,8 @@ def grouped_qsa_prefill(
                 q, k, v, table, req, indices, lens, scale, page_size, hmma_ext,
                 host_kv_cache=host_kv_cache,
             )
+    if indices.shape[1] != 2051:
+        return None
     ops = load_grouped_qsa_ops()
     if ops is None:
         return None

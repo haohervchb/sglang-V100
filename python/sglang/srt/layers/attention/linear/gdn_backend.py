@@ -478,26 +478,47 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
-            mixed_qkv = mixed_qkv.transpose(0, 1)
             if forward_metadata.has_mamba_track_mask:
-                mixed_qkv_to_track = mixed_qkv[
+                mixed_qkv_to_track = mixed_qkv.transpose(0, 1)[
                     :, forward_metadata.track_conv_indices
                 ].transpose(0, 1)
                 conv_states[forward_metadata.conv_states_mask_indices] = (
                     mixed_qkv_to_track
                 )
 
-            mixed_qkv = causal_conv1d_fn(
+            from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+            if _sm70_gdn.can_causal_conv1d_fwd(
                 mixed_qkv,
                 layer.conv_weights,
                 layer.bias,
-                activation=layer.activation,
-                conv_states=conv_states,
-                has_initial_state=has_initial_states,
-                cache_indices=cache_indices,
-                query_start_loc=query_start_loc,
-                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-            ).transpose(0, 1)[:seq_len]
+                conv_states,
+                layer.activation,
+                forward_batch.extend_seq_lens_cpu,
+            ):
+                mixed_qkv = _sm70_gdn.causal_conv1d_fwd(
+                    mixed_qkv,
+                    layer.conv_weights,
+                    layer.bias,
+                    conv_states,
+                    query_start_loc,
+                    forward_batch.extend_seq_lens_cpu,
+                    cache_indices=cache_indices,
+                    has_initial_state=has_initial_states,
+                    activation=layer.activation,
+                )[:seq_len]
+            else:
+                mixed_qkv = causal_conv1d_fn(
+                    mixed_qkv.transpose(0, 1),
+                    layer.conv_weights,
+                    layer.bias,
+                    activation=layer.activation,
+                    conv_states=conv_states,
+                    has_initial_state=has_initial_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                ).transpose(0, 1)[:seq_len]
 
         # The TileLang SM70 prefill kernel consumes the convolution output and
         # gates directly. State-tracking prefills still use the chunked path

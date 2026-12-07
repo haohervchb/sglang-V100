@@ -525,3 +525,91 @@ def mamba_state_scatter_with_mask(
         return False
     ext.mamba_state_scatter_with_mask(dst, src, dst_indices_raw, step_indices_raw)
     return True
+
+
+def can_causal_conv1d_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor | None,
+    activation: str | bool | None,
+    seq_lens_cpu: list[int] | None,
+) -> bool:
+    if not enabled():
+        return False
+    if os.environ.get("SGLANG_SM70_GDN_CUDA_CONV1D", "1") == "0":
+        return False
+    if (
+        seq_lens_cpu is None
+        or len(seq_lens_cpu) == 0
+        or not x.is_cuda
+        or x.dtype != torch.float16
+        or x.ndim != 2
+        or x.stride(1) != 1
+        or (x.shape[1] % 8) != 0
+        or (x.stride(0) % 8) != 0
+        or (x.data_ptr() % 16) != 0
+        or not weight.is_cuda
+        or weight.dtype != torch.float16
+        or not weight.is_contiguous()
+        or weight.shape != (x.shape[1], 4)
+        or (weight.data_ptr() % 16) != 0
+    ):
+        return False
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.float16
+        or not bias.is_contiguous()
+        or bias.shape != (x.shape[1],)
+        or (bias.data_ptr() % 16) != 0
+    ):
+        return False
+    if conv_states is not None and (
+        not conv_states.is_cuda
+        or conv_states.dtype != torch.float16
+        or conv_states.ndim != 3
+        or conv_states.shape[1] != x.shape[1]
+        or conv_states.shape[2] < 3
+    ):
+        return False
+    if activation not in (None, False, True, "silu", "swish"):
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "causal_conv1d_fwd")
+
+
+def causal_conv1d_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor | None,
+    query_start_loc: torch.Tensor,
+    seq_lens_cpu: list[int],
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | bool | None = "silu",
+    pad_slot_id: int = -1,
+) -> torch.Tensor:
+    out = torch.empty((x.shape[0], x.shape[1]), dtype=x.dtype, device=x.device)
+    num_seqs = len(seq_lens_cpu)
+    max_seqlen = max(seq_lens_cpu) if num_seqs > 0 else 0
+    if num_seqs == 0 or max_seqlen <= 0 or x.shape[0] == 0:
+        return out
+    silu = bool(activation is True or activation in ("silu", "swish"))
+    single_seq_exact = bool(num_seqs == 1 and int(seq_lens_cpu[0]) == int(x.shape[0]))
+    _EXT.causal_conv1d_fwd(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        out,
+        int(num_seqs),
+        int(max_seqlen),
+        single_seq_exact,
+        silu,
+        int(pad_slot_id),
+    )
+    return out

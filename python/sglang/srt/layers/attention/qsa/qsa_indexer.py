@@ -46,7 +46,25 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
         and torch.cuda.get_device_capability() == (7, 0)
     )
     bytes_per_row = keys * (torch.float16.itemsize if _f16_prefill else torch.float32.itemsize)
-    max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
+    budget = _QSA_PREFILL_LOGITS_BUDGET_BYTES
+    if rows * bytes_per_row > budget and _f16_prefill:
+        env_mb = os.environ.get("SGLANG_QSA_PREFILL_LOGITS_BUDGET_MB", "").strip()
+        if env_mb:
+            budget = max(64, int(env_mb)) * 1024 * 1024
+        elif not os.environ.get("SGLANG_V100_VRAM_CAP_GIB", "").strip():
+            try:
+                dev = torch.cuda.current_device()
+                total_b = torch.cuda.get_device_properties(dev).total_memory
+                if total_b >= (24 << 30):
+                    # Pure PyTorch allocator accounting (zero cuMemGetInfo driver sync!).
+                    est_free = int(total_b * 0.94) - torch.cuda.memory_allocated(dev)
+                    if est_free >= (1536 << 20):
+                        budget = 512 * 1024 * 1024
+                    elif est_free >= (768 << 20):
+                        budget = 256 * 1024 * 1024
+            except Exception:
+                pass
+    max_padded_rows = max(block_q, budget // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     if rows <= max_padded_rows:
         return rows
@@ -509,15 +527,34 @@ class QSAIndexer(MultiPlatformOp):
         row_ends: torch.Tensor,
         query_positions: torch.Tensor,
         sequence_lengths_for_rows: torch.Tensor,
+        return_block_indices: bool = False,
     ) -> torch.Tensor:
         rows = q.shape[0]
-        output = torch.empty(
-            (rows, self.token_topk + self.compress_ratio - 1),
-            dtype=torch.int32,
-            device=q.device,
+        direct_blocks = bool(
+            return_block_indices
+            and self.compress_ratio == 4
+            and self.block_topk == 512
+            and self.token_topk == 2048
+            and q.is_cuda
         )
-        if rows == 0:
-            return output
+        if direct_blocks:
+            if rows == 0:
+                return torch.empty(
+                    (0, self.block_topk), dtype=torch.int32, device=q.device
+                )
+            if compressed_keys.shape[0] == 0:
+                return torch.full(
+                    (rows, self.block_topk), -1, dtype=torch.int32, device=q.device
+                )
+            output = None
+        else:
+            output = torch.empty(
+                (rows, self.token_topk + self.compress_ratio - 1),
+                dtype=torch.int32,
+                device=q.device,
+            )
+            if rows == 0:
+                return output
 
         tp_group = _qsa_prefill_split_group(rows, compressed_keys.shape[0])
         if tp_group is not None:
@@ -558,6 +595,8 @@ class QSAIndexer(MultiPlatformOp):
             if not _used_nv2:
                 block_indices = tp_group.all_gather(local, dim=0)[:rows]
             del local
+            if direct_blocks:
+                return block_indices.contiguous()
             if block_indices.is_cuda and rows <= 8192:
                 return expand_qsa_block_indices(
                     block_indices,
@@ -581,6 +620,10 @@ class QSAIndexer(MultiPlatformOp):
                 )
             return output
 
+        if direct_blocks:
+            return self._prefill_block_indices(
+                q, compressed_keys, row_starts, row_ends
+            )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows, compressed_keys.shape[0], q.shape[1]
         )
@@ -647,11 +690,11 @@ class QSAIndexer(MultiPlatformOp):
         row_ends: torch.Tensor,
     ) -> torch.Tensor:
         rows = q.shape[0]
-        out = torch.empty(
-            (rows, self.block_topk), dtype=torch.int32, device=q.device
-        )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows, compressed_keys.shape[0], q.shape[1]
+        )
+        out = None if row_chunk_size >= rows else torch.empty(
+            (rows, self.block_topk), dtype=torch.int32, device=q.device
         )
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
@@ -675,6 +718,8 @@ class QSAIndexer(MultiPlatformOp):
                     topk=self.block_topk,
                 )
             if fused_idx is not None:
+                if out is None:
+                    return fused_idx
                 out[chunk_slice] = fused_idx
                 del fused_idx
             else:
@@ -684,13 +729,17 @@ class QSAIndexer(MultiPlatformOp):
                     row_starts[chunk_slice],
                     row_ends[chunk_slice],
                 )
-                out[chunk_slice] = qsa_fast_topk(
+                idx = qsa_fast_topk(
                     logits,
                     row_starts[chunk_slice],
                     row_ends[chunk_slice],
                     topk=self.block_topk,
                 )
                 del logits
+                if out is None:
+                    return idx
+                out[chunk_slice] = idx
+                del idx
         return out
 
     def select_decode_tokens(
@@ -745,6 +794,7 @@ class QSAIndexer(MultiPlatformOp):
         indexer_metadata,
         skip_prefill_selection: bool = False,
         select_row_indices: Optional[torch.Tensor] = None,
+        return_block_indices: bool = False,
     ) -> torch.Tensor:
         forward_mode = forward_batch.forward_mode
         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
@@ -904,6 +954,7 @@ class QSAIndexer(MultiPlatformOp):
             row_ends,
             logical_positions,
             row_sequence_lengths,
+            return_block_indices=return_block_indices,
         )
 
 

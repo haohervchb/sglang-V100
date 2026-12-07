@@ -3000,8 +3000,9 @@ fp8_hmma_v5b_w2_reuseA_kernel(
                 ? (static_cast<int64_t>(m_tile) * BM + g_rr)
                 : static_cast<int64_t>(rt);
             const int sw_c = col_u4_e ^ (rr & 7);
-            *reinterpret_cast<uint4*>(C_out + dst_row * out_stride + out_col) =
-                *reinterpret_cast<const uint4*>(sm.u.epilogue + rr * 256 + (sw_c << 3));
+            __stcs(
+                reinterpret_cast<uint4*>(C_out + dst_row * out_stride + out_col),
+                *reinterpret_cast<const uint4*>(sm.u.epilogue + rr * 256 + (sw_c << 3)));
           }
         }
       }
@@ -3294,7 +3295,7 @@ void fp8_moe_forward(
                     E_local, H, sl / 64, sw);
               }
             };
-            if (use_v5b && (sw % 2048 == 0) && M >= 3072) {
+            if (use_v5b && (sw % 2048 == 0) && M >= 3072 && M < 6144) {
               launch_w2_v5b(std::integral_constant<int, 8>{});
             } else if (use_v5b && (sw % 1024 == 0)) {
               launch_w2_v5b(std::integral_constant<int, 4>{});

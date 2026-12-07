@@ -2072,6 +2072,20 @@ class Qwen4ExpAttentionDecoderLayer(
             # MTP draft prefill seeds sparse selections for its next decode;
             # it needs the indices even when this attention pass is dense.
             indexer_kwargs["skip_prefill_selection"] = True
+        elif (
+            isinstance(self.indexer, QSAIndexer)
+            and self._can_use_direct_qsa_block_indices(
+                hidden_states,
+                forward_batch,
+                sparse_backend,
+                capture_indices,
+                select_row_indices,
+            )
+        ):
+            # Feed compressed [rows, 512] block indices directly into SM70
+            # grouped-12 plan_g12_page4_kernel, skipping expand_qsa_block_indices
+            # and the 67 MB [rows, 2051] materialization.
+            indexer_kwargs["return_block_indices"] = True
         topk_indices = self.indexer(
             hidden_states,
             positions,
@@ -2088,6 +2102,76 @@ class Qwen4ExpAttentionDecoderLayer(
                 preselected_anchors=select_row_indices,
             )
         return topk_indices
+
+    def _can_use_direct_qsa_block_indices(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        sparse_backend: Any,
+        capture_indices: bool,
+        select_row_indices: Optional[torch.Tensor],
+    ) -> bool:
+        if (
+            not forward_batch.forward_mode.is_extend_without_speculative()
+            or capture_indices
+            or select_row_indices is not None
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.float16
+            or self.num_heads != 4
+            or self.head_dim != 256
+            or self.indexer.compress_ratio != 4
+            or self.indexer.block_topk != 512
+            or self.indexer.token_topk != 2048
+            or sparse_backend is None
+            or getattr(sparse_backend, "page_size", None) != 16
+            or os.environ.get("SGLANG_SM70_QSA_GROUPED_PREFILL", "0") != "1"
+            or os.environ.get("SGLANG_SM70_QSA_HMMA", "1") == "0"
+            or os.environ.get("SGLANG_SM70_QSA_G12", "1") == "0"
+            or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
+        ):
+            return False
+        ext_lens = forward_batch.extend_seq_lens_cpu
+        seq_lens = forward_batch.seq_lens_cpu
+        if (
+            ext_lens is None
+            or seq_lens is None
+            or len(ext_lens) == 0
+            or len(ext_lens) != len(seq_lens)
+            or len(ext_lens) != forward_batch.req_pool_indices.numel()
+        ):
+            return False
+        has_prefix = False
+        total_ext = 0
+        for e, s in zip(ext_lens, seq_lens):
+            ei, si = int(e), int(s)
+            if ei < 0 or ei > 8192:
+                return False
+            if si > ei:
+                has_prefix = True
+            total_ext += ei
+        if not has_prefix or total_ext <= 0:
+            return False
+        pool = getattr(sparse_backend, "token_to_kv_pool", None)
+        if pool is None:
+            return False
+        k_buf = pool.get_key_buffer(self.layer_id)
+        v_buf = pool.get_value_buffer(self.layer_id)
+        if (
+            k_buf.dtype != v_buf.dtype
+            or k_buf.dtype not in (torch.float8_e5m2, torch.float16)
+            or k_buf.ndim != 3
+            or k_buf.shape != v_buf.shape
+            or tuple(k_buf.shape[1:]) != (1, 256)
+            or k_buf.shape[0] % 16 != 0
+            or not k_buf.is_contiguous()
+            or not v_buf.is_contiguous()
+            or not (k_buf.device == hidden_states.device or k_buf.is_pinned())
+        ):
+            return False
+        from sglang.jit_kernel import sm70_grouped_qsa_hmma as _hmma_qsa
+
+        hmma_ext = _hmma_qsa.load_ext()
+        return hmma_ext is not None and hasattr(hmma_ext, "fwd_g12")
 
     def _prepare_qkv_gate(
         self,

@@ -237,7 +237,7 @@ __device__ __forceinline__ void grid_p2p_barrier(
 // ============================================================================
 // 1. NV2 Full-Mesh 1-Barrier ReduceScatter (FP16, up to 24 MB input)
 // ============================================================================
-__global__ void __launch_bounds__(512, 1)
+__global__ void __launch_bounds__(256, 1)
 nv2_reduce_scatter_f16_kernel(
     const __half* __restrict__ inp,
     __half* __restrict__ out,
@@ -249,8 +249,8 @@ nv2_reduce_scatter_f16_kernel(
   const uint32_t slot = step % kPullSlots;
   const size_t slot_off = (size_t)slot * kPullSlotBytes;
   const uint32_t shard_u4 = total_u4 >> 2;
-  const uint32_t tid = blockIdx.x * 512u + threadIdx.x;
-  const uint32_t stride = kPullCTAs * 512u;
+  const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
+  const uint32_t stride = kPullCTAs * 256u;
 
   const int p1 = (rank + 1) & 3;
   const int p2 = (rank + 2) & 3;
@@ -365,40 +365,12 @@ nv2_all_reduce_2shot_f16_kernel(
   const uint32_t slot2 = step2 % kPullSlots;
   const size_t slot2_off = (size_t)slot2 * kPullSlotBytes;
 
-  const uint4* src = reinterpret_cast<const uint4*>(inp);
-  uint4* my_slot1 = reinterpret_cast<uint4*>(ptrs.data[rank] + slot1_off);
-  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
   const uint32_t stride = kPullCTAs * 256u;
-
-  for (uint32_t i = tid; i < total_u4; i += stride) {
-    my_slot1[i] = src[i];
-  }
-  grid_p2p_barrier(ptrs, rank, step1);
-
-  const uint32_t base_chunk = (total_u4 + kNumGPU - 1) / kNumGPU;
-  const uint32_t my_start = min((uint32_t)rank * base_chunk, total_u4);
-  const uint32_t my_end = min(my_start + base_chunk, total_u4);
-  const uint32_t my_len = my_end - my_start;
-
+  const uint32_t base_chunk = (total_u4 + kNumGPU - 1u) / kNumGPU;
   const int p1 = (rank + 1) & 3;
   const int p2 = (rank + 2) & 3;
   const int p3 = (rank + 3) & 3;
-
-  const uint4* s0 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot1_off) + my_start;
-  const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[p1] + slot1_off) + my_start;
-  const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[p2] + slot1_off) + my_start;
-  const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[p3] + slot1_off) + my_start;
-
-  uint4* my_slot2 = reinterpret_cast<uint4*>(ptrs.data[rank] + slot2_off);
-  uint4* dst = reinterpret_cast<uint4*>(out);
-
-  for (uint32_t i = tid; i < my_len; i += stride) {
-    const uint4 res = add_4_f16_u4(s0[i], s1[i], s2[i], s3[i]);
-    my_slot2[i] = res;
-    dst[my_start + i] = res;
-  }
-
-  grid_p2p_barrier(ptrs, rank, step2);
 
   const uint32_t p1_s = min((uint32_t)p1 * base_chunk, total_u4);
   const uint32_t p1_n = min(p1_s + base_chunk, total_u4) - p1_s;
@@ -406,12 +378,44 @@ nv2_all_reduce_2shot_f16_kernel(
   const uint32_t p2_n = min(p2_s + base_chunk, total_u4) - p2_s;
   const uint32_t p3_s = min((uint32_t)p3 * base_chunk, total_u4);
   const uint32_t p3_n = min(p3_s + base_chunk, total_u4) - p3_s;
-
-  const uint4* r1 = reinterpret_cast<const uint4*>(ptrs.data[p1] + slot2_off);
-  const uint4* r2 = reinterpret_cast<const uint4*>(ptrs.data[p2] + slot2_off);
-  const uint4* r3 = reinterpret_cast<const uint4*>(ptrs.data[p3] + slot2_off);
-
   const uint32_t max_n = max(p1_n, max(p2_n, p3_n));
+
+  // Shot 1: Direct 3-peer NV2 Push Reduce-Scatter (eliminates full-tensor local slot1 copy!)
+  const uint4* src = reinterpret_cast<const uint4*>(inp);
+  uint4* d1 = reinterpret_cast<uint4*>(ptrs.data[p1] + slot1_off) + (size_t)rank * base_chunk;
+  uint4* d2 = reinterpret_cast<uint4*>(ptrs.data[p2] + slot1_off) + (size_t)rank * base_chunk;
+  uint4* d3 = reinterpret_cast<uint4*>(ptrs.data[p3] + slot1_off) + (size_t)rank * base_chunk;
+  for (uint32_t i = tid; i < max_n; i += stride) {
+    if (i < p1_n) d1[i] = src[p1_s + i];
+    if (i < p2_n) d2[i] = src[p2_s + i];
+    if (i < p3_n) d3[i] = src[p3_s + i];
+  }
+  grid_p2p_barrier(ptrs, rank, step1);
+
+  // Shot 2: 100% local HBM reduction + direct 3-peer NV2 Push All-Gather
+  const uint32_t my_start = min((uint32_t)rank * base_chunk, total_u4);
+  const uint32_t my_len = min(my_start + base_chunk, total_u4) - my_start;
+  const uint4* s0 = src + my_start;
+  const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot1_off) + (size_t)p1 * base_chunk;
+  const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot1_off) + (size_t)p2 * base_chunk;
+  const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot1_off) + (size_t)p3 * base_chunk;
+  uint4* dst = reinterpret_cast<uint4*>(out);
+  uint4* q1 = reinterpret_cast<uint4*>(ptrs.data[p1] + slot2_off) + (size_t)rank * base_chunk;
+  uint4* q2 = reinterpret_cast<uint4*>(ptrs.data[p2] + slot2_off) + (size_t)rank * base_chunk;
+  uint4* q3 = reinterpret_cast<uint4*>(ptrs.data[p3] + slot2_off) + (size_t)rank * base_chunk;
+  for (uint32_t i = tid; i < my_len; i += stride) {
+    const uint4 res = add_4_f16_u4(s0[i], s1[i], s2[i], s3[i]);
+    dst[my_start + i] = res;
+    q1[i] = res;
+    q2[i] = res;
+    q3[i] = res;
+  }
+  grid_p2p_barrier(ptrs, rank, step2);
+
+  // Local HBM copy of peer reduced shards into out
+  const uint4* r1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot2_off) + (size_t)p1 * base_chunk;
+  const uint4* r2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot2_off) + (size_t)p2 * base_chunk;
+  const uint4* r3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot2_off) + (size_t)p3 * base_chunk;
   for (uint32_t i = tid; i < max_n; i += stride) {
     if (i < p1_n) dst[p1_s + i] = r1[i];
     if (i < p2_n) dst[p2_s + i] = r2[i];
@@ -2365,7 +2369,7 @@ nv2_moe_sum_add_reduce_scatter_f16_kernel(
 //      shared_out   : [M, H] FP16 (optional, may be nullptr)
 //      out_local    : [M/4, H] FP16
 // ============================================================================
-__global__ void __launch_bounds__(512, 2)
+__global__ void __launch_bounds__(512, 1)
 nv2_moe_unpermute_add_reduce_scatter_f16_kernel(
     const __half* __restrict__ sorted_out,
     const float* __restrict__ topk_weights,
@@ -2672,7 +2676,7 @@ void nv2_reduce_scatter_f16(torch::Tensor out, torch::Tensor inp) {
   c10::cuda::CUDAGuard guard(inp.device());
   const uint32_t total_u4 = static_cast<uint32_t>(inp.numel() >> 3);
   auto stream = at::cuda::getCurrentCUDAStream().stream();
-  nv2_reduce_scatter_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
+  nv2_reduce_scatter_f16_kernel<<<kPullCTAs, 256, 0, stream>>>(
       reinterpret_cast<const __half*>(inp.data_ptr()),
       reinterpret_cast<__half*>(out.data_ptr()),
       make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, total_u4);
@@ -3883,7 +3887,7 @@ hc_gate_dot4_f16_kernel(
 //   complete row across all 4 branches while x0..x3 are ALREADY in registers,
 //   computing gate_logits[m, 0..3] overlapped 100% with the 3-peer NVLink push!
 // ============================================================================
-__global__ void __launch_bounds__(512, 1)
+__global__ void __launch_bounds__(256, 1)
 nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
     const __half* __restrict__ up,
     const __half* __restrict__ x,
@@ -3918,13 +3922,12 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
   uint4* peer2 = reinterpret_cast<uint4*>(ptrs.data[p2] + slot_off) + (size_t)rank * shard_u4;
   uint4* peer3 = reinterpret_cast<uint4*>(ptrs.data[p3] + slot_off) + (size_t)rank * shard_u4;
 
-  // h_u4 == 256 (H == 2048): threadIdx.x < 256 -> half 0 (row0), >= 256 -> half 1 (row1)
-  const uint32_t half = threadIdx.x >> 8;     // 0 or 1
-  const uint32_t hu = threadIdx.x & 255u;     // 0..255
-  const uint32_t w_in_half = hu >> 5;         // 0..7
+  // h_u4 == 256 (H == 2048): 256 threads = 1 full row/iter (zero cross-row sync, optimal NV2 TX pressure!)
+  const uint32_t hu = threadIdx.x;        // 0..255
+  const uint32_t w_id = hu >> 5;          // 0..7
   const uint32_t lane = hu & 31u;
 
-  __shared__ float s_g[2][8][4];
+  __shared__ float s_g[8][4];
 
   auto dot_u4 = [](uint4 xv, uint4 wv) -> float {
     float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
@@ -3941,37 +3944,31 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
            fmaf(x3.x, w3.x, x3.y * w3.y)))))));
   };
 
-  // Preload inject weights for this thread's col `hu` across all 4 branches x 4 gates (16 uint4? Too many regs: __ldg from L1!)
-  for (uint32_t row_base = blockIdx.x * 2u; row_base < M_local; row_base += kPullCTAs * 2u) {
-    const uint32_t m = row_base + half;
-    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-    if (m < M_local) {
-      const uint32_t i = m * 256u + hu;
-      const size_t base = (size_t)m * 1024u + hu;
-      const uint4 x0 = x_u4[base];
-      const uint4 x1 = x_u4[base + 256u];
-      const uint4 x2 = x_u4[base + 512u];
-      const uint4 x3 = x_u4[base + 768u];
-      const uint4 y = hc_sig_mul_mean_u4(
-          up_u4[base], x0,
-          up_u4[base + 256u], x1,
-          up_u4[base + 512u], x2,
-          up_u4[base + 768u], x3);
-      dst_self[i] = y;
-      peer1[i] = y;
-      peer2[i] = y;
-      peer3[i] = y;
+  for (uint32_t m = blockIdx.x; m < M_local; m += kPullCTAs) {
+    const uint32_t i = m * 256u + hu;
+    const size_t base = (size_t)m * 1024u + hu;
+    const uint4 x0 = x_u4[base];
+    const uint4 x1 = x_u4[base + 256u];
+    const uint4 x2 = x_u4[base + 512u];
+    const uint4 x3 = x_u4[base + 768u];
+    const uint4 y = hc_sig_mul_mean_u4(
+        up_u4[base], x0,
+        up_u4[base + 256u], x1,
+        up_u4[base + 512u], x2,
+        up_u4[base + 768u], x3);
+    dst_self[i] = y;
+    peer1[i] = y;
+    peer2[i] = y;
+    peer3[i] = y;
 
-      // Accumulate 4 gate dot products from registers x0..x3 (inject_weight is 64KB, 100% L1!)
-      g0 = dot_u4(x0, __ldg(w0_u4 + hu)) + dot_u4(x1, __ldg(w0_u4 + 256u + hu)) +
-           dot_u4(x2, __ldg(w0_u4 + 512u + hu)) + dot_u4(x3, __ldg(w0_u4 + 768u + hu));
-      g1 = dot_u4(x0, __ldg(w1_u4 + hu)) + dot_u4(x1, __ldg(w1_u4 + 256u + hu)) +
-           dot_u4(x2, __ldg(w1_u4 + 512u + hu)) + dot_u4(x3, __ldg(w1_u4 + 768u + hu));
-      g2 = dot_u4(x0, __ldg(w2_u4 + hu)) + dot_u4(x1, __ldg(w2_u4 + 256u + hu)) +
-           dot_u4(x2, __ldg(w2_u4 + 512u + hu)) + dot_u4(x3, __ldg(w2_u4 + 768u + hu));
-      g3 = dot_u4(x0, __ldg(w3_u4 + hu)) + dot_u4(x1, __ldg(w3_u4 + 256u + hu)) +
-           dot_u4(x2, __ldg(w3_u4 + 512u + hu)) + dot_u4(x3, __ldg(w3_u4 + 768u + hu));
-    }
+    float g0 = dot_u4(x0, __ldg(w0_u4 + hu)) + dot_u4(x1, __ldg(w0_u4 + 256u + hu)) +
+               dot_u4(x2, __ldg(w0_u4 + 512u + hu)) + dot_u4(x3, __ldg(w0_u4 + 768u + hu));
+    float g1 = dot_u4(x0, __ldg(w1_u4 + hu)) + dot_u4(x1, __ldg(w1_u4 + 256u + hu)) +
+               dot_u4(x2, __ldg(w1_u4 + 512u + hu)) + dot_u4(x3, __ldg(w1_u4 + 768u + hu));
+    float g2 = dot_u4(x0, __ldg(w2_u4 + hu)) + dot_u4(x1, __ldg(w2_u4 + 256u + hu)) +
+               dot_u4(x2, __ldg(w2_u4 + 512u + hu)) + dot_u4(x3, __ldg(w2_u4 + 768u + hu));
+    float g3 = dot_u4(x0, __ldg(w3_u4 + hu)) + dot_u4(x1, __ldg(w3_u4 + 256u + hu)) +
+               dot_u4(x2, __ldg(w3_u4 + 512u + hu)) + dot_u4(x3, __ldg(w3_u4 + 768u + hu));
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
       g0 += __shfl_xor_sync(0xffffffffu, g0, off);
@@ -3980,16 +3977,16 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
       g3 += __shfl_xor_sync(0xffffffffu, g3, off);
     }
     if (lane == 0u) {
-      s_g[half][w_in_half][0] = g0;
-      s_g[half][w_in_half][1] = g1;
-      s_g[half][w_in_half][2] = g2;
-      s_g[half][w_in_half][3] = g3;
+      s_g[w_id][0] = g0;
+      s_g[w_id][1] = g1;
+      s_g[w_id][2] = g2;
+      s_g[w_id][3] = g3;
     }
     __syncthreads();
-    if (w_in_half == 0u && lane < 4u && m < M_local) {
+    if (w_id == 0u && lane < 4u) {
       float sum = 0.0f;
 #pragma unroll
-      for (int w = 0; w < 8; ++w) sum += s_g[half][w][lane];
+      for (int w = 0; w < 8; ++w) sum += s_g[w][lane];
       gate_out[(size_t)m * 4u + lane] = __float2half_rn(sum);
     }
   }
@@ -3997,8 +3994,8 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
   grid_p2p_barrier(ptrs, rank, step);
 
   if (out != nullptr) {
-    const uint32_t tid = blockIdx.x * 512u + threadIdx.x;
-    const uint32_t stride = kPullCTAs * 512u;
+    const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t stride = kPullCTAs * 256u;
     const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p1 * shard_u4;
     const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p2 * shard_u4;
     const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p3 * shard_u4;
@@ -4026,8 +4023,7 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
 //   HBM reads = -1.96 GB/chunk = -2.2 ms/chunk!).
 // ============================================================================
 template <int H>
-__global__ void __launch_bounds__(H / 16, 4)
-hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel(
+__global__ void hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel(
     const __half* __restrict__ y,
     const __half* __restrict__ residual,
     const __half* __restrict__ gate_logits,  // [M, 4]
@@ -4035,33 +4031,38 @@ hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel(
     __half* __restrict__ out,                // [M, 4*H]
     __half* __restrict__ normed,             // [M, 4*H]
     float eps) {
-  constexpr int kThreads = H / 16;  // 128 for H=2048, 160 for H=2560
-  constexpr int kWarps = kThreads / 32;
+  // 4-branch-parallel SMEM-broadcast-Y kernel (512T for H=2048, 640T for H=2560):
+  // Loads y[row, :] ONCE into 4-5 KB SMEM, runs all 4 branches concurrently with
+  // 2 barriers instead of 8 and 40 regs/0 spills (~761 GB/s prefill, -35% decode).
+  constexpr int kHU4 = H / 8;          // 256 (H=2048) or 320 (H=2560)
+  constexpr int kTPerB = H / 16;       // 128 (H=2048) or 160 (H=2560)
+  constexpr int kWPerB = kTPerB / 32;  // 4 or 5
   const int row = blockIdx.x;
-  const int t = threadIdx.x;
-  const int warp_id = t >> 5;
-  const int lane_id = t & 31;
+  const int tid = threadIdx.x;
+  const int b = tid / kTPerB;
+  const int t = tid - b * kTPerB;
+  const int wb = t >> 5;
+  const int lane = t & 31;
 
-  // Load y[row, :] ONCE into 2 uint4 registers!
-  const uint4* yp = reinterpret_cast<const uint4*>(y + (size_t)row * H);
-  const uint4 y_vec0 = __ldg(yp + t);
-  const uint4 y_vec1 = __ldg(yp + t + kThreads);
+  __shared__ uint4 s_y[kHU4];
+  __shared__ float s_sq[4][kWPerB];
+  if (tid < kHU4) {
+    s_y[tid] = __ldg(reinterpret_cast<const uint4*>(y + (size_t)row * H) + tid);
+  }
+  __syncthreads();
 
-  // Load all 4 gate scalars ONCE!
-  const __half2 g01 = __ldg(reinterpret_cast<const __half2*>(gate_logits + (size_t)row * 4));
-  const __half2 g23 = __ldg(reinterpret_cast<const __half2*>(gate_logits + (size_t)row * 4 + 2));
-  const float2 gf01 = __half22float2(g01);
-  const float2 gf23 = __half22float2(g23);
-  const float a_arr[4] = {
-      2.0f / (1.0f + __expf(-gf01.x * 0.25f)),
-      2.0f / (1.0f + __expf(-gf01.y * 0.25f)),
-      2.0f / (1.0f + __expf(-gf23.x * 0.25f)),
-      2.0f / (1.0f + __expf(-gf23.y * 0.25f)),
-  };
+  const uint4 y0 = s_y[t];
+  const uint4 y1 = s_y[t + kTPerB];
+  const float g = __half2float(__ldg(gate_logits + (size_t)row * 4 + b));
+  const float a = 2.0f / (1.0f + __expf(-g * 0.25f));
 
-  __shared__ float smem[8];
+  const uint4* rp = reinterpret_cast<const uint4*>(residual + (size_t)row * (4 * H) + (size_t)b * H);
+  const uint4* gp = reinterpret_cast<const uint4*>(gamma + (size_t)b * H);
+  uint4* op = reinterpret_cast<uint4*>(out + (size_t)row * (4 * H) + (size_t)b * H);
+  uint4* np = reinterpret_cast<uint4*>(normed + (size_t)row * (4 * H) + (size_t)b * H);
 
-  auto comb_u4 = [](uint4 rv, uint4 yv, float a, float& sq) -> uint4 {
+  float sq = 0.0f;
+  auto comb_u4 = [a, &sq](uint4 rv, uint4 yv) -> uint4 {
     auto step = [a, &sq](uint32_t r32, uint32_t y32) -> uint32_t {
       float2 fr = __half22float2(*reinterpret_cast<const __half2*>(&r32));
       float2 fy = __half22float2(*reinterpret_cast<const __half2*>(&y32));
@@ -4077,8 +4078,24 @@ hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel(
     o.w = step(rv.w, yv.w);
     return o;
   };
+  const uint4 x0 = comb_u4(__ldg(rp + t), y0);
+  const uint4 x1 = comb_u4(__ldg(rp + t + kTPerB), y1);
+  op[t] = x0;
+  op[t + kTPerB] = x1;
 
-  auto norm_u4 = [](uint4 xv, uint4 wv, float inv_rms) -> uint4 {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off);
+  }
+  if (lane == 0) s_sq[b][wb] = sq;
+  __syncthreads();
+
+  float total_sq = 0.0f;
+#pragma unroll
+  for (int w = 0; w < kWPerB; ++w) total_sq += s_sq[b][w];
+  const float inv_rms = rsqrtf(total_sq * (1.0f / float(H)) + eps);
+
+  auto norm_u4 = [inv_rms](uint4 xv, uint4 wv) -> uint4 {
     auto step = [inv_rms](uint32_t x32, uint32_t w32) -> uint32_t {
       float2 fx = __half22float2(*reinterpret_cast<const __half2*>(&x32));
       float2 fw = __half22float2(*reinterpret_cast<const __half2*>(&w32));
@@ -4093,47 +4110,8 @@ hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel(
     o.w = step(xv.w, wv.w);
     return o;
   };
-
-#pragma unroll
-  for (int branch = 0; branch < 4; ++branch) {
-    const float a = a_arr[branch];
-    const uint4* rp = reinterpret_cast<const uint4*>(residual + (size_t)row * (4 * H) + (size_t)branch * H);
-    const uint4* gp = reinterpret_cast<const uint4*>(gamma + (size_t)branch * H);
-    uint4* op = reinterpret_cast<uint4*>(out + (size_t)row * (4 * H) + (size_t)branch * H);
-    uint4* np = reinterpret_cast<uint4*>(normed + (size_t)row * (4 * H) + (size_t)branch * H);
-
-    float sum_sq = 0.0f;
-    const uint4 rv0 = __ldg(rp + t);
-    const uint4 rv1 = __ldg(rp + t + kThreads);
-    const uint4 w0 = __ldg(gp + t);
-    const uint4 w1 = __ldg(gp + t + kThreads);
-    const uint4 x0 = comb_u4(rv0, y_vec0, a, sum_sq);
-    const uint4 x1 = comb_u4(rv1, y_vec1, a, sum_sq);
-    op[t] = x0;
-    op[t + kThreads] = x1;
-
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
-    }
-    if (lane_id == 0) smem[warp_id] = sum_sq;
-    __syncthreads();
-    if (warp_id == 0) {
-      float v = (lane_id < kWarps) ? smem[lane_id] : 0.0f;
-#pragma unroll
-      for (int off = 4; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, off);
-      }
-      if (lane_id == 0) {
-        smem[0] = rsqrtf(v * (1.0f / float(H)) + eps);
-      }
-    }
-    __syncthreads();
-    const float inv_rms = smem[0];
-    np[t] = norm_u4(x0, w0, inv_rms);
-    np[t + kThreads] = norm_u4(x1, w1, inv_rms);
-    if (branch < 3) __syncthreads();
-  }
+  np[t] = norm_u4(x0, __ldg(gp + t));
+  np[t + kTPerB] = norm_u4(x1, __ldg(gp + t + kTPerB));
 }
 
 void hc_combine_norm_large_m_f16(
@@ -4169,7 +4147,7 @@ void hc_combine_norm_large_m_f16(
         reinterpret_cast<const __half*>(normed_residual.data_ptr()),
         reinterpret_cast<const __half*>(inject_weight.data_ptr()),
         reinterpret_cast<__half*>(gate_buf.data_ptr()));
-    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2048><<<M, 128, 0, stream>>>(
+    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2048><<<M, 512, 0, stream>>>(
         reinterpret_cast<const __half*>(y.data_ptr()),
         reinterpret_cast<const __half*>(residual.data_ptr()),
         reinterpret_cast<const __half*>(gate_buf.data_ptr()),
@@ -4182,7 +4160,7 @@ void hc_combine_norm_large_m_f16(
         reinterpret_cast<const __half*>(normed_residual.data_ptr()),
         reinterpret_cast<const __half*>(inject_weight.data_ptr()),
         reinterpret_cast<__half*>(gate_buf.data_ptr()));
-    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2560><<<M, 160, 0, stream>>>(
+    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2560><<<M, 640, 0, stream>>>(
         reinterpret_cast<const __half*>(y.data_ptr()),
         reinterpret_cast<const __half*>(residual.data_ptr()),
         reinterpret_cast<const __half*>(gate_buf.data_ptr()),
@@ -4214,7 +4192,7 @@ void nv2_hc_sig_mul_mean_push_ag_gate_f16(
   TORCH_CHECK(gate_out.size(0) == static_cast<int64_t>(M_local) && gate_out.size(1) == 4);
   if (M_local == 0) return;
   auto stream = at::cuda::getCurrentCUDAStream().stream();
-  nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
+  nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 256, 0, stream>>>(
       reinterpret_cast<const __half*>(up.data_ptr()),
       reinterpret_cast<const __half*>(x.data_ptr()),
       reinterpret_cast<const __half*>(inject_weight.data_ptr()),
@@ -4242,7 +4220,7 @@ torch::Tensor nv2_hc_sig_mul_mean_push_ag_gate_zc_f16(
   if (status == cudaStreamCaptureStatusNone && total_bytes <= kPullSlotBytes) {
     const int zc_slot = kPullSlots + static_cast<int>(g_ctx.zc_toggle++ & 1ull);
     const size_t slot_off = static_cast<size_t>(zc_slot) * kPullSlotBytes;
-    nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
+    nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 256, 0, stream>>>(
         reinterpret_cast<const __half*>(up.data_ptr()),
         reinterpret_cast<const __half*>(x.data_ptr()),
         reinterpret_cast<const __half*>(inject_weight.data_ptr()),
@@ -4254,7 +4232,7 @@ torch::Tensor nv2_hc_sig_mul_mean_push_ag_gate_zc_f16(
         view_ptr, {static_cast<int64_t>(M_local) * 4, 2048}, opts);
   }
   auto out = torch::empty({static_cast<int64_t>(M_local) * 4, 2048}, opts);
-  nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
+  nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 256, 0, stream>>>(
       reinterpret_cast<const __half*>(up.data_ptr()),
       reinterpret_cast<const __half*>(x.data_ptr()),
       reinterpret_cast<const __half*>(inject_weight.data_ptr()),
@@ -4278,7 +4256,7 @@ void hc_combine_norm_precomputed_gate_f16(
   if (M == 0) return;
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   if (H == 2048) {
-    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2048><<<M, 128, 0, stream>>>(
+    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2048><<<M, 512, 0, stream>>>(
         reinterpret_cast<const __half*>(y.data_ptr()),
         reinterpret_cast<const __half*>(residual.data_ptr()),
         reinterpret_cast<const __half*>(gate_buf.data_ptr()),
@@ -4287,7 +4265,7 @@ void hc_combine_norm_precomputed_gate_f16(
         reinterpret_cast<__half*>(normed.data_ptr()),
         static_cast<float>(eps));
   } else {
-    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2560><<<M, 160, 0, stream>>>(
+    hc_apply_gate_gemma_rmsnorm_4branch_f16_kernel<2560><<<M, 640, 0, stream>>>(
         reinterpret_cast<const __half*>(y.data_ptr()),
         reinterpret_cast<const __half*>(residual.data_ptr()),
         reinterpret_cast<const __half*>(gate_buf.data_ptr()),

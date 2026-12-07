@@ -610,7 +610,63 @@ plan_g12_page4_kernel(
     }
   };
 
-  {
+  if (width == 512) {
+    // Direct compressed block_indices [rows, 512] fast path (compress_ratio=4):
+    // Eliminates expand_qsa_block_indices + 67 MB [rows, 2051] write/read!
+    constexpr int total_b4 = 12 * 128;  // 1536 int4 loads across 1024 threads (~2 iters!)
+    for (int it = tid; it < total_b4; it += 1024) {
+      const int lr = it >> 7;
+      const int col4 = (it & 127) << 2;
+      const int r = row0 + lr;
+      if (r >= rows) continue;
+      const int visible = total_seq_len - rows + r + 1;
+      if (visible <= 0) continue;
+      const int4 b4 = __ldg(reinterpret_cast<const int4*>(
+          indices + static_cast<int64_t>(r) * 512 + col4));
+      const int bvals[4] = {b4.x, b4.y, b4.z, b4.w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int b = bvals[k];
+        if (b < 0) continue;
+        const int tok0 = b << 2;
+        if (tok0 >= visible) continue;
+        const int log_p16 = p16_pow2 ? (b >> 2) : (tok0 / page_size);
+        if (log_p16 < 0 || log_p16 >= num_pages16) continue;
+        const int phys_p16 = __ldg(blocks + log_p16);
+        if (phys_p16 < 0) continue;
+        const int phys_p4 = p16_pow2
+            ? (phys_p16 * 4 + (b & 3))
+            : (phys_p16 * sub_pages + ((tok0 - log_p16 * page_size) >> 2));
+        const uint32_t nib = (tok0 + 3 < visible)
+            ? 0xFu
+            : ((1u << (visible - tok0)) - 1u);
+        insert_p4_32(phys_p4, lr, nib);
+      }
+    }
+    if (tid < 12) {
+      const int lr = tid;
+      const int r = row0 + lr;
+      if (r < rows) {
+        const int visible = total_seq_len - rows + r + 1;
+        const int tail_count = visible & 3;
+        if (visible > 0 && tail_count > 0) {
+          const int b = visible >> 2;
+          const int tok0 = b << 2;
+          const int log_p16 = p16_pow2 ? (b >> 2) : (tok0 / page_size);
+          if (log_p16 >= 0 && log_p16 < num_pages16) {
+            const int phys_p16 = __ldg(blocks + log_p16);
+            if (phys_p16 >= 0) {
+              const int phys_p4 = p16_pow2
+                  ? (phys_p16 * 4 + (b & 3))
+                  : (phys_p16 * sub_pages + ((tok0 - log_p16 * page_size) >> 2));
+              const uint32_t nib = (1u << tail_count) - 1u;
+              insert_p4_32(phys_p4, lr, nib);
+            }
+          }
+        }
+      }
+    }
+  } else {
     const int width4 = width >> 2;
     const int total_q4 = 12 * width4;
     const bool w4_512 = (width4 == 512);

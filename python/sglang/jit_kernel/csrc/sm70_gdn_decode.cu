@@ -3060,6 +3060,275 @@ void mamba_state_scatter_with_mask(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+// ---------------------------------------------------------------------------
+// Native SM70 row-major causal_conv1d_fwd (width=4, FP16, 1 row/CTA fast path)
+// Consumes row-major mixed_qkv [T, dim] (arbitrary row stride >= dim, % 8 == 0)
+// directly with zero transpose:
+//   - blockIdx.x == 0 handles edge rows rel_t = 0..min(3,seqlen)-1 AND updates
+//     conv_states[slot] in-place (zero inter-CTA race!).
+//   - blockIdx.x >= 1 handles rel_t = blockIdx.x + 2 with 4 parallel LDG.E.128
+//     loads (adjacent rows hit Volta 6 MB L2 cache -> ~711 GB/s, 91% of raw copy).
+// ---------------------------------------------------------------------------
+template <bool SINGLE_SEQ, bool HAS_BIAS, bool SILU>
+__global__ void gdn_causal_conv1d_fwd_f16_kernel(
+    const __half* __restrict__ x,
+    const __half* __restrict__ w,
+    const __half* __restrict__ bias,
+    __half* __restrict__ conv_states,
+    const int32_t* __restrict__ cache_idx,
+    const bool* __restrict__ has_init,
+    const int32_t* __restrict__ q_start,
+    __half* __restrict__ out,
+    int single_seqlen,
+    int dim,
+    int64_t x_stride,
+    int64_t s_stride_seq,
+    int64_t s_stride_dim,
+    int64_t s_stride_tok,
+    int pad_slot_id) {
+  const int c = (blockIdx.y * 256 + threadIdx.x) * 8;
+  if (c >= dim) return;
+
+  const int b = SINGLE_SEQ ? 0 : static_cast<int>(blockIdx.z);
+  const int seq_start = SINGLE_SEQ ? 0 : __ldg(q_start + b);
+  const int seq_end = SINGLE_SEQ ? single_seqlen : __ldg(q_start + b + 1);
+  const int seqlen = seq_end - seq_start;
+
+  if (__builtin_expect(blockIdx.x > 0, 1)) {
+    const int rel_t = static_cast<int>(blockIdx.x) + 2;
+    if constexpr (!SINGLE_SEQ) {
+      if (rel_t >= seqlen) return;
+      if (conv_states != nullptr && cache_idx != nullptr &&
+          __ldg(cache_idx + b) == pad_slot_id) {
+        return;
+      }
+    }
+    const int64_t row = static_cast<int64_t>(seq_start + rel_t);
+    const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(x + row * x_stride + c));
+    const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(x + (row - 1) * x_stride + c));
+    const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(x + (row - 2) * x_stride + c));
+    const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(x + (row - 3) * x_stride + c));
+    const __half2* h0 = reinterpret_cast<const __half2*>(&v0);
+    const __half2* h1 = reinterpret_cast<const __half2*>(&v1);
+    const __half2* h2 = reinterpret_cast<const __half2*>(&v2);
+    const __half2* h3 = reinterpret_cast<const __half2*>(&v3);
+    const uint4* wp = reinterpret_cast<const uint4*>(w + c * 4);
+    const uint4 bv = HAS_BIAS ? __ldg(reinterpret_cast<const uint4*>(bias + c))
+                              : make_uint4(0, 0, 0, 0);
+    const __half2* hb = reinterpret_cast<const __half2*>(&bv);
+    __half2 ho[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const uint4 wv = __ldg(wp + p);
+      const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
+      const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
+      const float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
+      const float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
+      const float2 x0 = __half22float2(h0[p]);
+      const float2 x1 = __half22float2(h1[p]);
+      const float2 x2 = __half22float2(h2[p]);
+      const float2 x3 = __half22float2(h3[p]);
+      float a0 = HAS_BIAS ? __half22float2(hb[p]).x : 0.0f;
+      float a1 = HAS_BIAS ? __half22float2(hb[p]).y : 0.0f;
+      a0 = fmaf(x3.x, wf1.y, fmaf(x2.x, wf1.x, fmaf(x1.x, wf0.y, fmaf(x0.x, wf0.x, a0))));
+      a1 = fmaf(x3.y, wf3.y, fmaf(x2.y, wf3.x, fmaf(x1.y, wf2.y, fmaf(x0.y, wf2.x, a1))));
+      if constexpr (SILU) {
+        a0 = a0 * __frcp_rn(1.0f + __expf(-a0));
+        a1 = a1 * __frcp_rn(1.0f + __expf(-a1));
+      }
+      ho[p] = __halves2half2(__float2half_rn(a0), __float2half_rn(a1));
+    }
+    *reinterpret_cast<uint4*>(out + row * dim + c) = *reinterpret_cast<const uint4*>(ho);
+    return;
+  }
+
+  // blockIdx.x == 0: handle rows 0..min(3, seqlen)-1 and update conv_states[slot].
+  if (seqlen <= 0) return;
+  int slot = b;
+  if (conv_states != nullptr && cache_idx != nullptr) {
+    slot = cache_idx[b];
+    if (slot == pad_slot_id) return;
+  }
+  const bool use_init = (conv_states != nullptr) && (has_init == nullptr || has_init[b]);
+  __half s0[8], s1[8], s2[8];
+  if (use_init) {
+    const __half* sb = conv_states + static_cast<int64_t>(slot) * s_stride_seq + c * s_stride_dim;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      s0[i] = sb[i * s_stride_dim + 0 * s_stride_tok];
+      s1[i] = sb[i * s_stride_dim + 1 * s_stride_tok];
+      s2[i] = sb[i * s_stride_dim + 2 * s_stride_tok];
+    }
+  } else {
+    *reinterpret_cast<uint4*>(s0) = make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(s1) = make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(s2) = make_uint4(0, 0, 0, 0);
+  }
+  uint4 r0 = *reinterpret_cast<const uint4*>(s0);
+  uint4 r1 = *reinterpret_cast<const uint4*>(s1);
+  uint4 r2 = *reinterpret_cast<const uint4*>(s2);
+
+  const uint4* wp = reinterpret_cast<const uint4*>(w + c * 4);
+  const uint4 bv = HAS_BIAS ? __ldg(reinterpret_cast<const uint4*>(bias + c))
+                            : make_uint4(0, 0, 0, 0);
+  const __half2* hb = reinterpret_cast<const __half2*>(&bv);
+
+  const int n_edge = min(3, seqlen);
+  for (int dt = 0; dt < n_edge; ++dt) {
+    const int64_t row = static_cast<int64_t>(seq_start + dt);
+    const uint4 r3 = __ldg(reinterpret_cast<const uint4*>(x + row * x_stride + c));
+    const __half2* h0 = reinterpret_cast<const __half2*>(&r0);
+    const __half2* h1 = reinterpret_cast<const __half2*>(&r1);
+    const __half2* h2 = reinterpret_cast<const __half2*>(&r2);
+    const __half2* h3 = reinterpret_cast<const __half2*>(&r3);
+    __half2 ho[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const uint4 wv = __ldg(wp + p);
+      const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
+      const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
+      const float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
+      const float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
+      const float2 x0 = __half22float2(h0[p]);
+      const float2 x1 = __half22float2(h1[p]);
+      const float2 x2 = __half22float2(h2[p]);
+      const float2 x3 = __half22float2(h3[p]);
+      float a0 = HAS_BIAS ? __half22float2(hb[p]).x : 0.0f;
+      float a1 = HAS_BIAS ? __half22float2(hb[p]).y : 0.0f;
+      a0 = fmaf(x3.x, wf1.y, fmaf(x2.x, wf1.x, fmaf(x1.x, wf0.y, fmaf(x0.x, wf0.x, a0))));
+      a1 = fmaf(x3.y, wf3.y, fmaf(x2.y, wf3.x, fmaf(x1.y, wf2.y, fmaf(x0.y, wf2.x, a1))));
+      if constexpr (SILU) {
+        a0 = a0 * __frcp_rn(1.0f + __expf(-a0));
+        a1 = a1 * __frcp_rn(1.0f + __expf(-a1));
+      }
+      ho[p] = __halves2half2(__float2half_rn(a0), __float2half_rn(a1));
+    }
+    *reinterpret_cast<uint4*>(out + row * dim + c) = *reinterpret_cast<const uint4*>(ho);
+    r0 = r1;
+    r1 = r2;
+    r2 = r3;
+  }
+
+  if (conv_states != nullptr) {
+    if (seqlen > 3) {
+      r0 = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(seq_end - 3) * x_stride + c));
+      r1 = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(seq_end - 2) * x_stride + c));
+      r2 = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(seq_end - 1) * x_stride + c));
+    }
+    const __half* p0 = reinterpret_cast<const __half*>(&r0);
+    const __half* p1 = reinterpret_cast<const __half*>(&r1);
+    const __half* p2 = reinterpret_cast<const __half*>(&r2);
+    __half* sb = conv_states + static_cast<int64_t>(slot) * s_stride_seq + c * s_stride_dim;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      sb[i * s_stride_dim + 0 * s_stride_tok] = p0[i];
+      sb[i * s_stride_dim + 1 * s_stride_tok] = p1[i];
+      sb[i * s_stride_dim + 2 * s_stride_tok] = p2[i];
+    }
+  }
+}
+
+void causal_conv1d_fwd(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    const c10::optional<torch::Tensor>& bias_opt,
+    const c10::optional<torch::Tensor>& conv_states_opt,
+    const torch::Tensor& query_start_loc,
+    const c10::optional<torch::Tensor>& cache_indices_opt,
+    const c10::optional<torch::Tensor>& has_initial_state_opt,
+    torch::Tensor& out,
+    int64_t num_seqs,
+    int64_t max_seqlen,
+    bool single_seq_exact,
+    bool silu,
+    int64_t pad_slot_id) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kHalf && x.dim() == 2);
+  TORCH_CHECK(x.stride(1) == 1 && (x.stride(0) % 8) == 0);
+  TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == torch::kHalf &&
+              weight.is_contiguous() && weight.dim() == 2 && weight.size(1) == 4);
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kHalf &&
+              out.is_contiguous() && out.sizes() == x.sizes());
+  const int dim = static_cast<int>(x.size(1));
+  TORCH_CHECK((dim % 8) == 0 && weight.size(0) == dim);
+  if (num_seqs <= 0 || max_seqlen <= 0 || x.size(0) == 0) return;
+
+  const __half* bias_ptr = nullptr;
+  if (bias_opt.has_value()) {
+    const auto& b = bias_opt.value();
+    TORCH_CHECK(b.is_cuda() && b.scalar_type() == torch::kHalf && b.is_contiguous() && b.numel() == dim);
+    bias_ptr = reinterpret_cast<const __half*>(b.data_ptr<at::Half>());
+  }
+  __half* cs_ptr = nullptr;
+  int64_t s_seq = 0, s_dim = 0, s_tok = 0;
+  if (conv_states_opt.has_value()) {
+    const auto& cs = conv_states_opt.value();
+    TORCH_CHECK(cs.is_cuda() && cs.scalar_type() == torch::kHalf && cs.dim() == 3 &&
+                cs.size(1) == dim && cs.size(2) >= 3);
+    cs_ptr = reinterpret_cast<__half*>(cs.data_ptr<at::Half>());
+    s_seq = cs.stride(0);
+    s_dim = cs.stride(1);
+    s_tok = cs.stride(2);
+  }
+  torch::Tensor ci_i32;
+  const int32_t* ci_ptr = nullptr;
+  if (cache_indices_opt.has_value()) {
+    const auto& ci = cache_indices_opt.value();
+    ci_i32 = (ci.scalar_type() == torch::kInt32 && ci.is_contiguous())
+                 ? ci
+                 : ci.to(torch::kInt32).contiguous();
+    ci_ptr = ci_i32.data_ptr<int32_t>();
+  }
+  const bool* hi_ptr = nullptr;
+  torch::Tensor hi_b;
+  if (has_initial_state_opt.has_value()) {
+    const auto& hi = has_initial_state_opt.value();
+    hi_b = (hi.scalar_type() == torch::kBool && hi.is_contiguous())
+               ? hi
+               : hi.to(torch::kBool).contiguous();
+    hi_ptr = hi_b.data_ptr<bool>();
+  }
+  torch::Tensor qs_i32 = (query_start_loc.scalar_type() == torch::kInt32 &&
+                          query_start_loc.is_contiguous())
+                             ? query_start_loc
+                             : query_start_loc.to(torch::kInt32).contiguous();
+
+  c10::cuda::CUDAGuard guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int grid_x = (max_seqlen <= 3) ? 1 : static_cast<int>(max_seqlen - 2);
+  const int grid_y = (dim + 2047) / 2048;
+  dim3 grid(grid_x, grid_y, static_cast<unsigned int>(num_seqs));
+
+  const __half* x_ptr = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
+  const __half* w_ptr = reinterpret_cast<const __half*>(weight.data_ptr<at::Half>());
+  __half* o_ptr = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
+  const int64_t xs = x.stride(0);
+  const int single_sl = static_cast<int>(max_seqlen);
+  const bool has_bias = (bias_ptr != nullptr);
+
+  auto launch = [&](auto single_tag, auto bias_tag, auto silu_tag) {
+    gdn_causal_conv1d_fwd_f16_kernel<
+        decltype(single_tag)::value,
+        decltype(bias_tag)::value,
+        decltype(silu_tag)::value><<<grid, 256, 0, stream>>>(
+        x_ptr, w_ptr, bias_ptr, cs_ptr, ci_ptr, hi_ptr, qs_i32.data_ptr<int32_t>(),
+        o_ptr, single_sl, dim, xs, s_seq, s_dim, s_tok, static_cast<int>(pad_slot_id));
+  };
+
+  if (single_seq_exact) {
+    if (!has_bias && silu) launch(std::true_type{}, std::false_type{}, std::true_type{});
+    else if (has_bias && silu) launch(std::true_type{}, std::true_type{}, std::true_type{});
+    else if (!has_bias && !silu) launch(std::true_type{}, std::false_type{}, std::false_type{});
+    else launch(std::true_type{}, std::true_type{}, std::false_type{});
+  } else {
+    if (!has_bias && silu) launch(std::false_type{}, std::false_type{}, std::true_type{});
+    else if (has_bias && silu) launch(std::false_type{}, std::true_type{}, std::true_type{});
+    else if (!has_bias && !silu) launch(std::false_type{}, std::false_type{}, std::false_type{});
+    else launch(std::false_type{}, std::true_type{}, std::false_type{});
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace sm70_gdn
 }  // namespace sglang
 
@@ -3073,4 +3342,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("x"), py::arg("z"), py::arg("w"), py::arg("y"), py::arg("Hv"), py::arg("eps"), py::arg("use_sigmoid") = false);
   m.def("qsa_qkv_strided_gemma_rmsnorm", &sglang::sm70_gdn::qsa_qkv_strided_gemma_rmsnorm, "SM70 QSA fused strided Q+K GemmaRMSNorm D=256 FP16");
   m.def("mamba_state_scatter_with_mask", &sglang::sm70_gdn::mamba_state_scatter_with_mask, "SM70 native vectorized mamba state scatter with mask");
+  m.def("causal_conv1d_fwd", &sglang::sm70_gdn::causal_conv1d_fwd, "SM70 native row-major causal_conv1d_fwd width=4 FP16");
 }
