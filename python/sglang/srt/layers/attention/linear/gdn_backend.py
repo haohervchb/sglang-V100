@@ -503,6 +503,38 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # gates directly. State-tracking prefills still use the chunked path
         # below because they also request 64-token checkpoint states.
         if not is_target_verify and self.kernel_dispatcher.supports_packed_extend:
+            sm70_chunk_plan = getattr(forward_metadata, "_sm70_chunk_plan", None)
+            if sm70_chunk_plan is None:
+                ext_cpu = forward_batch.extend_seq_lens_cpu
+                if (
+                    ext_cpu is not None
+                    and len(ext_cpu) == query_start_loc.numel() - 1
+                    and all(int(x) > 0 for x in ext_cpu)
+                    and sum(int(x) for x in ext_cpu) == mixed_qkv.shape[0]
+                ):
+                    n_chunks = [(int(x) + 63) // 64 for x in ext_cpu]
+                    if len(n_chunks) == 1:
+                        nc = n_chunks[0]
+                        ci_cpu = torch.zeros((nc, 2), dtype=torch.int32)
+                        ci_cpu[:, 1] = torch.arange(nc, dtype=torch.int32)
+                        co_cpu = torch.tensor([0, nc], dtype=torch.int32)
+                    else:
+                        parts = [torch.arange(n, dtype=torch.int32) for n in n_chunks]
+                        idx_c = torch.cat(parts)
+                        seq_ids_c = idx_c.eq(0).cumsum(0, dtype=torch.int32) - 1
+                        ci_cpu = torch.stack([seq_ids_c, idx_c], dim=1)
+                        co_list = [0]
+                        acc = 0
+                        for n in n_chunks:
+                            acc += n
+                            co_list.append(acc)
+                        co_cpu = torch.tensor(co_list, dtype=torch.int32)
+                    sm70_chunk_plan = (
+                        ci_cpu.to(device=mixed_qkv.device, non_blocking=True),
+                        co_cpu.to(device=mixed_qkv.device, non_blocking=True),
+                    )
+                    forward_metadata._sm70_chunk_plan = sm70_chunk_plan
+            _ci, _co = sm70_chunk_plan if sm70_chunk_plan is not None else (None, None)
             packed_result = self.kernel_dispatcher.packed_extend(
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -514,6 +546,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
                 store_checkpoints=forward_metadata.has_mamba_track_mask,
+                chunk_indices=_ci,
+                chunk_offsets=_co,
             )
             if packed_result is not None:
                 core_attn_out, _, h = packed_result

@@ -537,7 +537,7 @@ grouped_sparse_page4_hmma_kernel(
 // ---------------------------------------------------------------------------
 constexpr int kG12HTSize = 8000;  // 8000 * 12 B = 96,000 B <= 98,304 B Volta max SMEM
 
-__global__ void __launch_bounds__(512, 1)
+__global__ void __launch_bounds__(1024, 1)
 plan_g12_page4_kernel(
     const int32_t* __restrict__ indices,
     const int32_t* __restrict__ blocks,
@@ -545,6 +545,7 @@ plan_g12_page4_kernel(
     int32_t* __restrict__ out_pages,
     uint64_t* __restrict__ out_masks,
     int32_t* __restrict__ out_lens,
+    int32_t* __restrict__ out_boffs,
     int rows,
     int width,
     int page_size,
@@ -562,10 +563,18 @@ plan_g12_page4_kernel(
   uint32_t* ht_hi = reinterpret_cast<uint32_t*>(raw + kG12HTSize * (sizeof(int32_t) + sizeof(uint32_t)));
   __shared__ int s_out_cnt;
 
-  for (int i = tid; i < kG12HTSize; i += 512) {
-    ht_key[i] = -1;
-    ht_lo[i] = 0u;
-    ht_hi[i] = 0u;
+  {
+    int4* ht_key4 = reinterpret_cast<int4*>(ht_key);
+    uint4* ht_lo4 = reinterpret_cast<uint4*>(ht_lo);
+    uint4* ht_hi4 = reinterpret_cast<uint4*>(ht_hi);
+    constexpr int kHT4 = kG12HTSize / 4;
+    const int4 neg1 = make_int4(-1, -1, -1, -1);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int i = tid; i < kHT4; i += 1024) {
+      ht_key4[i] = neg1;
+      ht_lo4[i] = zero4;
+      ht_hi4[i] = zero4;
+    }
   }
   if (tid == 0) s_out_cnt = 0;
   __syncthreads();
@@ -606,7 +615,7 @@ plan_g12_page4_kernel(
     const int total_q4 = 12 * width4;
     const bool w4_512 = (width4 == 512);
     const bool aligned4 = ((width & 3) == 0);
-    for (int it = tid; it < total_q4; it += 512) {
+    for (int it = tid; it < total_q4; it += 1024) {
       const int lr = w4_512 ? (it >> 9) : (it / width4);
       const int col4 = (w4_512 ? (it & 511) : (it % width4)) << 2;
       const int r = row0 + lr;
@@ -615,8 +624,12 @@ plan_g12_page4_kernel(
       if (visible <= 0 || col4 >= visible) continue;
       const int32_t* row_ptr = indices + static_cast<int64_t>(r) * width + col4;
       int4 t4;
-      if (aligned4) {
+      if (aligned4 || ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u)) {
         t4 = __ldg(reinterpret_cast<const int4*>(row_ptr));
+      } else if ((reinterpret_cast<uintptr_t>(row_ptr) & 7u) == 0u) {
+        int2 a = __ldg(reinterpret_cast<const int2*>(row_ptr));
+        int2 b = __ldg(reinterpret_cast<const int2*>(row_ptr + 2));
+        t4 = make_int4(a.x, a.y, b.x, b.y);
       } else {
         t4.x = __ldg(row_ptr);
         t4.y = __ldg(row_ptr + 1);
@@ -727,12 +740,25 @@ plan_g12_page4_kernel(
     return 0;
   };
 
-  for (int base = 0; base < kG12HTSize; base += 512) {
-    const int i = base + tid;
-    const int k = (i < kG12HTSize) ? ht_key[i] : -1;
-    const int b = (k >= 0) ? mask_to_wbucket(ht_lo[i], ht_hi[i]) : 7;
-    if (b < 7) {
-      atomicAdd(&s_bcnt[b], 1);
+  {
+    int lcnt[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (int i = tid; i < kG12HTSize; i += 1024) {
+      const int k = ht_key[i];
+      if (k >= 0) {
+        const int b = mask_to_wbucket(ht_lo[i], ht_hi[i]);
+        if (b < 7) lcnt[b] += 1;
+      }
+    }
+#pragma unroll
+    for (int bb = 0; bb < 7; ++bb) {
+      int v = lcnt[bb];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+      }
+      if (lane == 0 && v != 0) {
+        atomicAdd(&s_bcnt[bb], v);
+      }
     }
   }
   __syncthreads();
@@ -742,15 +768,17 @@ plan_g12_page4_kernel(
 #pragma unroll
     for (int bb = 0; bb < 7; ++bb) {
       s_boff[bb] = acc;
+      if (out_boffs != nullptr) out_boffs[static_cast<int64_t>(g) * 8 + bb] = min(acc, max_pages);
       acc += s_bcnt[bb];
     }
+    if (out_boffs != nullptr) out_boffs[static_cast<int64_t>(g) * 8 + 7] = min(acc, max_pages);
     s_out_cnt = acc;
   }
   __syncthreads();
 
   int32_t* po = out_pages + static_cast<int64_t>(g) * max_pages;
   uint64_t* mo = out_masks + static_cast<int64_t>(g) * max_pages;
-  for (int base = 0; base < kG12HTSize; base += 512) {
+  for (int base = 0; base < kG12HTSize; base += 1024) {
     const int i = base + tid;
     const int k = (i < kG12HTSize) ? ht_key[i] : -1;
     const uint32_t lo = (k >= 0) ? ht_lo[i] : 0u;
@@ -1196,6 +1224,19 @@ __device__ __forceinline__ uint2 ldg_u2_pred(const uint2* ptr, bool pred) {
       : "l"(ptr), "r"(p));
   return r;
 }
+__device__ __forceinline__ uint4 ldg_u4_pred(const uint4* ptr, bool pred) {
+  uint4 v;
+  asm volatile(
+      "{\n\t"
+      " .reg .pred p;\n\t"
+      " setp.ne.u32 p, %4, 0;\n\t"
+      " mov.b32 %0, 0; mov.b32 %1, 0; mov.b32 %2, 0; mov.b32 %3, 0;\n\t"
+      " @p ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%5];\n\t"
+      "}\n\t"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "r"(static_cast<int>(pred)), "l"(ptr));
+  return v;
+}
 
 
 // ---------------------------------------------------------------------------
@@ -1226,6 +1267,7 @@ grouped_sparse_page4_hmma_g12_h4_e5m2_n32_kernel(
     const int* __restrict__ block_table,
     const uint64_t* __restrict__ token_masks,
     const int* __restrict__ seq_lens,
+    const int* __restrict__ bucket_offs,
     __half* __restrict__ out,
     float* __restrict__ lse,
     int max_num_blocks,
@@ -1272,9 +1314,14 @@ grouped_sparse_page4_hmma_g12_h4_e5m2_n32_kernel(
   const uint64_t* masks_g = token_masks + static_cast<int64_t>(g) * max_num_blocks;
   const __half* qg = q + static_cast<int64_t>(g) * kRows * kHeadDim;
 
+  const bool use_par_single = (bucket_offs != nullptr) && ((kbs & 15) == 0) && ((kts & 15) == 0);
+  const int shared_kv = use_par_single
+      ? min(total_kv, bucket_offs[static_cast<int64_t>(g) * 8 + 1] * 4)
+      : total_kv;
+
   auto load_meta = [&](int st, int t_start) __attribute__((always_inline)) {
     if (warp == 0) {
-      const int vk_m = min(kBlockN, total_kv - t_start);
+      const int vk_m = min(kBlockN, shared_kv - t_start);
       const int vp_m = (vk_m + 3) >> 2;
       const int p0 = t_start >> 2;
       if (lane < 8) {
@@ -1298,7 +1345,9 @@ grouped_sparse_page4_hmma_g12_h4_e5m2_n32_kernel(
             ? __ldg(reinterpret_cast<const uint4*>(qg + qr * kHeadDim) + lane)
             : make_uint4(0u, 0u, 0u, 0u);
   }
-  load_meta(0, 0);
+  if (shared_kv > 0) {
+    load_meta(0, 0);
+  }
   __syncthreads();
 
   auto prefetch_kv_n32 = [&](uint2 (&regs)[kKvIters],
@@ -1339,12 +1388,14 @@ grouped_sparse_page4_hmma_g12_h4_e5m2_n32_kernel(
     for (int i = 0; i < 8; ++i) o[nt][i] = 0.f;
 
   uint2 kvr[kKvIters];
-  prefetch_kv_n32(kvr, k_cache, 0, kbs, kts);
-  store_kv_n32(sm.k, kvr);
-  if (kBlockN < total_kv) {
-    load_meta(1, kBlockN);
+  if (shared_kv > 0) {
+    prefetch_kv_n32(kvr, k_cache, 0, kbs, kts);
+    store_kv_n32(sm.k, kvr);
+    if (kBlockN < shared_kv) {
+      load_meta(1, kBlockN);
+    }
+    __syncthreads();
   }
-  __syncthreads();
 
   const uint64_t w_tok_mask = 0xFFULL << (warp * 8);
   const int tok_sh = (warp * 2 + hi16) * 4;
@@ -1360,10 +1411,10 @@ grouped_sparse_page4_hmma_g12_h4_e5m2_n32_kernel(
   const int b_lo = base_col & 3;
   const int b_hi = (base_col + 4) & 3;
 
-  for (int t0 = 0, step = 0; t0 < total_kv; t0 += kBlockN, ++step) {
+  for (int t0 = 0, step = 0; t0 < shared_kv; t0 += kBlockN, ++step) {
     const int cur = step & 1;
     const int nxt = cur ^ 1;
-    const int vk = min(kBlockN, total_kv - t0);
+    const int vk = min(kBlockN, shared_kv - t0);
 
     uint64_t any_mask = 0ULL;
 #pragma unroll
@@ -1437,9 +1488,9 @@ grouped_sparse_page4_hmma_g12_h4_e5m2_n32_kernel(
     }
 
     const int nxt_t0 = t0 + kBlockN;
-    const bool hn = (nxt_t0 < total_kv);
+    const bool hn = (nxt_t0 < shared_kv);
     const int nxt2_t0 = t0 + 2 * kBlockN;
-    const bool hn2 = (nxt2_t0 < total_kv);
+    const bool hn2 = (nxt2_t0 < shared_kv);
 
     // sm.v is already free from previous __syncthreads() -> store V directly!
     if (cta_act) {
@@ -1501,6 +1552,162 @@ grouped_sparse_page4_hmma_g12_h4_e5m2_n32_kernel(
     // Barrier #2: publishes sm.k & meta[t0+64] AND confirms all warps finished reading sm.v!
     if (hn) {
       __syncthreads();
+    }
+  }
+
+  // Phase 2: Barrier-Free Parallel Warp-Private Singleton Streaming (b1..b6)!
+  if (use_par_single) {
+    if (shared_kv > 0) {
+      __syncthreads();
+    }
+    const int sp_beg = bucket_offs[static_cast<int64_t>(g) * 8 + warp + 1];
+    const int sp_end = bucket_offs[static_cast<int64_t>(g) * 8 + warp + 2];
+    const int sp_pages = sp_end - sp_beg;
+    if (sp_pages > 0) {
+      static_assert(offsetof(SmemG12H4E5N32, v) == offsetof(SmemG12H4E5N32, k) + sizeof(SmemG12H4E5N32::k),
+                    "sm.k and sm.v must be contiguous");
+      uint2* my_v_buf0 = sm.k + warp * 256;
+      uint2* my_v_buf1 = my_v_buf0 + 128;
+
+      for (int p_off = 0; p_off < sp_pages; p_off += 8) {
+        const int vp_w = min(8, sp_pages - p_off);
+        const int vk_w = vp_w * 4;
+
+        const int my_pid = (lane < vp_w) ? __ldg(pids_g + sp_beg + p_off + lane) : 0;
+        const uint32_t my_m8 = (lane < vp_w)
+            ? static_cast<uint32_t>((__ldg(masks_g + sp_beg + p_off + lane) >> (warp * 8)) & 0xFFu)
+            : 0u;
+
+        // 1. QK^T: direct-to-register uint4 K loads overlapped with HMMA_RC (zero SMEM for K!)
+        const int k_pid = __shfl_sync(0xffffffffu, my_pid, k_row0 >> 2);
+        const int k_tp = k_row0 & 3;
+        const uint32_t k_m8 = __shfl_sync(0xffffffffu, my_m8, k_row0 >> 2);
+        const bool k_act = (k_row0 < vk_w) && (((k_m8 | (k_m8 >> 4)) >> k_tp) & 1u);
+        const uint4* k_tok_u4 = reinterpret_cast<const uint4*>(
+            k_cache + static_cast<int64_t>(k_pid) * kbs + static_cast<int64_t>(k_tp) * kts);
+
+        float sc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        uint4 kb_cur = ldg_u4_pred(k_tok_u4, k_act);
+#pragma unroll 8
+        for (int ku2 = 0; ku2 < 16; ++ku2) {
+          uint4 kb_nxt;
+          if (ku2 + 1 < 16) {
+            kb_nxt = ldg_u4_pred(k_tok_u4 + ku2 + 1, k_act);
+          }
+          const uint4 qa0 = q_row_u4[(ku2 * 2) ^ rA];
+          const uint4 qa1 = q_row_u4[(ku2 * 2 + 1) ^ rA];
+          const unsigned* A0 = reinterpret_cast<const unsigned*>(&qa0);
+          const unsigned* A1 = reinterpret_cast<const unsigned*>(&qa1);
+          SM70_HMMA_RC(sc, A0[0], A0[1], __byte_perm(kb_cur.x, 0u, 0x1404u), __byte_perm(kb_cur.x, 0u, 0x3424u));
+          SM70_HMMA_RC(sc, A0[2], A0[3], __byte_perm(kb_cur.y, 0u, 0x1404u), __byte_perm(kb_cur.y, 0u, 0x3424u));
+          SM70_HMMA_RC(sc, A1[0], A1[1], __byte_perm(kb_cur.z, 0u, 0x1404u), __byte_perm(kb_cur.z, 0u, 0x3424u));
+          SM70_HMMA_RC(sc, A1[2], A1[3], __byte_perm(kb_cur.w, 0u, 0x1404u), __byte_perm(kb_cur.w, 0u, 0x3424u));
+          kb_cur = kb_nxt;
+        }
+
+        auto load_v_page4 = [&](int pi, uint2 (&vr)[4]) __attribute__((always_inline)) {
+          const int v_pid = __shfl_sync(0xffffffffu, my_pid, pi);
+          const uint32_t v_m8 = __shfl_sync(0xffffffffu, my_m8, pi);
+          const uint32_t v_act4 = (pi < vp_w) ? ((v_m8 | (v_m8 >> 4)) & 0xFu) : 0u;
+          const uint8_t* p_base = v_cache + static_cast<int64_t>(v_pid) * vbs;
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            const uint2* ptr = reinterpret_cast<const uint2*>(p_base + static_cast<int64_t>(r) * vts) + lane;
+            vr[r] = ldg_u2_pred(ptr, (v_act4 >> r) & 1u);
+          }
+        };
+        auto store_v_page4 = [&](uint2* dst, const uint2 (&vr)[4]) __attribute__((always_inline)) {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            dst[r * 32 + (lane ^ (r << 2))] = vr[r];
+          }
+        };
+        uint2 vr_buf[4];
+        load_v_page4(0, vr_buf);
+
+        // 2. Online Softmax
+        const uint32_t m_lo8 = __shfl_sync(0xffffffffu, my_m8, p0_lo);
+        const uint32_t m_hi8 = __shfl_sync(0xffffffffu, my_m8, p0_hi);
+        const uint32_t ml = hi16 ? (m_lo8 >> 4) : (m_lo8 & 0xFu);
+        const uint32_t mh = hi16 ? (m_hi8 >> 4) : (m_hi8 & 0xFu);
+        const bool v0 = (base_col < vk_w) && ((ml >> b_lo) & 1u);
+        const bool v1 = (base_col + 1 < vk_w) && ((ml >> (b_lo + 1)) & 1u);
+        const bool v4 = (base_col + 4 < vk_w) && ((mh >> b_hi) & 1u);
+        const bool v5 = (base_col + 5 < vk_w) && ((mh >> (b_hi + 1)) & 1u);
+        const float s00 = v0 ? sc[0] * qk_scale_log2 : kNegInf;
+        const float s01 = v1 ? sc[1] * qk_scale_log2 : kNegInf;
+        const float s04 = v4 ? sc[4] * qk_scale_log2 : kNegInf;
+        const float s05 = v5 ? sc[5] * qk_scale_log2 : kNegInf;
+        const float s10 = v0 ? sc[2] * qk_scale_log2 : kNegInf;
+        const float s11 = v1 ? sc[3] * qk_scale_log2 : kNegInf;
+        const float s14 = v4 ? sc[6] * qk_scale_log2 : kNegInf;
+        const float s15 = v5 ? sc[7] * qk_scale_log2 : kNegInf;
+
+        const float nm0 = fmaxf(rmax[0], rmax8(fmaxf(fmaxf(s00, s01), fmaxf(s04, s05))));
+        const float nm1 = fmaxf(rmax[1], rmax8(fmaxf(fmaxf(s10, s11), fmaxf(s14, s15))));
+        const float em0 = (nm0 > kNegInf * 0.5f) ? nm0 : 0.f;
+        const float em1 = (nm1 > kNegInf * 0.5f) ? nm1 : 0.f;
+        const float w00 = exp2f(s00 - em0);
+        const float w01 = exp2f(s01 - em0);
+        const float w04 = exp2f(s04 - em0);
+        const float w05 = exp2f(s05 - em0);
+        const float w10 = exp2f(s10 - em1);
+        const float w11 = exp2f(s11 - em1);
+        const float w14 = exp2f(s14 - em1);
+        const float w15 = exp2f(s15 - em1);
+        const float ts0 = rsum8((w00 + w01) + (w04 + w05));
+        const float ts1 = rsum8((w10 + w11) + (w14 + w15));
+
+        *reinterpret_cast<__half2*>(my_p + lr0 * kPStride + base_col) = __floats2half2_rn(w00, w01);
+        *reinterpret_cast<__half2*>(my_p + lr0 * kPStride + base_col + 4) = __floats2half2_rn(w04, w05);
+        *reinterpret_cast<__half2*>(my_p + lr1 * kPStride + base_col) = __floats2half2_rn(w10, w11);
+        *reinterpret_cast<__half2*>(my_p + lr1 * kPStride + base_col + 4) = __floats2half2_rn(w14, w15);
+
+        const float ed0 = (rmax[0] > kNegInf * 0.5f && nm0 > rmax[0]) ? exp2f(rmax[0] - nm0) : 1.f;
+        const float ed1 = (rmax[1] > kNegInf * 0.5f && nm1 > rmax[1]) ? exp2f(rmax[1] - nm1) : 1.f;
+        if (ts0 > 0.f) { rsum[0] = rsum[0] * ed0 + ts0; rmax[0] = nm0; }
+        if (ts1 > 0.f) { rsum[1] = rsum[1] * ed1 + ts1; rmax[1] = nm1; }
+        if (__any_sync(0xffffffffu, (ed0 != 1.f) || (ed1 != 1.f))) {
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            o[nt][0] *= ed0; o[nt][1] *= ed0; o[nt][4] *= ed0; o[nt][5] *= ed0;
+            o[nt][2] *= ed1; o[nt][3] *= ed1; o[nt][6] *= ed1; o[nt][7] *= ed1;
+          }
+        }
+
+        store_v_page4(my_v_buf0, vr_buf);
+        __syncwarp();
+
+        // 3. PV: double-buffered 4-row warp-private V streaming
+        const int v_swz = kB_lane << 2;
+        for (int pi = 0; pi < vp_w; ++pi) {
+          uint2* cur_v = (pi & 1) ? my_v_buf1 : my_v_buf0;
+          uint2* nxt_v = (pi & 1) ? my_v_buf0 : my_v_buf1;
+          if (pi + 1 < vp_w) {
+            load_v_page4(pi + 1, vr_buf);
+          }
+          const uint2 pa = *reinterpret_cast<const uint2*>(my_p + rA * kPStride + pi * 4);
+          const uint2* v_row = cur_v + kB_lane * 32;
+#pragma unroll
+          for (int grp = 0; grp < 2; ++grp) {
+            uint32_t vr4[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const int nt = grp * 4 + j;
+              vr4[j] = reinterpret_cast<const uint32_t*>(v_row + ((nt * 4 + qp) ^ v_swz))[hi16];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const int nt = grp * 4 + j;
+              SM70_HMMA_RR(o[nt], pa.x, pa.y, __byte_perm(vr4[j], 0u, 0x1404u), __byte_perm(vr4[j], 0u, 0x3424u));
+            }
+          }
+          if (pi + 1 < vp_w) {
+            store_v_page4(nxt_v, vr_buf);
+            __syncwarp();
+          }
+        }
+      }
     }
   }
 
@@ -1774,13 +1981,25 @@ at::Tensor sm70_grouped_sparse_page4_hmma_g12_fwd(
     }
   }
 
-  sglang::sm70_grouped_qsa_hmma::plan_g12_page4_kernel<<<num_g12, 512, kPlanSmem, stream>>>(
+  static const bool use_par_single = []() {
+    const char* e = std::getenv("SGLANG_SM70_QSA_PAR_SINGLE");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  at::Tensor boffs12;
+  int32_t* boffs_ptr = nullptr;
+  if (use_par_single && k_cache.scalar_type() == at::kByte) {
+    boffs12 = at::empty({num_g12, 8}, lens12.options());
+    boffs_ptr = boffs12.data_ptr<int32_t>();
+  }
+
+  sglang::sm70_grouped_qsa_hmma::plan_g12_page4_kernel<<<num_g12, 1024, kPlanSmem, stream>>>(
       indices.data_ptr<int32_t>(),
       blocks.data_ptr<int32_t>(),
       seq_len.data_ptr<int32_t>(),
       pages12.data_ptr<int32_t>(),
       reinterpret_cast<uint64_t*>(masks12.data_ptr()),
       lens12.data_ptr<int32_t>(),
+      boffs_ptr,
       rows,
       static_cast<int>(indices.size(1)),
       page_size,
@@ -1807,6 +2026,7 @@ at::Tensor sm70_grouped_sparse_page4_hmma_g12_fwd(
           pages12.data_ptr<int32_t>(),
           reinterpret_cast<const uint64_t*>(masks12.data_ptr()),
           lens12.data_ptr<int32_t>(),
+          boffs_ptr,
           reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
           lse.data_ptr<float>(),
           static_cast<int>(pages12.size(1)),
@@ -1891,13 +2111,14 @@ void sm70_grouped_sparse_page4_hmma_plan_g12(
         100);
     configured_plan[dev] = true;
   }
-  sglang::sm70_grouped_qsa_hmma::plan_g12_page4_kernel<<<num_g12, 512, kPlanSmem, stream>>>(
+  sglang::sm70_grouped_qsa_hmma::plan_g12_page4_kernel<<<num_g12, 1024, kPlanSmem, stream>>>(
       indices.data_ptr<int32_t>(),
       blocks.data_ptr<int32_t>(),
       seq_len.data_ptr<int32_t>(),
       pages12.data_ptr<int32_t>(),
       reinterpret_cast<uint64_t*>(masks12.data_ptr()),
       lens12.data_ptr<int32_t>(),
+      nullptr,
       rows,
       static_cast<int>(indices.size(1)),
       page_size,
@@ -1970,6 +2191,7 @@ at::Tensor sm70_grouped_sparse_page4_hmma_attn_g12(
           pages12.data_ptr<int32_t>(),
           reinterpret_cast<const uint64_t*>(masks12.data_ptr()),
           lens12.data_ptr<int32_t>(),
+          nullptr,
           reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
           lse.data_ptr<float>(),
           static_cast<int>(pages12.size(1)),

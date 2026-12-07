@@ -750,14 +750,32 @@ class QwenSparseAttnBackend(AttentionBackend):
                 extend_seq_lens = forward_batch.extend_seq_lens
                 if extend_seq_lens is None:
                     raise ValueError("QSA extend metadata requires extend_seq_lens")
-                token_to_batch_idx = torch.repeat_interleave(
-                    torch.arange(
-                        batch_size,
+                ext_num_tokens = forward_batch.extend_num_tokens
+                if batch_size == 1 and ext_num_tokens is not None:
+                    token_to_batch_idx = torch.zeros(
+                        (int(ext_num_tokens),),
                         device=sequence_lengths.device,
                         dtype=torch.int32,
-                    ),
-                    extend_seq_lens.to(torch.long),
-                )
+                    )
+                elif ext_num_tokens is not None:
+                    token_to_batch_idx = torch.repeat_interleave(
+                        torch.arange(
+                            batch_size,
+                            device=sequence_lengths.device,
+                            dtype=torch.int32,
+                        ),
+                        extend_seq_lens.to(torch.long),
+                        output_size=int(ext_num_tokens),
+                    )
+                else:
+                    token_to_batch_idx = torch.repeat_interleave(
+                        torch.arange(
+                            batch_size,
+                            device=sequence_lengths.device,
+                            dtype=torch.int32,
+                        ),
+                        extend_seq_lens.to(torch.long),
+                    )
                 # DP MAX_LEN pseudo-extend pads token rows after the real
                 # extend rows; the extra rows are trimmed downstream, but the
                 # request mapping must never exceed the physical rows.
@@ -840,6 +858,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                             compress_ratio=self.compress_ratio,
                             ring_size=self.token_to_kv_pool.qsa_ring_size,
                         )
+        prefill_host_values = {}
+        if not speculative_paged and forward_batch.seq_lens_cpu is not None:
+            seq_lens_list = [int(x) for x in forward_batch.seq_lens_cpu[:batch_size]]
+            prefill_host_values["sequence_lengths"] = seq_lens_list
+            if (
+                forward_batch.mrope_positions is None
+                and forward_batch.positions is not None
+                and forward_batch.positions.ndim == 1
+                and max_length > 0
+            ):
+                prefill_host_values["max_position_cpu"] = max_length - 1
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
             token_to_batch_idx=token_to_batch_idx,
@@ -859,6 +888,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             pending_ring_slots=pending_ring_slots,
             compress_group_ring_locs=compress_group_ring_locs,
             extend_rope_matrix=extend_rope_matrix,
+            host_values=prefill_host_values,
         )
         return QwenSparseAttnMetadata(
             sequence_lengths=sequence_lengths,

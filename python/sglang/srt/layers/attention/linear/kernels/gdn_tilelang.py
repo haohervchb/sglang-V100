@@ -408,6 +408,12 @@ class TileLangGDNKernel(LinearAttnKernelBase):
             if mixed_qkv.shape[0] <= direct_max_tokens
             else packed_chunked_gdn_sm70
         )
+        extra_kw = {}
+        if packed_impl is packed_chunked_gdn_sm70:
+            if kwargs.get("chunk_indices") is not None:
+                extra_kw["chunk_indices"] = kwargs["chunk_indices"]
+            if kwargs.get("chunk_offsets") is not None:
+                extra_kw["chunk_offsets"] = kwargs["chunk_offsets"]
         out, checkpoints = packed_impl(
             mixed_qkv,
             a,
@@ -421,6 +427,7 @@ class TileLangGDNKernel(LinearAttnKernelBase):
             state_indices=cache_indices,
             cu_seqlens=query_start_loc,
             store_checkpoints=store_checkpoints,
+            **extra_kw,
         )
         return out, None, checkpoints
 

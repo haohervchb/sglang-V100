@@ -517,7 +517,7 @@ def sm70_cuda_qsa_mqa_prefill_topk(
     ):
         return None
     rows, keys = int(q.shape[0]), int(k.shape[0])
-    if rows < 64 or keys < 24576:
+    if rows < 16 or keys < 24576:
         return None
     ext = _load_sm70_cuda_decode_ops()
     if ext is None or not hasattr(ext, "sm70_qsa_mqa_prefill_topk"):

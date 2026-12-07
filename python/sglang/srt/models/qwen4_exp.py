@@ -1197,8 +1197,22 @@ class Qwen4ExpPLELayer(nn.Module):
                     conv_state[batch.state_indices] = _slice_state(seq_len)
                     if track is not None:
                         tr_idx, tr_off_t = track
-                        tr_off = int(tr_off_t[0].item())
-                        conv_state[tr_idx] = _slice_state(tr_off)
+                        if seq_len == 0:
+                            conv_state[tr_idx] = st.to(dtype=conv_state.dtype)
+                        else:
+                            pos = tr_off_t[0].long() + torch.arange(
+                                slen, device=x.device, dtype=torch.long
+                            )
+                            from_st = pos < slen
+                            st_vals = st[0].index_select(1, pos.clamp(0, slen - 1))
+                            x_vals = x.index_select(
+                                0, (pos - slen).clamp(0, seq_len - 1)
+                            ).transpose(0, 1)
+                            conv_state[tr_idx] = (
+                                torch.where(from_st.unsqueeze(0), st_vals, x_vals)
+                                .unsqueeze(0)
+                                .to(dtype=conv_state.dtype)
+                            )
                     return out
 
                 conv_in = torch.cat([st, x.transpose(0, 1).unsqueeze(0)], dim=-1)
@@ -1215,10 +1229,13 @@ class Qwen4ExpPLELayer(nn.Module):
                 ].to(dtype=conv_state.dtype)
                 if track is not None:
                     tr_idx, tr_off_t = track
-                    tr_off = int(tr_off_t[0].item())
-                    conv_state[tr_idx] = conv_in[
-                        :, :, tr_off : tr_off + self.short_conv_state_len
-                    ].to(dtype=conv_state.dtype)
+                    slen_t = self.short_conv_state_len
+                    pos = tr_off_t[0].long() + torch.arange(
+                        slen_t, device=conv_in.device, dtype=torch.long
+                    )
+                    conv_state[tr_idx] = conv_in.index_select(2, pos).to(
+                        dtype=conv_state.dtype
+                    )
                 del conv_in
                 F.silu(conv_out, inplace=True)
                 out = conv_out.squeeze(0).transpose(0, 1).contiguous()
@@ -2078,6 +2095,51 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if (
+            self.attn_output_gate
+            and hidden_states.is_cuda
+            and self.head_dim == 256
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+        ):
+            from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+            qkv, _ = self.qkv_proj(hidden_states)
+            num_kv_heads = self.kv_size // self.head_dim
+            if _sm70_gdn.can_qsa_qkv_strided_gemma_rmsnorm(
+                qkv,
+                self.q_norm.weight.data,
+                self.k_norm.weight.data,
+                self.num_heads,
+                num_kv_heads,
+                self.head_dim,
+            ):
+                q, k = _sm70_gdn.qsa_qkv_strided_gemma_rmsnorm(
+                    qkv,
+                    self.q_norm.weight.data,
+                    self.k_norm.weight.data,
+                    self.num_heads,
+                    num_kv_heads,
+                    eps=self.q_norm.variance_epsilon,
+                )
+                orig_shape = qkv.shape[:-1]
+                # Keep gate as a zero-copy 3D strided view consumed directly by
+                # fused_sigmoid_mul (eliminates 10x aten::copy_[[T, Hq, 256]]).
+                gate = qkv[:, : self.q_size * 2].view(
+                    *orig_shape, self.num_heads, self.head_dim * 2
+                )[..., self.head_dim :]
+                v = qkv[:, self.q_size * 2 + self.kv_size :]
+                q, k = self.rotary_emb(positions, q, k)
+                return q, k, v, gate
+            q_gate, k, v = qkv.split(
+                [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
+            )
+            orig_shape = q_gate.shape[:-1]
+            q_gate = q_gate.view(*orig_shape, self.num_heads, -1)
+            q, gate = torch.chunk(q_gate, 2, dim=-1)
+            q = q.reshape(*orig_shape, -1)
+            q, k = self._apply_qk_norm(q, k)
+            q, k = self.rotary_emb(positions, q, k)
+            return q, k, v, gate
         return self.forward_prepare_native(
             positions=positions, hidden_states=hidden_states
         )

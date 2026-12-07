@@ -1518,6 +1518,8 @@ def packed_chunked_gdn_sm70(
     state_indices: torch.Tensor,
     cu_seqlens: torch.Tensor,
     store_checkpoints: bool = False,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the tensor-core chunked path directly from packed projection rows."""
 
@@ -1552,9 +1554,12 @@ def packed_chunked_gdn_sm70(
 
     cu_seqlens = cu_seqlens.to(dtype=torch.int32).contiguous()
     state_indices = state_indices.to(dtype=torch.int32).contiguous()
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, CHUNK_SIZE).to(dtype=torch.int32).contiguous()
-    )
+    if chunk_indices is None:
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, CHUNK_SIZE).to(dtype=torch.int32).contiguous()
+        )
+    else:
+        chunk_indices = chunk_indices.to(dtype=torch.int32).contiguous()
     packed_v_direct_value = (
         os.environ.get("SGLANG_V100_GDN_PACKED_V_DIRECT", "1").strip().lower()
     )
@@ -1596,6 +1601,7 @@ def packed_chunked_gdn_sm70(
         qk_normalized=True,
         gate_is_cumulative=True,
         chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
         packed_v=packed_v_direct,
     )
 
@@ -1676,6 +1682,7 @@ def chunked_gdn_sm70(
     qk_normalized: bool = False,
     gate_is_cumulative: bool = False,
     chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
     packed_v: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run normalized, variable-length GDN prefill on SM70."""
@@ -1715,7 +1722,10 @@ def chunked_gdn_sm70(
     if chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
     chunk_indices = chunk_indices.to(dtype=torch.int32).contiguous()
-    chunk_offsets = prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE).to(dtype=torch.int32)
+    if chunk_offsets is None:
+        chunk_offsets = prepare_chunk_offsets(cu_seqlens, CHUNK_SIZE).to(dtype=torch.int32)
+    else:
+        chunk_offsets = chunk_offsets.to(dtype=torch.int32).contiguous()
     if gate_is_cumulative:
         g_cumsum = g
     else:

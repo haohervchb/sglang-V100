@@ -48,7 +48,14 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     bytes_per_row = keys * (torch.float16.itemsize if _f16_prefill else torch.float32.itemsize)
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
-    return min(rows, max_padded_rows)
+    if rows <= max_padded_rows:
+        return rows
+    # Balance chunks evenly so long-context prefills never leave a tiny tail
+    # (e.g. 32 rows @ 400K ctx) that falls back to slow FP32 split-K TopK.
+    n_chunks = (rows + max_padded_rows - 1) // max_padded_rows
+    balanced = (rows + n_chunks - 1) // n_chunks
+    balanced = ((balanced + block_q - 1) // block_q) * block_q
+    return min(rows, min(max_padded_rows, balanced))
 
 
 # Split prefill selection across attention-TP ranks only once scoring clearly
@@ -551,18 +558,26 @@ class QSAIndexer(MultiPlatformOp):
             if not _used_nv2:
                 block_indices = tp_group.all_gather(local, dim=0)[:rows]
             del local
+            if block_indices.is_cuda and rows <= 8192:
+                return expand_qsa_block_indices(
+                    block_indices,
+                    query_positions,
+                    sequence_lengths_for_rows,
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                    out=output,
+                )
             row_chunk_size = _qsa_prefill_expand_chunk_size(rows)
             for row_start in range(0, rows, row_chunk_size):
                 row_end = min(row_start + row_chunk_size, rows)
                 chunk_slice = slice(row_start, row_end)
-                output[chunk_slice].copy_(
-                    expand_qsa_block_indices(
-                        block_indices[chunk_slice],
-                        query_positions[chunk_slice],
-                        sequence_lengths_for_rows[chunk_slice],
-                        compress_ratio=self.compress_ratio,
-                        token_topk=self.token_topk,
-                    )
+                expand_qsa_block_indices(
+                    block_indices[chunk_slice],
+                    query_positions[chunk_slice],
+                    sequence_lengths_for_rows[chunk_slice],
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                    out=output[chunk_slice],
                 )
             return output
 
@@ -613,15 +628,15 @@ class QSAIndexer(MultiPlatformOp):
                         row_ends[chunk_slice],
                         topk=self.block_topk,
                     )
-            selected = expand_qsa_block_indices(
+            expand_qsa_block_indices(
                 block_indices,
                 query_positions[chunk_slice],
                 sequence_lengths_for_rows[chunk_slice],
                 compress_ratio=self.compress_ratio,
                 token_topk=self.token_topk,
+                out=output[chunk_slice],
             )
-            output[chunk_slice].copy_(selected)
-            del logits, block_indices, selected
+            del logits, block_indices
         return output
 
     def _prefill_block_indices(
@@ -798,9 +813,13 @@ class QSAIndexer(MultiPlatformOp):
             positions,
             pool=indexer_metadata.token_to_kv_pool,
             cache_loc=state_slots,
-            max_position=lambda: indexer_metadata.host_value(
-                ("max_position", positions.data_ptr(), positions.numel()),
-                lambda: int(positions.max().item()),
+            max_position=lambda: (
+                indexer_metadata.host_values["max_position_cpu"]
+                if "max_position_cpu" in indexer_metadata.host_values
+                else indexer_metadata.host_value(
+                    ("max_position", positions.data_ptr(), positions.numel()),
+                    lambda: int(positions.max().item()),
+                )
             ),
             q_heads_padded=(
                 # The exact Volta path consumes the four real heads directly;

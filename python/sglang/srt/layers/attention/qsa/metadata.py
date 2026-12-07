@@ -151,28 +151,34 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         sequence_lengths_list = self.host_value(
             "sequence_lengths", sequence_lengths.tolist
         )
-        for sequence_id in range(len(sequence_lengths_list)):
-            complete_blocks = int(sequence_lengths_list[sequence_id]) // ratio
-            if complete_blocks == 0:
-                continue
-            # DSV4-style addressing: a group's compressed slot is its first
-            # raw slot // ratio (the page-aligned allocator keeps the group
-            # contiguous in one page), read straight off the request's
-            # token-slot row.
-            compressed_locs = (
-                self.token_slot_table[
-                    sequence_id, : complete_blocks * ratio : ratio
-                ].long()
-                // ratio
-            )
+        cached_locs = self.host_values.get("_compressed_locs")
+        if cached_locs is None:
+            cached_locs = []
+            for sequence_id in range(len(sequence_lengths_list)):
+                complete_blocks = int(sequence_lengths_list[sequence_id]) // ratio
+                if complete_blocks == 0:
+                    continue
+                # DSV4-style addressing: a group's compressed slot is its first
+                # raw slot // ratio (the page-aligned allocator keeps the group
+                # contiguous in one page), read straight off the request's
+                # token-slot row.
+                cached_locs.append(
+                    self.token_slot_table[
+                        sequence_id, : complete_blocks * ratio : ratio
+                    ].long()
+                    // ratio
+                )
+            self.host_values["_compressed_locs"] = cached_locs
+        for compressed_locs in cached_locs:
             parts.append(compressed_buffer.index_select(0, compressed_locs))
-        compressed_keys = (
-            torch.cat(parts, dim=0)
-            if parts
-            else compressed_buffer.new_empty(
+        if len(parts) == 1:
+            compressed_keys = parts[0]
+        elif parts:
+            compressed_keys = torch.cat(parts, dim=0)
+        else:
+            compressed_keys = compressed_buffer.new_empty(
                 (0, pool.qsa_index_kv_heads, pool.qsa_index_head_dim)
             )
-        )
         num_valid_tokens = self.token_to_batch_idx.numel()
         if positions.numel() < num_valid_tokens:
             raise ValueError(

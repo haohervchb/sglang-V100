@@ -74,7 +74,10 @@ class Mamba2Metadata(ForwardMetadata):
 
     @staticmethod
     def _query_start_loc_to_chunk_indices_offsets(
-        query_start_loc: torch.Tensor, chunk_size: int, total_seqlens: int
+        query_start_loc: torch.Tensor,
+        chunk_size: int,
+        total_seqlens: int,
+        extend_seq_lens_cpu=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -125,6 +128,33 @@ class Mamba2Metadata(ForwardMetadata):
         - the third logical chunk starts at token 0 in the second physical chunk
             and contains the remaining 2 tokens from the second sequence
         """
+
+        if (
+            extend_seq_lens_cpu is not None
+            and len(extend_seq_lens_cpu) == query_start_loc.numel() - 1
+        ):
+            cu_cpu = []
+            acc = 0
+            for l in extend_seq_lens_cpu:
+                acc += int(l)
+                cu_cpu.append(acc)
+            N = math.ceil(total_seqlens / chunk_size) + sum(
+                1 for s in cu_cpu[:-1] if (s % chunk_size) > 0
+            )
+            ci_cpu = torch.arange(N, dtype=torch.int32)
+            co_cpu = torch.zeros((N,), dtype=torch.int32)
+            p = 0
+            for s, e in zip(cu_cpu[:-1], cu_cpu[1:]):
+                if (s % chunk_size) > 0:
+                    p += 1
+                _s = s // chunk_size + p
+                _e = e // chunk_size + p + (1 if (e % chunk_size) > 0 else 0)
+                ci_cpu[_s:_e] -= p
+                co_cpu[_s] = s % chunk_size
+            return (
+                ci_cpu.to(device=query_start_loc.device, non_blocking=True),
+                co_cpu.to(device=query_start_loc.device, non_blocking=True),
+            )
 
         cu_seqlens = query_start_loc[1:]  # remove prepended 0
 
@@ -210,17 +240,29 @@ class Mamba2Metadata(ForwardMetadata):
         assert context_lens_tensor is not None
         # precompute flag to avoid device syncs later
         has_initial_states = context_lens_tensor > 0
-        prep_initial_states = torch.any(has_initial_states[:num_prefills]).item()
+        if forward_batch.extend_prefix_lens_cpu is not None:
+            prep_initial_states = any(
+                int(x) > 0 for x in forward_batch.extend_prefix_lens_cpu[:num_prefills]
+            )
+        else:
+            prep_initial_states = torch.any(has_initial_states[:num_prefills]).item()
 
         query_start_loc = forward_metadata.query_start_loc[: num_prefills + 1]
-        seq_idx = torch.repeat_interleave(
-            torch.arange(
-                num_prefills, dtype=torch.int32, device=query_start_loc.device
-            ),
-            query_start_loc.diff(),
-            output_size=num_prefill_tokens,
-        )
-        seq_idx.unsqueeze_(0)
+        if num_prefills == 1:
+            seq_idx = torch.zeros(
+                (1, num_prefill_tokens),
+                dtype=torch.int32,
+                device=query_start_loc.device,
+            )
+        else:
+            seq_idx = torch.repeat_interleave(
+                torch.arange(
+                    num_prefills, dtype=torch.int32, device=query_start_loc.device
+                ),
+                query_start_loc.diff(),
+                output_size=num_prefill_tokens,
+            )
+            seq_idx.unsqueeze_(0)
 
         # We compute metadata for chunked prefill once at the top level model
         # forward and reuse them in mamba layers. If not needed, they will be
@@ -229,7 +271,10 @@ class Mamba2Metadata(ForwardMetadata):
         if prep_initial_states:
             chunk_indices, chunk_offsets = (
                 cls._query_start_loc_to_chunk_indices_offsets(
-                    query_start_loc, chunk_size, num_prefill_tokens
+                    query_start_loc,
+                    chunk_size,
+                    num_prefill_tokens,
+                    extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
                 )
             )
 

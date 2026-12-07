@@ -227,13 +227,26 @@ def triton_expand_qsa_block_indices(
     sequence_lengths: torch.Tensor,
     compress_ratio: int,
     token_topk: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """CUDA fast path for fast_topk_v2 output (valid blocks precede -1 padding)."""
     rows, block_topk = block_indices.shape
     final_topk = token_topk + compress_ratio - 1
-    output = torch.empty(
-        (rows, final_topk), dtype=torch.int32, device=block_indices.device
-    )
+    if out is not None:
+        if (
+            out.shape != (rows, final_topk)
+            or out.dtype != torch.int32
+            or out.device != block_indices.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"invalid out buffer for expand_qsa_block_indices: got {tuple(out.shape)} {out.dtype}"
+            )
+        output = out
+    else:
+        output = torch.empty(
+            (rows, final_topk), dtype=torch.int32, device=block_indices.device
+        )
     if rows == 0:
         return output
     _expand_qsa_block_indices_kernel[(rows,)](
@@ -259,6 +272,7 @@ def expand_qsa_block_indices(
     sequence_lengths: torch.Tensor,
     compress_ratio: int,
     token_topk: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Expand compressed blocks with Triton on CUDA and Torch elsewhere."""
 
@@ -280,14 +294,19 @@ def expand_qsa_block_indices(
             sequence_lengths.to(device=block_indices.device).contiguous(),
             compress_ratio,
             token_topk,
+            out=out,
         )
-    return torch_expand_qsa_block_indices(
+    res = torch_expand_qsa_block_indices(
         block_indices,
         query_positions,
         sequence_lengths,
         compress_ratio,
         token_topk,
     )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def qsa_sparse_attention(

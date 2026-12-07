@@ -658,6 +658,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if (core_attn_out.ndim == 4 and core_attn_out.shape[0] == 1)
             else core_attn_out
         )
+        _norm_act = getattr(self.norm, "activation", "swish")
         if (
             z.ndim == 3
             and _x_norm.ndim == 3
@@ -665,12 +666,27 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.norm.bias is None
             and getattr(self.norm, "norm_before_gate", True)
             and getattr(self.norm, "group_size", None) is None
+            and _norm_act in ("swish", "silu", "sigmoid")
         ):
             from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
 
-            if _sm70_gdn.can_rmsnorm_gated_strided(_x_norm, z, self.norm.weight):
+            _nw = self.norm.weight
+            if _nw.dtype == torch.bfloat16:
+                _nw_f32 = getattr(self, "_sm70_norm_w_f32", None)
+                if _nw_f32 is None and not get_is_capture_mode():
+                    # BF16 is an exact subset of IEEE-754 FP32 (512 bytes/layer);
+                    # enables zero-copy strided GDN RMSNormGated on SM70 V100.
+                    _nw_f32 = _nw.detach().float().contiguous()
+                    self._sm70_norm_w_f32 = _nw_f32
+                if _nw_f32 is not None and _nw_f32.device == _nw.device:
+                    _nw = _nw_f32
+            if _sm70_gdn.can_rmsnorm_gated_strided(_x_norm, z, _nw):
                 core_attn_out = _sm70_gdn.rmsnorm_gated_strided(
-                    _x_norm, z, self.norm.weight, eps=self.norm.eps
+                    _x_norm,
+                    z,
+                    _nw,
+                    eps=self.norm.eps,
+                    use_sigmoid=(_norm_act == "sigmoid"),
                 )
                 core_attn_out = core_attn_out.reshape(*z_shape_og[:-2], -1)
                 _used_strided_norm = True

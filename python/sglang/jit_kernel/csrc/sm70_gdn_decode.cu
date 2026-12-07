@@ -2744,18 +2744,19 @@ void hmma_prefill(
 
 
 // ----------------------------------------------------------------------------
-// Native SM70 Strided RMSNormGated (D=128, FP16, norm_before_gate=True, SiLU)
+// Native SM70 Strided RMSNormGated (D=128, FP16, norm_before_gate=True)
+//   Supports both FP16 and FP32 norm weights and both SiLU/Swish and Sigmoid gating.
 //   Reads z directly from merged_out[:, z_off : z_off + Hv*128] (arbitrary row stride)
-//   so split_gdn_qkvzba (3.04 GB HBM copy = 3.83 ms/chunk!) is completely eliminated!
+//   eliminating both split_gdn_qkvzba and 30x aten::copy_[[T, Hv, 128]]!
 // ----------------------------------------------------------------------------
+template <typename WeightT, bool kUseSigmoid>
 __global__ void __launch_bounds__(256, 4)
 gdn_rmsnorm_gated_strided_f16_kernel(
-    const __half* __restrict__ X,  // [T, Hv, 128] contiguous
-    const __half* __restrict__ Z,  // [T, Hv*128] strided with z_tok_stride
-    const __half* __restrict__ W,  // [128] contiguous
-    __half* __restrict__ Y,        // [T, Hv, 128] contiguous
+    const __half* __restrict__ X,   // [T, Hv, 128] contiguous
+    const __half* __restrict__ Z,   // [T, Hv*128] strided with z_tok_stride
+    const WeightT* __restrict__ W,  // [128] contiguous (FP16 or FP32)
+    __half* __restrict__ Y,         // [T, Hv, 128] contiguous
     int T_tot, int Hv, int64_t z_tok_stride, float eps) {
-  // 1 warp per (tok, hv) row of 128 elements -> 8 warps (256t) per CTA = 1 token across all 8 Hv!
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row_id = blockIdx.x * 8 + warp;
@@ -2769,14 +2770,22 @@ gdn_rmsnorm_gated_strided_f16_kernel(
 
   uint2 xr = __ldg(reinterpret_cast<const uint2*>(X + x_off));
   uint2 zr = __ldg(reinterpret_cast<const uint2*>(Z + z_off));
-  uint2 wr = __ldg(reinterpret_cast<const uint2*>(W + lane * 4));
   const __half2* xh = reinterpret_cast<const __half2*>(&xr);
   const __half2* zh = reinterpret_cast<const __half2*>(&zr);
-  const __half2* wh = reinterpret_cast<const __half2*>(&wr);
 
   float2 x0 = __half22float2(xh[0]), x1 = __half22float2(xh[1]);
   float2 z0 = __half22float2(zh[0]), z1 = __half22float2(zh[1]);
-  float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]);
+  float2 w0, w1;
+  if constexpr (std::is_same<WeightT, __half>::value) {
+    uint2 wr = __ldg(reinterpret_cast<const uint2*>(W + lane * 4));
+    const __half2* wh = reinterpret_cast<const __half2*>(&wr);
+    w0 = __half22float2(wh[0]);
+    w1 = __half22float2(wh[1]);
+  } else {
+    float4 wr = __ldg(reinterpret_cast<const float4*>(W + lane * 4));
+    w0 = make_float2(wr.x, wr.y);
+    w1 = make_float2(wr.z, wr.w);
+  }
 
   float ss = x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y;
 #pragma unroll
@@ -2785,11 +2794,14 @@ gdn_rmsnorm_gated_strided_f16_kernel(
   }
   float rstd = rsqrtf(ss * (1.0f / 128.0f) + eps);
 
-  auto silu = [](float v) -> float { return v / (1.0f + __expf(-v)); };
-  float y0 = (x0.x * rstd * w0.x) * silu(z0.x);
-  float y1 = (x0.y * rstd * w0.y) * silu(z0.y);
-  float y2 = (x1.x * rstd * w1.x) * silu(z1.x);
-  float y3 = (x1.y * rstd * w1.y) * silu(z1.y);
+  auto gate_fn = [](float v) -> float {
+    float sig = 1.0f / (1.0f + __expf(-v));
+    return kUseSigmoid ? sig : (v * sig);
+  };
+  float y0 = (x0.x * rstd * w0.x) * gate_fn(z0.x);
+  float y1 = (x0.y * rstd * w0.y) * gate_fn(z0.y);
+  float y2 = (x1.x * rstd * w1.x) * gate_fn(z1.x);
+  float y3 = (x1.y * rstd * w1.y) * gate_fn(z1.y);
 
   uint2 yr;
   __half2* yh = reinterpret_cast<__half2*>(&yr);
@@ -2800,7 +2812,7 @@ gdn_rmsnorm_gated_strided_f16_kernel(
 
 void rmsnorm_gated_strided(
     torch::Tensor x, torch::Tensor z, torch::Tensor w, torch::Tensor y,
-    int Hv, double eps) {
+    int Hv, double eps, bool use_sigmoid = false) {
   const int T_tot = static_cast<int>(z.size(0));
   if (T_tot == 0) return;
   c10::cuda::CUDAGuard guard(x.device());
@@ -2808,12 +2820,152 @@ void rmsnorm_gated_strided(
   const int64_t z_tok_stride = z.stride(0);
   const int total_rows = T_tot * Hv;
   const int blocks = (total_rows + 7) / 8;
-  gdn_rmsnorm_gated_strided_f16_kernel<<<blocks, 256, 0, stream>>>(
-      reinterpret_cast<const __half*>(x.data_ptr()),
-      reinterpret_cast<const __half*>(z.data_ptr()),
-      reinterpret_cast<const __half*>(w.data_ptr()),
-      reinterpret_cast<__half*>(y.data_ptr()),
-      T_tot, Hv, z_tok_stride, static_cast<float>(eps));
+  const bool w_is_f32 = (w.scalar_type() == torch::kFloat32);
+  if (w_is_f32) {
+    if (use_sigmoid) {
+      gdn_rmsnorm_gated_strided_f16_kernel<float, true><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()),
+          reinterpret_cast<const __half*>(z.data_ptr()),
+          w.data_ptr<float>(),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          T_tot, Hv, z_tok_stride, static_cast<float>(eps));
+    } else {
+      gdn_rmsnorm_gated_strided_f16_kernel<float, false><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()),
+          reinterpret_cast<const __half*>(z.data_ptr()),
+          w.data_ptr<float>(),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          T_tot, Hv, z_tok_stride, static_cast<float>(eps));
+    }
+  } else {
+    if (use_sigmoid) {
+      gdn_rmsnorm_gated_strided_f16_kernel<__half, true><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()),
+          reinterpret_cast<const __half*>(z.data_ptr()),
+          reinterpret_cast<const __half*>(w.data_ptr()),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          T_tot, Hv, z_tok_stride, static_cast<float>(eps));
+    } else {
+      gdn_rmsnorm_gated_strided_f16_kernel<__half, false><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr()),
+          reinterpret_cast<const __half*>(z.data_ptr()),
+          reinterpret_cast<const __half*>(w.data_ptr()),
+          reinterpret_cast<__half*>(y.data_ptr()),
+          T_tot, Hv, z_tok_stride, static_cast<float>(eps));
+    }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ----------------------------------------------------------------------------
+// Native SM70 Fused Strided Q+K GemmaRMSNorm directly from QKV projection (D=256)
+//   Reads interleaved [q_h, gate_h] and k_hk directly from qkv [T, row_stride],
+//   writing contiguous q_out [T, Hq*256] and k_out [T, Hkv*256] in one pass!
+//   Eliminates 10x aten::copy_[[T, Hq, 256]] for q + fuses q_norm & k_norm!
+// ----------------------------------------------------------------------------
+template <typename WeightT>
+__global__ void __launch_bounds__(256, 4)
+qsa_qkv_strided_gemma_rmsnorm_d256_kernel(
+    const __half* __restrict__ qkv,   // [T, row_stride]
+    const WeightT* __restrict__ qw,   // [256]
+    const WeightT* __restrict__ kw,   // [256]
+    __half* __restrict__ q_out,       // [T, Hq * 256]
+    __half* __restrict__ k_out,       // [T, Hkv * 256]
+    int T_tot, int Hq, int Hkv, int64_t row_stride, float eps) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int H_tot = Hq + Hkv;
+  const int row_id = blockIdx.x * 8 + warp;
+  if (row_id >= T_tot * H_tot) return;
+
+  const int tok = row_id / H_tot;
+  const int h = row_id - tok * H_tot;
+  const bool is_q = (h < Hq);
+  const int64_t src_off =
+      static_cast<int64_t>(tok) * row_stride +
+      (is_q ? (static_cast<int64_t>(h) * 512)
+            : (static_cast<int64_t>(Hq) * 512 + static_cast<int64_t>(h - Hq) * 256)) +
+      lane * 8;
+  const WeightT* w_ptr = is_q ? qw : kw;
+
+  uint4 xr = __ldg(reinterpret_cast<const uint4*>(qkv + src_off));
+  const __half2* xh = reinterpret_cast<const __half2*>(&xr);
+  float2 x0 = __half22float2(xh[0]);
+  float2 x1 = __half22float2(xh[1]);
+  float2 x2 = __half22float2(xh[2]);
+  float2 x3 = __half22float2(xh[3]);
+
+  float ss = x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y +
+             x2.x * x2.x + x2.y * x2.y + x3.x * x3.x + x3.y * x3.y;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  }
+  const float rstd = rsqrtf(ss * (1.0f / 256.0f) + eps);
+
+  float2 w0, w1, w2, w3;
+  if constexpr (std::is_same<WeightT, __half>::value) {
+    uint4 wr = __ldg(reinterpret_cast<const uint4*>(w_ptr + lane * 8));
+    const __half2* wh = reinterpret_cast<const __half2*>(&wr);
+    w0 = __half22float2(wh[0]);
+    w1 = __half22float2(wh[1]);
+    w2 = __half22float2(wh[2]);
+    w3 = __half22float2(wh[3]);
+  } else {
+    float4 wa = __ldg(reinterpret_cast<const float4*>(w_ptr + lane * 8));
+    float4 wb = __ldg(reinterpret_cast<const float4*>(w_ptr + lane * 8 + 4));
+    w0 = make_float2(wa.x, wa.y);
+    w1 = make_float2(wa.z, wa.w);
+    w2 = make_float2(wb.x, wb.y);
+    w3 = make_float2(wb.z, wb.w);
+  }
+
+  uint4 yr;
+  __half2* yh = reinterpret_cast<__half2*>(&yr);
+  yh[0] = __floats2half2_rn(x0.x * rstd * (1.0f + w0.x), x0.y * rstd * (1.0f + w0.y));
+  yh[1] = __floats2half2_rn(x1.x * rstd * (1.0f + w1.x), x1.y * rstd * (1.0f + w1.y));
+  yh[2] = __floats2half2_rn(x2.x * rstd * (1.0f + w2.x), x2.y * rstd * (1.0f + w2.y));
+  yh[3] = __floats2half2_rn(x3.x * rstd * (1.0f + w3.x), x3.y * rstd * (1.0f + w3.y));
+
+  if (is_q) {
+    const int64_t dst_off =
+        (static_cast<int64_t>(tok) * Hq + h) * 256 + lane * 8;
+    *reinterpret_cast<uint4*>(q_out + dst_off) = yr;
+  } else {
+    const int64_t dst_off =
+        (static_cast<int64_t>(tok) * Hkv + (h - Hq)) * 256 + lane * 8;
+    *reinterpret_cast<uint4*>(k_out + dst_off) = yr;
+  }
+}
+
+void qsa_qkv_strided_gemma_rmsnorm(
+    torch::Tensor qkv, torch::Tensor qw, torch::Tensor kw,
+    torch::Tensor q_out, torch::Tensor k_out,
+    int Hq, int Hkv, double eps) {
+  const int T_tot = static_cast<int>(qkv.size(0));
+  if (T_tot == 0) return;
+  c10::cuda::CUDAGuard guard(qkv.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int64_t row_stride = qkv.stride(0);
+  const int total_rows = T_tot * (Hq + Hkv);
+  const int blocks = (total_rows + 7) / 8;
+  if (qw.scalar_type() == torch::kFloat32) {
+    qsa_qkv_strided_gemma_rmsnorm_d256_kernel<float><<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __half*>(qkv.data_ptr()),
+        qw.data_ptr<float>(),
+        kw.data_ptr<float>(),
+        reinterpret_cast<__half*>(q_out.data_ptr()),
+        reinterpret_cast<__half*>(k_out.data_ptr()),
+        T_tot, Hq, Hkv, row_stride, static_cast<float>(eps));
+  } else {
+    qsa_qkv_strided_gemma_rmsnorm_d256_kernel<__half><<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __half*>(qkv.data_ptr()),
+        reinterpret_cast<const __half*>(qw.data_ptr()),
+        reinterpret_cast<const __half*>(kw.data_ptr()),
+        reinterpret_cast<__half*>(q_out.data_ptr()),
+        reinterpret_cast<__half*>(k_out.data_ptr()),
+        T_tot, Hq, Hkv, row_stride, static_cast<float>(eps));
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2917,6 +3069,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prepare_packed", &sglang::sm70_gdn::prepare_packed, "SM70 GDN native packed QK norm + gate cumsum");
   m.def("wmma_prefill", &sglang::sm70_gdn::wmma_prefill, "SM70 GDN native WMMA chunked prefill");
   m.def("hmma_prefill", &sglang::sm70_gdn::hmma_prefill, "SM70 GDN native hmma.884 chunked prefill");
-  m.def("rmsnorm_gated_strided", &sglang::sm70_gdn::rmsnorm_gated_strided, "SM70 GDN strided RMSNormGated FP16");
+  m.def("rmsnorm_gated_strided", &sglang::sm70_gdn::rmsnorm_gated_strided, "SM70 GDN strided RMSNormGated FP16",
+        py::arg("x"), py::arg("z"), py::arg("w"), py::arg("y"), py::arg("Hv"), py::arg("eps"), py::arg("use_sigmoid") = false);
+  m.def("qsa_qkv_strided_gemma_rmsnorm", &sglang::sm70_gdn::qsa_qkv_strided_gemma_rmsnorm, "SM70 QSA fused strided Q+K GemmaRMSNorm D=256 FP16");
   m.def("mamba_state_scatter_with_mask", &sglang::sm70_gdn::mamba_state_scatter_with_mask, "SM70 native vectorized mamba state scatter with mask");
 }

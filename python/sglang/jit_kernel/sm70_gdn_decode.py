@@ -421,7 +421,7 @@ def can_rmsnorm_gated_strided(
     if (
         x.dtype != torch.float16
         or z.dtype != torch.float16
-        or weight.dtype != torch.float16
+        or weight.dtype not in (torch.float16, torch.float32)
         or x.ndim != 3
         or z.ndim != 3
         or x.shape != z.shape
@@ -443,10 +443,60 @@ def rmsnorm_gated_strided(
     z: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    use_sigmoid: bool = False,
 ) -> torch.Tensor:
     y = torch.empty_like(x)
-    _EXT.rmsnorm_gated_strided(x, z, weight, y, int(x.shape[1]), float(eps))
+    _EXT.rmsnorm_gated_strided(
+        x, z, weight, y, int(x.shape[1]), float(eps), bool(use_sigmoid)
+    )
     return y
+
+
+def can_qsa_qkv_strided_gemma_rmsnorm(
+    qkv: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> bool:
+    if not enabled():
+        return False
+    if (
+        head_dim != 256
+        or qkv.dtype != torch.float16
+        or qkv.ndim != 2
+        or not qkv.is_cuda
+        or not qkv.is_contiguous()
+        or (qkv.stride(0) % 8) != 0
+        or qkv.shape[1] < (2 * num_heads + num_kv_heads) * 256
+        or qw.dtype not in (torch.float16, torch.float32)
+        or kw.dtype != qw.dtype
+        or not qw.is_contiguous()
+        or not kw.is_contiguous()
+        or qw.shape != (256,)
+        or kw.shape != (256,)
+    ):
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "qsa_qkv_strided_gemma_rmsnorm")
+
+
+def qsa_qkv_strided_gemma_rmsnorm(
+    qkv: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = qkv.shape[0]
+    q_out = torch.empty((rows, num_heads * 256), dtype=qkv.dtype, device=qkv.device)
+    k_out = torch.empty((rows, num_kv_heads * 256), dtype=qkv.dtype, device=qkv.device)
+    _EXT.qsa_qkv_strided_gemma_rmsnorm(
+        qkv, qw, kw, q_out, k_out, int(num_heads), int(num_kv_heads), float(eps)
+    )
+    return q_out, k_out
 
 
 def mamba_state_scatter_with_mask(
