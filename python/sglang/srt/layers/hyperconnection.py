@@ -298,20 +298,31 @@ class GatedResidual(HyperConnectionBase):
         return True
 
     def mix_branch(self, res_r: torch.Tensor, normed_r: torch.Tensor):
-        from sglang.jit_kernel import sm70_hmma_gemm as hmma
-        from sglang.jit_kernel import sm70_nv2_p2p as nv2
+        hmma = getattr(self, "_cached_hmma_mod", None)
+        if hmma is None:
+            from sglang.jit_kernel import sm70_hmma_gemm as hmma
+            from sglang.jit_kernel import sm70_nv2_p2p as nv2
+            self._cached_hmma_mod = hmma
+            self._cached_nv2_mod = nv2
+            self._cached_need_gate = hasattr(self, "block_inject_weight") and self.block_inject_weight is not None
+            self._cached_fused_du = (
+                os.environ.get("SGLANG_SM70_BRANCH_HC_FUSED_DU", "1") != "0"
+                and hasattr(nv2, "branch_hc_down_up_hmma_push_ar_f16")
+            )
+            self._cached_hc_m64 = os.environ.get("SGLANG_SM70_BRANCH_HC_M64", "1") != "0"
+        else:
+            nv2 = self._cached_nv2_mod
 
         m = res_r.shape[0]
         if m == 0:
             return res_r.new_empty((0, self.hidden_size), dtype=self.params_dtype), (res_r, None)
-        need_gate = hasattr(self, "block_inject_weight") and self.block_inject_weight is not None
+        need_gate = self._cached_need_gate
         hc_lowrank = self.config.hc_lowrank
         if (
             4 <= m <= 64
             and self.hidden_size == 2048
             and hc_lowrank == 256
-            and os.environ.get("SGLANG_SM70_BRANCH_HC_FUSED_DU", "1") != "0"
-            and hasattr(nv2, "branch_hc_down_up_hmma_push_ar_f16")
+            and self._cached_fused_du
         ):
             mixed, gate_r = nv2.branch_hc_down_up_hmma_push_ar_f16(
                 normed_r, self._branch_w_down_gate_r, self._branch_w_up_r, need_gate
@@ -335,7 +346,7 @@ class GatedResidual(HyperConnectionBase):
                 m <= 64
                 and self.hidden_size == 2048
                 and hc_lowrank == 256
-                and os.environ.get("SGLANG_SM70_BRANCH_HC_M64", "1") != "0"
+                and self._cached_hc_m64
             ):
                 mixed = nv2.branch_hc_up_mul_push_ar_gemv_f16(
                     down_silu, self._branch_w_up_r, normed_r

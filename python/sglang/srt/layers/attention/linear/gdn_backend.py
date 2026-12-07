@@ -460,6 +460,71 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
+            if (
+                retrieve_parent_token is None
+                and retrieve_next_token is None
+                and retrieve_next_sibling is None
+                and layer.num_q_heads == layer.num_k_heads
+                and layer.head_q_dim == 128
+                and layer.head_k_dim == 128
+                and layer.head_v_dim == 128
+            ):
+                from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+                _norm_req = _sm70_gdn.get_pending_verify_norm()
+                if _norm_req is not None:
+                    _z_n, _nw_n, _eps_n, _sig_n = _norm_req
+                    if _sm70_gdn.can_verify_conv_norm_g1(
+                        mixed_qkv,
+                        conv_states,
+                        layer.conv_weights,
+                        layer.bias,
+                        intermediate_conv_window_cache,
+                        layer.activation,
+                        a,
+                        b,
+                        layer.A_log,
+                        layer.dt_bias,
+                        ssm_states,
+                        cache_indices,
+                        intermediate_state_cache,
+                        intermediate_state_indices,
+                        _z_n,
+                        _nw_n,
+                        layer.num_k_heads,
+                        layer.num_v_heads,
+                        batch_size,
+                        draft_token_num,
+                    ):
+                        core_attn_out = _sm70_gdn.verify_conv_norm_g1(
+                            mixed_qkv,
+                            conv_states,
+                            layer.conv_weights,
+                            layer.bias,
+                            intermediate_conv_window_cache,
+                            layer.activation,
+                            a,
+                            b,
+                            layer.A_log,
+                            layer.dt_bias,
+                            ssm_states,
+                            cache_indices,
+                            intermediate_state_cache,
+                            intermediate_state_indices,
+                            _z_n,
+                            _nw_n,
+                            scale=layer.head_k_dim**-0.5,
+                            softplus_beta=1.0,
+                            softplus_threshold=20.0,
+                            norm_eps=_eps_n,
+                            H=layer.num_k_heads,
+                            HV=layer.num_v_heads,
+                            N=batch_size,
+                            T_step=draft_token_num,
+                            use_sigmoid=_sig_n,
+                        )
+                        _sm70_gdn.mark_pending_verify_norm_done()
+                        return core_attn_out
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)

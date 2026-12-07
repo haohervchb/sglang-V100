@@ -41,40 +41,64 @@ _CONFIGS = {
 }
 
 
-def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
-    from sglang.jit_kernel.sm70_hmma_gemm import supported as hmma_supported
-    from sglang.jit_kernel.sm70_small_gemm import shape_supported
+_DGEMV_ENABLED = None
+_DGEMV_SM70_CACHE: dict[int, bool] = {}
+_HMMA_SUPPORTED = None
+_SMALL_SHAPE_SUPPORTED = None
 
-    if os.environ.get("SGLANG_SM70_DENSE_GEMV", "0") != "1":
+
+def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
+    global _DGEMV_ENABLED, _HMMA_SUPPORTED, _SMALL_SHAPE_SUPPORTED
+    if x.ndim != 2 or bias is not None:
         return False
-    if x.ndim == 2 and 5 <= x.shape[0] <= 128 and hmma_supported(x, weight, bias):
-        return True
-    return (
+    m = x.shape[0]
+    if m > 128 or m <= 0:
+        return False
+    if _DGEMV_ENABLED is None:
+        _DGEMV_ENABLED = os.environ.get("SGLANG_SM70_DENSE_GEMV", "0") == "1"
+    if not _DGEMV_ENABLED:
+        return False
+    if 5 <= m <= 128:
+        if _HMMA_SUPPORTED is None:
+            from sglang.jit_kernel.sm70_hmma_gemm import supported as _hs
+            _HMMA_SUPPORTED = _hs
+        if _HMMA_SUPPORTED(x, weight, bias):
+            return True
+    if m not in (1, 2, 4):
+        return False
+    if not (
         x.is_cuda
         and x.dtype == torch.float16
         and weight.dtype == torch.float16
         and weight.device == x.device
-        and x.ndim == 2
-        and x.shape[0] in (1, 2, 4)
         and weight.ndim == 2
         and x.shape[1] == weight.shape[1]
-        and bias is None
         and x.is_contiguous()
         and weight.is_contiguous()
-        and x.data_ptr() % 16 == 0
-        and weight.data_ptr() % 16 == 0
-        and (
-            (
-                x.shape[0] == 1
-                and (
-                    tuple(weight.shape) in _CONFIGS
-                    or (weight.shape[1] in (2560, 2048) and weight.shape[0] >= 32768)
-                )
+        and (x.data_ptr() & 15) == 0
+        and (weight.data_ptr() & 15) == 0
+    ):
+        return False
+    if _SMALL_SHAPE_SUPPORTED is None:
+        from sglang.jit_kernel.sm70_small_gemm import shape_supported as _ss
+        _SMALL_SHAPE_SUPPORTED = _ss
+    if not (
+        (
+            m == 1
+            and (
+                (weight.shape[0], weight.shape[1]) in _CONFIGS
+                or (weight.shape[1] in (2560, 2048) and weight.shape[0] >= 32768)
             )
-            or shape_supported(x, weight)
         )
-        and torch.cuda.get_device_capability(x.device) == (7, 0)
-    )
+        or _SMALL_SHAPE_SUPPORTED(x, weight)
+    ):
+        return False
+    dev_idx = x.device.index if x.device.index is not None else 0
+    is_sm70 = _DGEMV_SM70_CACHE.get(dev_idx)
+    if is_sm70 is None:
+        is_sm70 = torch.cuda.get_device_capability(x.device) == (7, 0)
+        _DGEMV_SM70_CACHE[dev_idx] = is_sm70
+    return is_sm70
 
 
 @cache_once

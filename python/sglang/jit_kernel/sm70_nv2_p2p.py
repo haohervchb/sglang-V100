@@ -26,12 +26,20 @@ MAX_PULL_BYTES = 44 * 1024 * 1024
 MAX_PUSH_BYTES = 3 * 1024 * 1024
 
 
+_NV2_ENABLED_CACHE: Optional[bool] = None
+
+
 def enabled() -> bool:
+    global _NV2_ENABLED_CACHE
+    if _NV2_ENABLED_CACHE is not None:
+        return _NV2_ENABLED_CACHE
     if os.environ.get("SGLANG_SM70_NV2_P2P", "1") != "1":
+        _NV2_ENABLED_CACHE = False
         return False
     if not torch.cuda.is_available():
         return False
-    return torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+    _NV2_ENABLED_CACHE = torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+    return _NV2_ENABLED_CACHE
 
 
 def is_initialized() -> bool:

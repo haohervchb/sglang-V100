@@ -597,28 +597,52 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ):
         from sglang.jit_kernel import sm70_dense_gemv as dgemv
         from sglang.jit_kernel.sm70_fp8_moe import (
+            clear_pending_sorted_routes,
+            set_pending_sorted_routes,
             sm70_topk8_e256_softmax_silu_mul,
             sm70_topk8_e256_softmax_silu_mul_gate,
+            sm70_topk8_e256_softmax_silu_mul_sort_v4,
         )
         from sglang.jit_kernel.sm70_qwen_fusions import gate, gate_supported
 
         _precomputed_shared_gate = None
+        _pre_sorted_routes = None
+        _m_tok = hidden_states.shape[0]
         if (
-            hidden_states.shape[0] >= 16
+            _m_tok >= 5
             and getattr(self, "_sm70_fused_rs_has_gate", False)
         ):
             if dgemv.supported(hidden_states, self._sm70_fused_rs_w):
                 fused_out = dgemv.linear(hidden_states, self._sm70_fused_rs_w)
             else:
                 fused_out = F.linear(hidden_states, self._sm70_fused_rs_w)
-            (
-                topk_weights,
-                topk_ids,
-                shared_inter,
-                _precomputed_shared_gate,
-            ) = sm70_topk8_e256_softmax_silu_mul_gate(
-                fused_out, self._sm70_fused_rs_inter
+            _res_sort = (
+                sm70_topk8_e256_softmax_silu_mul_sort_v4(
+                    fused_out, self._sm70_fused_rs_inter
+                )
+                if (5 <= _m_tok <= 12 and getattr(self.experts, "ep_size", 1) == 1)
+                else None
             )
+            if _res_sort is not None:
+                (
+                    topk_weights,
+                    topk_ids,
+                    shared_inter,
+                    _precomputed_shared_gate,
+                    _sr,
+                    _te,
+                    _tt,
+                ) = _res_sort
+                _pre_sorted_routes = (_sr, _te, _tt)
+            else:
+                (
+                    topk_weights,
+                    topk_ids,
+                    shared_inter,
+                    _precomputed_shared_gate,
+                ) = sm70_topk8_e256_softmax_silu_mul_gate(
+                    fused_out, self._sm70_fused_rs_inter
+                )
         else:
             fused_w = getattr(self, "_sm70_fused_rs_w_nogate", self._sm70_fused_rs_w)
             if dgemv.supported(hidden_states, fused_w):
@@ -715,7 +739,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if (
             _use_fused_down_gate_add
             and not _did_set_moe_rs
-            and 9 <= hidden_states.shape[0] <= 64
+            and 5 <= _m_tok <= 64
             and shared_inter.shape[1] in (128, 256)
             and topk_ids.shape[1] == 8
         ):
@@ -727,6 +751,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 _precomputed_shared_gate,
             )
             _did_set_sd_reduce = True
+        if _pre_sorted_routes is not None:
+            set_pending_sorted_routes(
+                _pre_sorted_routes[0],
+                _pre_sorted_routes[1],
+                _pre_sorted_routes[2],
+                _m_tok,
+                8,
+                256,
+            )
         try:
             final_hidden_states = self.experts(hidden_states, topk_output)
         finally:
@@ -735,6 +768,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 _nv2.clear_pending_moe_rs()
             if _did_set_sd_reduce:
                 clear_pending_shared_down_reduce()
+            if _pre_sorted_routes is not None:
+                clear_pending_sorted_routes()
         if _did_set_sd_reduce and was_shared_down_reduce_consumed():
             return final_hidden_states, None, False
         if _use_fused_down_gate_add:

@@ -1361,6 +1361,7 @@ dflash_sliding_verify_combine_kernel(
     const int kT,
     const int num_q_heads,
     const int num_splits,
+    const float output_scale,
     __half* __restrict__ out) {
   const int th = blockIdx.x;
   const int b = blockIdx.y;
@@ -1398,7 +1399,7 @@ dflash_sliding_verify_combine_kernel(
     }
   }
 
-  const float inv_w = (sum_w > 0.f) ? (1.0f / sum_w) : 0.f;
+  const float inv_w = (sum_w > 0.f) ? (output_scale / sum_w) : 0.f;
   __half2* dst = reinterpret_cast<__half2*>(
       out + (((int64_t)(b * kT + t) * num_q_heads) + h) * kDfDim);
   dst[lane * 2] = __floats2half2_rn(a0 * inv_w, a1 * inv_w);
@@ -2756,7 +2757,8 @@ void sm70_dflash_sliding_verify(
     torch::Tensor req_to_token, torch::Tensor req_pool_indices,
     torch::Tensor prefix_lens, int64_t draft_token_num,
     int64_t sliding_window_size, double softmax_scale,
-    torch::Tensor partial_o, torch::Tensor partial_lse, torch::Tensor out) {
+    torch::Tensor partial_o, torch::Tensor partial_lse, torch::Tensor out,
+    double output_scale = 1.0) {
   c10::cuda::CUDAGuard device_guard(q.device());
   const int B = (int)prefix_lens.numel();
   const int T = (int)draft_token_num;
@@ -2828,6 +2830,7 @@ void sm70_dflash_sliding_verify(
   dflash_sliding_verify_combine_kernel<<<grid_c, 32, 0, stream>>>(
       reinterpret_cast<const __half*>(partial_o.data_ptr()),
       partial_lse.data_ptr<float>(), T, HQ, num_splits,
+      static_cast<float>(output_scale),
       reinterpret_cast<__half*>(out.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -3094,7 +3097,8 @@ void sm70_dflash_sliding_verify_hostkv(
     torch::Tensor req_to_token, torch::Tensor req_pool_indices,
     torch::Tensor prefix_lens, int64_t draft_token_num,
     int64_t sliding_window_size, double softmax_scale,
-    torch::Tensor partial_o, torch::Tensor partial_lse, torch::Tensor out) {
+    torch::Tensor partial_o, torch::Tensor partial_lse, torch::Tensor out,
+    double output_scale = 1.0) {
   c10::cuda::CUDAGuard device_guard(q.device());
   const int B = (int)prefix_lens.numel();
   const int T = (int)draft_token_num;
@@ -3171,6 +3175,7 @@ void sm70_dflash_sliding_verify_hostkv(
   dflash_sliding_verify_combine_kernel<<<grid_c, 32, 0, stream>>>(
       reinterpret_cast<const __half*>(partial_o.data_ptr()),
       partial_lse.data_ptr<float>(), T, HQ, num_splits,
+      static_cast<float>(output_scale),
       reinterpret_cast<__half*>(out.data_ptr()));
 
   hostkv_fill_claim_32lane_kernel<<<1, 32, 0, stream>>>(
@@ -4505,13 +4510,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sm70_qsa_indexer_decode_grouped", &sm70_qsa_indexer_decode_grouped,
         "QSA grouped verify indexer decode scoring (H4 D128 FP16, G=4/8)");
   m.def("sm70_dflash_sliding_verify", &sm70_dflash_sliding_verify,
-        "DFlash2 split-KV sliding-window causal verify attention (D128 FP16/E5M2)");
+        "DFlash2 split-KV sliding-window causal verify attention (D128 FP16/E5M2)",
+        pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+        pybind11::arg("req_to_token"), pybind11::arg("req_pool_indices"),
+        pybind11::arg("prefix_lens"), pybind11::arg("draft_token_num"),
+        pybind11::arg("sliding_window_size"), pybind11::arg("softmax_scale"),
+        pybind11::arg("partial_o"), pybind11::arg("partial_lse"), pybind11::arg("out"),
+        pybind11::arg("output_scale") = 1.0);
   m.def("sm70_fp8_e5m2_cache_write", &sm70_fp8_e5m2_cache_write,
         "Fused Volta FP16 -> E5M2 KV cache writer");
   m.def("sm70_qsa_decode_hostkv", &sm70_qsa_decode_hostkv,
         "Fused QSA split-KV decode with 4-way GPU cache + Direct-UVA on miss");
   m.def("sm70_dflash_sliding_verify_hostkv", &sm70_dflash_sliding_verify_hostkv,
-        "Fused DFlash2 sliding-window verify with 4-way GPU cache + Direct-UVA on miss");
+        "Fused DFlash2 sliding-window verify with 4-way GPU cache + Direct-UVA on miss",
+        pybind11::arg("q"), pybind11::arg("gpu_k"), pybind11::arg("gpu_v"),
+        pybind11::arg("host_k"), pybind11::arg("host_v"),
+        pybind11::arg("cache_tags"), pybind11::arg("cache_stamps"),
+        pybind11::arg("step_counter"), pybind11::arg("miss_pages"),
+        pybind11::arg("fetch_page_ids"), pybind11::arg("fetch_dst_pages"),
+        pybind11::arg("counters"), pybind11::arg("stats_accum"),
+        pybind11::arg("req_to_token"), pybind11::arg("req_pool_indices"),
+        pybind11::arg("prefix_lens"), pybind11::arg("draft_token_num"),
+        pybind11::arg("sliding_window_size"), pybind11::arg("softmax_scale"),
+        pybind11::arg("partial_o"), pybind11::arg("partial_lse"), pybind11::arg("out"),
+        pybind11::arg("output_scale") = 1.0);
   m.def("sm70_qsa_mqa_prefill", &sm70_qsa_mqa_prefill,
         "Native Volta hmma.884 QSA indexer MQA prefill (H4 D128 FP16)");
   m.def("sm70_qsa_mqa_prefill_topk", &sm70_qsa_mqa_prefill_topk,

@@ -15,14 +15,24 @@ logger = logging.getLogger(__name__)
 
 _EXT = None
 _EXT_FAILED = False
+_ENABLED_CACHE: Optional[bool] = None
+_ENV_GDN_CUDA_CONV1D: Optional[bool] = None
+_ENV_GDN_VERIFY_NORM_G1: Optional[bool] = None
+_ENV_GDN_VERIFY_CONV_NORM_G1: Optional[bool] = None
+_ENV_GDN_WMMA_PREFILL: Optional[bool] = None
 
 
 def enabled() -> bool:
+    global _ENABLED_CACHE
+    if _ENABLED_CACHE is not None:
+        return _ENABLED_CACHE
     if os.environ.get("SGLANG_SM70_CUDA_GDN_DECODE", "1") != "1":
+        _ENABLED_CACHE = False
         return False
     if not torch.cuda.is_available():
         return False
-    return torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+    _ENABLED_CACHE = torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+    return _ENABLED_CACHE
 
 
 def _default_build_dir() -> Path:
@@ -274,11 +284,12 @@ def verify(
 
 
 def wmma_prefill_enabled() -> bool:
-    if os.environ.get("SGLANG_SM70_GDN_WMMA_PREFILL", "1") == "0":
+    global _ENV_GDN_WMMA_PREFILL
+    if _ENV_GDN_WMMA_PREFILL is None:
+        _ENV_GDN_WMMA_PREFILL = os.environ.get("SGLANG_SM70_GDN_WMMA_PREFILL", "1") != "0"
+    if not _ENV_GDN_WMMA_PREFILL:
         return False
-    if not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_capability(torch.cuda.current_device()) == (7, 0)
+    return enabled()
 
 
 def can_wmma_prefill(
@@ -768,6 +779,165 @@ def verify_norm_g1(
         int(HV),
         bool(use_sigmoid),
         True,
+    )
+    return y_out
+
+
+def can_verify_conv_norm_g1(
+    raw_qkv: torch.Tensor,
+    conv_states: Optional[torch.Tensor],
+    conv_w: Optional[torch.Tensor],
+    conv_bias: Optional[torch.Tensor],
+    inter_conv_window: Optional[torch.Tensor],
+    activation: object,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    inter_ssm: Optional[torch.Tensor],
+    inter_indices: Optional[torch.Tensor],
+    z: torch.Tensor,
+    norm_w: torch.Tensor,
+    H: int,
+    HV: int,
+    N: int,
+    T_step: int,
+) -> bool:
+    global _ENV_GDN_VERIFY_CONV_NORM_G1
+    if _ENV_GDN_VERIFY_CONV_NORM_G1 is None:
+        _ENV_GDN_VERIFY_CONV_NORM_G1 = (
+            os.environ.get("SGLANG_SM70_GDN_VERIFY_CONV_NORM_G1", "1") != "0"
+        )
+    if not enabled() or not _ENV_GDN_VERIFY_CONV_NORM_G1:
+        return False
+    dim = (2 * H + HV) * 128
+    if (
+        N < 5
+        or not (1 <= T_step <= 4)
+        or H <= 0
+        or HV <= 0
+        or (HV % H) != 0
+        or activation not in (None, False, True, "silu", "swish")
+        or raw_qkv.ndim != 2
+        or raw_qkv.shape[0] != N * T_step
+        or raw_qkv.shape[1] != dim
+        or raw_qkv.dtype != torch.float16
+        or raw_qkv.stride(-1) != 1
+        or conv_states is None
+        or conv_states.dtype != torch.float16
+        or conv_states.ndim != 3
+        or conv_states.shape[1] != dim
+        or conv_states.shape[2] != 3
+        or conv_w is None
+        or conv_w.dtype != torch.float16
+        or not conv_w.is_contiguous()
+        or conv_w.shape != (dim, 4)
+        or (conv_w.data_ptr() & 7) != 0
+        or (conv_bias is not None and (conv_bias.dtype != torch.float16 or not conv_bias.is_contiguous() or conv_bias.shape != (dim,)))
+        or inter_conv_window is None
+        or inter_conv_window.dtype != torch.float16
+        or inter_conv_window.ndim != 4
+        or inter_conv_window.shape[1] < T_step
+        or inter_conv_window.shape[2] != dim
+        or inter_conv_window.shape[3] != 3
+        or a.dtype != torch.float16
+        or b.dtype != torch.float16
+        or A_log.dtype not in (torch.float32, torch.float16)
+        or dt_bias.dtype not in (torch.float32, torch.float16)
+        or ssm_states.dtype != torch.float16
+        or ssm_states.ndim != 4
+        or ssm_states.shape[1] != HV
+        or ssm_states.shape[2] != 128
+        or ssm_states.shape[3] != 128
+        or ssm_states.stride(-1) != 1
+        or ssm_states.stride(-2) != 128
+        or ssm_states.stride(-3) != 16384
+        or inter_ssm is None
+        or inter_ssm.dtype != torch.float16
+        or inter_ssm.ndim != 5
+        or inter_ssm.shape[1] < T_step
+        or inter_ssm.shape[2] != HV
+        or inter_ssm.shape[3] != 128
+        or inter_ssm.shape[4] != 128
+        or inter_ssm.stride(-1) != 1
+        or inter_ssm.stride(-2) != 128
+        or inter_ssm.stride(-3) != 16384
+        or cache_indices.dtype not in (torch.int32, torch.int64)
+        or inter_indices is None
+        or inter_indices.dtype != cache_indices.dtype
+        or z.dtype != torch.float16
+        or z.ndim != 3
+        or z.shape != (N * T_step, HV, 128)
+        or z.stride(2) != 1
+        or z.stride(1) != 128
+        or (z.stride(0) % 4) != 0
+        or norm_w.dtype not in (torch.float32, torch.float16)
+        or not norm_w.is_contiguous()
+        or norm_w.shape != (128,)
+    ):
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "verify_conv_norm_g1")
+
+
+def verify_conv_norm_g1(
+    raw_qkv: torch.Tensor,
+    conv_states: torch.Tensor,
+    conv_w: torch.Tensor,
+    conv_bias: Optional[torch.Tensor],
+    inter_conv_window: torch.Tensor,
+    activation: object,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    inter_ssm: torch.Tensor,
+    inter_indices: torch.Tensor,
+    z: torch.Tensor,
+    norm_w: torch.Tensor,
+    scale: float,
+    softplus_beta: float,
+    softplus_threshold: float,
+    norm_eps: float,
+    H: int,
+    HV: int,
+    N: int,
+    T_step: int,
+    use_sigmoid: bool = False,
+) -> torch.Tensor:
+    y_out = torch.empty((N * T_step, HV, 128), dtype=torch.float16, device=raw_qkv.device)
+    use_silu = bool(activation is True or activation in ("silu", "swish"))
+    _EXT.verify_conv_norm_g1(
+        raw_qkv,
+        conv_states,
+        conv_w,
+        conv_bias,
+        inter_conv_window,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        ssm_states,
+        cache_indices,
+        inter_ssm,
+        inter_indices,
+        z,
+        norm_w,
+        y_out,
+        float(scale),
+        float(softplus_beta),
+        float(softplus_threshold),
+        float(norm_eps),
+        int(N),
+        int(T_step),
+        int(H),
+        int(HV),
+        use_silu,
+        bool(use_sigmoid),
     )
     return y_out
 

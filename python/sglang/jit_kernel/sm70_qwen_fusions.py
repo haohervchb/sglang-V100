@@ -4,6 +4,15 @@ import os
 
 import torch
 
+_QF_SM70_CACHE: dict[int, bool] = {}
+def _qf_is_sm70(device):
+    idx = device.index if device.index is not None else 0
+    v = _QF_SM70_CACHE.get(idx)
+    if v is None:
+        v = torch.cuda.get_device_capability(device) == (7, 0)
+        _QF_SM70_CACHE[idx] = v
+    return v
+
 from sglang.jit_kernel.sm70_dense_gemv import supported as gemv_supported
 from sglang.jit_kernel.utils import cache_once, load_jit
 
@@ -96,7 +105,7 @@ def reuse_qkv_prefix(projected, query, key, value):
         and query.is_contiguous()
         and key.is_contiguous()
         and value.is_contiguous()
-        and torch.cuda.get_device_capability(projected.device) == (7, 0)
+        and _qf_is_sm70(projected.device)
     ):
         if (
             projected.shape == (1, 4096)

@@ -34,6 +34,21 @@ from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 
+_QSA_IDX_SM70_CACHE: dict[int, bool] = {}
+_QSA_IDX_TOTAL_MEM: dict[int, int] = {}
+
+
+def _qsa_idx_is_sm70(device=None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
+    val = _QSA_IDX_SM70_CACHE.get(idx)
+    if val is None:
+        val = torch.cuda.get_device_capability(idx) == (7, 0)
+        _QSA_IDX_SM70_CACHE[idx] = val
+    return val
+
+
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     if rows <= 0 or keys <= 0:
         return max(rows, 1)
@@ -43,7 +58,7 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
         and rows >= 64
         and keys >= 4096
         and torch.cuda.is_available()
-        and torch.cuda.get_device_capability() == (7, 0)
+        and _qsa_idx_is_sm70()
     )
     bytes_per_row = keys * (torch.float16.itemsize if _f16_prefill else torch.float32.itemsize)
     budget = _QSA_PREFILL_LOGITS_BUDGET_BYTES
@@ -54,7 +69,10 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
         elif not os.environ.get("SGLANG_V100_VRAM_CAP_GIB", "").strip():
             try:
                 dev = torch.cuda.current_device()
-                total_b = torch.cuda.get_device_properties(dev).total_memory
+                total_b = _QSA_IDX_TOTAL_MEM.get(dev)
+                if total_b is None:
+                    total_b = torch.cuda.get_device_properties(dev).total_memory
+                    _QSA_IDX_TOTAL_MEM[dev] = total_b
                 if total_b >= (24 << 30):
                     # Pure PyTorch allocator accounting (zero cuMemGetInfo driver sync!).
                     est_free = int(total_b * 0.94) - torch.cuda.memory_allocated(dev)
@@ -196,7 +214,7 @@ class QSAIndexer(MultiPlatformOp):
                 # V100 the fused kernels reading that cache stay bit-identical.
                 or (
                     cache.dtype == tensor.dtype == torch.float16
-                    and torch.cuda.get_device_capability(tensor.device) == (7, 0)
+                    and _qsa_idx_is_sm70(tensor.device)
                 )
             )
         )
@@ -862,7 +880,7 @@ class QSAIndexer(MultiPlatformOp):
             )
         is_sm70_indexer = (
             hidden_states.is_cuda
-            and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
+            and _qsa_idx_is_sm70(hidden_states.device)
             and hidden_states.dtype == torch.float16
             and self.index_n_heads == 4
             and self.index_head_dim == 128

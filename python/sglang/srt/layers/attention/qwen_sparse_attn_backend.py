@@ -51,6 +51,18 @@ _SM70_DENSE_PREFILL_ENV = "SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS"
 _sm70_dense_prefill_logged = False
 
 
+_QSA_SM70_CACHE: dict[int, bool] = {}
+
+
+def _is_sm70_device(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else 0
+    v = _QSA_SM70_CACHE.get(idx)
+    if v is None:
+        v = torch.cuda.get_device_capability(device) == (7, 0)
+        _QSA_SM70_CACHE[idx] = v
+    return v
+
+
 @lru_cache(maxsize=1)
 def _sm70_dense_prefill_max_tokens() -> int:
     """Maximum no-prefix QSA prefill length routed through dense FA on V100."""
@@ -89,7 +101,7 @@ def use_sm70_qsa_dense_prefill(forward_batch, device: torch.device) -> bool:
         and len(lengths) == len(extend_lengths)
         and all(int(n) == int(e) for n, e in zip(lengths, extend_lengths))
         and max(int(n) for n in lengths) <= limit
-        and torch.cuda.get_device_capability(device) == (7, 0)
+        and _is_sm70_device(device)
     )
 
 
@@ -862,10 +874,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         if not speculative_paged and forward_batch.seq_lens_cpu is not None:
             seq_lens_list = [int(x) for x in forward_batch.seq_lens_cpu[:batch_size]]
             prefill_host_values["sequence_lengths"] = seq_lens_list
+            _has_mm_images = (
+                hasattr(forward_batch, "contains_image_inputs")
+                and forward_batch.contains_image_inputs()
+            )
             if (
-                forward_batch.mrope_positions is None
+                not _has_mm_images
                 and forward_batch.positions is not None
-                and forward_batch.positions.ndim == 1
                 and max_length > 0
             ):
                 prefill_host_values["max_position_cpu"] = max_length - 1

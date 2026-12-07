@@ -19,6 +19,12 @@ _EXT_FAILED = False
 # Immutable 1-element dummy tensors for unused HMMA args on the sel==0 decode path.
 # Never mutated, never resized, never replaced (100% CUDA-graph safe).
 _DUMMY_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_DEV_TOTAL_MEM: dict[int, int] = {}
+_ENV_MOE_MODE: Optional[int] = None
+_ENV_MOE_V5: Optional[bool] = None
+_ENV_MOE_FUSE_RS: Optional[bool] = None
+_ENV_MOE_SORTED_RS: Optional[bool] = None
+_ENV_FAST_TOPK8: Optional[bool] = None
 
 
 def _default_build_dir() -> Path:
@@ -173,6 +179,37 @@ def was_shared_down_reduce_consumed() -> bool:
 def clear_pending_shared_down_reduce() -> None:
     _PENDING_SD_REDUCE.payload = None
 
+
+_PENDING_SORTED_ROUTES = _threading.local()
+
+
+def set_pending_sorted_routes(
+    sorted_routes: torch.Tensor,
+    tile_experts: torch.Tensor,
+    total_tiles: torch.Tensor,
+    m: int,
+    top_k: int,
+    num_experts: int,
+) -> None:
+    _PENDING_SORTED_ROUTES.payload = (
+        sorted_routes,
+        tile_experts,
+        total_tiles,
+        m,
+        top_k,
+        num_experts,
+    )
+
+
+def pop_pending_sorted_routes():
+    p = getattr(_PENDING_SORTED_ROUTES, "payload", None)
+    _PENDING_SORTED_ROUTES.payload = None
+    return p
+
+
+def clear_pending_sorted_routes() -> None:
+    _PENDING_SORTED_ROUTES.payload = None
+
 def sm70_fp8_moe_forward(
     x: torch.Tensor,
     w13_q: torch.Tensor,
@@ -214,12 +251,18 @@ def sm70_fp8_moe_forward(
     # private-pool buffers that can never be freed or overwritten by a larger
     # eager prefill call later.
 
-    env_mode = int(os.environ.get("SGLANG_SM70_FP8_MOE_MODE", "-1"))
+    global _ENV_MOE_MODE, _ENV_MOE_V5, _ENV_MOE_FUSE_RS, _ENV_MOE_SORTED_RS
+    if _ENV_MOE_MODE is None:
+        _ENV_MOE_MODE = int(os.environ.get("SGLANG_SM70_FP8_MOE_MODE", "-1"))
+        _ENV_MOE_V5 = os.environ.get("SGLANG_SM70_FP8_MOE_V5", "1") != "0"
+        _ENV_MOE_FUSE_RS = os.environ.get("SGLANG_SM70_FP8_MOE_FUSE_RS", "1") != "0"
+        _ENV_MOE_SORTED_RS = os.environ.get("SGLANG_SM70_FP8_MOE_SORTED_RS", "1") != "0"
+    env_mode = _ENV_MOE_MODE
     if mode < 0 and env_mode >= 0:
         mode = env_mode
     sel = mode
     if sel < 0:
-        if M <= 8:
+        if M <= 4:
             sel = 0
         elif M <= 256:
             sel = 1
@@ -244,8 +287,10 @@ def sm70_fp8_moe_forward(
             rs_shared = None
 
     sd_reduce_payload = pop_pending_shared_down_reduce()
+    sr_payload = pop_pending_sorted_routes()
     sd_reduce_active = False
     skip_reduce = False
+    skip_sort = False
     inv_perm = None
     if use_decode:
         inter = torch.empty((num_routes, I), dtype=torch.float16, device=x.device)
@@ -262,20 +307,24 @@ def sm70_fp8_moe_forward(
     else:
         bm = 8 if sel == 1 else (16 if sel == 2 else (32 if sel == 3 else 64))
         max_tiles = min(num_routes, (num_routes + bm - 1) // bm + E_local)
-        _inter_rows = (max_tiles * bm) if (bm in (32, 64) and I == 128 and os.environ.get("SGLANG_SM70_FP8_MOE_V5", "1") != "0") else num_routes
+        _inter_rows = (max_tiles * bm) if (bm in (32, 64) and I == 128 and _ENV_MOE_V5) else num_routes
         inter = torch.empty((_inter_rows, I), dtype=torch.float16, device=x.device)
-        total_mem = torch.cuda.get_device_properties(x.device).total_memory
+        dev_idx = x.device.index if x.device.index is not None else 0
+        total_mem = _DEV_TOTAL_MEM.get(dev_idx)
+        if total_mem is None:
+            total_mem = torch.cuda.get_device_properties(x.device).total_memory
+            _DEV_TOTAL_MEM[dev_idx] = total_mem
         if H % 128 == 0:
             if M > 2048 and total_mem < 24 * 1024 * 1024 * 1024:
                 n_slice = max(128, (((H * 2) // max(1, top_k)) // 128) * 128)
                 n_slice = min(H, n_slice)
             else:
                 n_slice = H
-            if rs_active and n_slice == H and os.environ.get("SGLANG_SM70_FP8_MOE_FUSE_RS", "1") != "0":
+            if rs_active and n_slice == H and _ENV_MOE_FUSE_RS:
                 skip_reduce = True
                 use_sorted_rs = (
-                    os.environ.get("SGLANG_SM70_FP8_MOE_SORTED_RS", "1") != "0"
-                    and os.environ.get("SGLANG_SM70_FP8_MOE_V5", "1") != "0"
+                    _ENV_MOE_SORTED_RS
+                    and _ENV_MOE_V5
                     and I == 128
                     and H % 256 == 0
                     and bm in (32, 64)
@@ -299,28 +348,61 @@ def sm70_fp8_moe_forward(
                 out_f32 = torch.empty((num_routes, n_slice), dtype=torch.float16, device=x.device)
         else:
             out_f32 = torch.empty((M, H), dtype=torch.float32, device=x.device)
-        sorted_routes = torch.empty(max_tiles * bm, dtype=torch.int32, device=x.device)
-        tile_experts = torch.empty(max_tiles, dtype=torch.int32, device=x.device)
-        total_tiles = torch.empty(1, dtype=torch.int32, device=x.device)
+        if (
+            sr_payload is not None
+            and sel == 1
+            and I == 128
+            and (H % 256 == 0)
+            and sr_payload[3] == M
+            and sr_payload[4] == top_k
+            and sr_payload[5] == E_local
+        ):
+            sorted_routes, tile_experts, total_tiles = sr_payload[0], sr_payload[1], sr_payload[2]
+            skip_sort = True
+        else:
+            sorted_routes = torch.empty(max_tiles * bm, dtype=torch.int32, device=x.device)
+            tile_experts = torch.empty(max_tiles, dtype=torch.int32, device=x.device)
+            total_tiles = torch.empty(1, dtype=torch.int32, device=x.device)
 
-    ext.fp8_moe_forward(
-        x,
-        w13_q,
-        s13_256,
-        w2_q,
-        s2_256,
-        ids32,
-        wt32,
-        inter,
-        out_f32,
-        sorted_routes,
-        tile_experts,
-        total_tiles,
-        out,
-        mode,
-        skip_reduce,
-        inv_perm,
-    )
+    if skip_sort:
+        ext.fp8_moe_forward(
+            x,
+            w13_q,
+            s13_256,
+            w2_q,
+            s2_256,
+            ids32,
+            wt32,
+            inter,
+            out_f32,
+            sorted_routes,
+            tile_experts,
+            total_tiles,
+            out,
+            mode,
+            skip_reduce,
+            inv_perm,
+            True,
+        )
+    else:
+        ext.fp8_moe_forward(
+            x,
+            w13_q,
+            s13_256,
+            w2_q,
+            s2_256,
+            ids32,
+            wt32,
+            inter,
+            out_f32,
+            sorted_routes,
+            tile_experts,
+            total_tiles,
+            out,
+            mode,
+            skip_reduce,
+            inv_perm,
+        )
     if rs_active and _nv2 is not None:
         if skip_reduce:
             if inv_perm is not None:
@@ -394,6 +476,56 @@ def sm70_topk8_e256_softmax_silu_mul_gate(
         fo, topk_weights, topk_ids, shared_inter, shared_gate
     )
     return topk_weights, topk_ids, shared_inter, shared_gate
+
+
+def sm70_topk8_e256_softmax_silu_mul_sort_v4(
+    fused_out: torch.Tensor,
+    inter_size: int,
+) -> Optional[
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]
+]:
+    ext = load_fp8_moe_ext()
+    if ext is None or not hasattr(ext, "topk8_e256_softmax_silu_mul_sort_v4"):
+        return None
+    M = fused_out.shape[0]
+    dev = fused_out.device
+    topk_weights = torch.empty((M, 8), dtype=torch.float32, device=dev)
+    topk_ids = torch.empty((M, 8), dtype=torch.int32, device=dev)
+    shared_inter = torch.empty((M, inter_size), dtype=torch.float16, device=dev)
+    shared_gate = torch.empty((M, 1), dtype=torch.float16, device=dev)
+    num_routes = M * 8
+    max_tiles = min(num_routes, (num_routes + 7) // 8 + 256)
+    sorted_routes = torch.empty(max_tiles * 8, dtype=torch.int32, device=dev)
+    tile_experts = torch.empty(max_tiles, dtype=torch.int32, device=dev)
+    total_tiles = torch.empty(1, dtype=torch.int32, device=dev)
+    fo = fused_out if fused_out.is_contiguous() else fused_out.contiguous()
+    ext.topk8_e256_softmax_silu_mul_sort_v4(
+        fo,
+        topk_weights,
+        topk_ids,
+        shared_inter,
+        shared_gate,
+        sorted_routes,
+        tile_experts,
+        total_tiles,
+    )
+    return (
+        topk_weights,
+        topk_ids,
+        shared_inter,
+        shared_gate,
+        sorted_routes,
+        tile_experts,
+        total_tiles,
+    )
 
 
 def sm70_shared_gate_add_inplace(

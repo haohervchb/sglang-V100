@@ -915,6 +915,666 @@ sm70_gdn_verify_norm_g1_kernel(
   }
 }
 
+
+__device__ __forceinline__ void st_global_cs_u4(uint4* ptr, uint4 val) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w));
+}
+
+__device__ __forceinline__ void gdn_conv1d_128ch_direct(
+    const __half* __restrict__ raw_qkv,
+    const __half* __restrict__ conv_states,
+    const __half* __restrict__ conv_w,
+    const __half* __restrict__ conv_bias,
+    __half* __restrict__ inter_conv_window,
+    __half s_out[4][128],
+    int64_t bos,
+    int64_t h0_idx,
+    int64_t inter_idx,
+    int64_t stride_qkv,
+    int64_t stride_cs_slot,
+    int64_t stride_cs_dim,
+    int64_t stride_cs_win,
+    int64_t stride_icw_slot,
+    int64_t stride_icw_step,
+    int64_t stride_icw_dim,
+    int64_t stride_icw_win,
+    int chan_base,
+    int T_step,
+    int ch_local,
+    bool do_write,
+    bool use_silu) {
+  const int c = chan_base + ch_local;
+  uint2 wr = __ldg(reinterpret_cast<const uint2*>(conv_w + static_cast<int64_t>(c) * 4));
+  const __half2* wh = reinterpret_cast<const __half2*>(&wr);
+  float2 wf01 = __half22float2(wh[0]);
+  float2 wf23 = __half22float2(wh[1]);
+  const float w0 = wf01.x, w1 = wf01.y, w2 = wf23.x, w3 = wf23.y;
+  const float b_val = (conv_bias != nullptr) ? __half2float(__ldg(conv_bias + c)) : 0.0f;
+
+  __half s0_h, s1_h, s2_h;
+  if (h0_idx >= 0) {
+    const __half* cs = conv_states + h0_idx * stride_cs_slot + static_cast<int64_t>(c) * stride_cs_dim;
+    s0_h = __ldg(cs);
+    s1_h = __ldg(cs + stride_cs_win);
+    s2_h = __ldg(cs + 2 * stride_cs_win);
+  } else {
+    s0_h = __float2half_rn(0.0f);
+    s1_h = __float2half_rn(0.0f);
+    s2_h = __float2half_rn(0.0f);
+  }
+
+  for (int t = 0; t < T_step; ++t) {
+    const __half xh = __ldg(raw_qkv + (bos + t) * stride_qkv + c);
+    float acc = b_val
+        + __half2float(s0_h) * w0
+        + __half2float(s1_h) * w1
+        + __half2float(s2_h) * w2
+        + __half2float(xh) * w3;
+    s0_h = s1_h;
+    s1_h = s2_h;
+    s2_h = xh;
+    if (do_write && h0_idx >= 0 && inter_idx >= 0) {
+      __half* dst = inter_conv_window
+          + inter_idx * stride_icw_slot
+          + static_cast<int64_t>(t) * stride_icw_step
+          + static_cast<int64_t>(c) * stride_icw_dim;
+      dst[0] = s0_h;
+      dst[stride_icw_win] = s1_h;
+      dst[2 * stride_icw_win] = s2_h;
+    }
+    if (use_silu) {
+      acc = acc / (1.0f + __expf(-acc));
+    }
+    s_out[t][ch_local] = __float2half_rn(acc);
+  }
+}
+
+// High-occupancy (8.2 KB SMEM, 64 regs, 0 stack, 2 CTAs/SM = 32 warps/SM) fused
+// conv1d + GDN verify + RMSNormGated for N*HV > 80 (BS=11..16+).
+template <int BV, int NWARPS, int MIN_BLKS>
+__global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS)
+sm70_gdn_verify_conv_norm_g1_direct_kernel(
+    const __half* __restrict__ raw_qkv,
+    const __half* __restrict__ conv_states,
+    const __half* __restrict__ conv_w,
+    const __half* __restrict__ conv_bias,
+    __half* __restrict__ inter_conv_window,
+    const __half* __restrict__ a_base,
+    const __half* __restrict__ b_base,
+    const void* __restrict__ A_log_ptr,
+    const void* __restrict__ dt_bias_ptr,
+    const __half* __restrict__ h0_source,
+    const void* __restrict__ h0_indices,
+    __half* __restrict__ inter_ssm,
+    const void* __restrict__ inter_indices,
+    const __half* __restrict__ z_base,
+    const void* __restrict__ norm_w_ptr,
+    __half* __restrict__ y_out,
+    float scale, float softplus_beta, float softplus_threshold, float norm_eps,
+    int64_t stride_qkv,
+    int64_t stride_cs_slot, int64_t stride_cs_dim, int64_t stride_cs_win,
+    int64_t stride_icw_slot, int64_t stride_icw_step, int64_t stride_icw_dim, int64_t stride_icw_win,
+    int64_t stride_a_t, int64_t stride_b_t,
+    int64_t stride_h0_slot, int64_t stride_is_slot, int64_t stride_is_step,
+    int64_t stride_z_t,
+    int H, int HV, int T_step,
+    bool use_silu, bool a_f32, bool d_f32, bool nw_f32, bool idx_i64, bool use_sigmoid) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int i_nhv = blockIdx.x;
+  const int i_n = i_nhv / HV;
+  const int i_hv = i_nhv - i_n * HV;
+  const int G = HV / H;
+  const int i_h = i_hv / G;
+  const bool write_qk = (i_hv == i_h * G);
+  const int v0 = warp * BV;
+  const int bos = i_n * T_step;
+
+  __shared__ float4 s_q[4][32];
+  __shared__ float4 s_k[4][32];
+  __shared__ __half s_v[4][128];
+  __shared__ __half s_qk_tmp[2][4][128];
+  __shared__ float s_decay[4];
+  __shared__ float s_beta[4];
+  __shared__ __half s_o[4][128];
+
+  const int64_t h0_idx = load_idx_any(h0_indices, i_n, idx_i64);
+  const int64_t inter_idx = (inter_indices != nullptr)
+                                ? load_idx_any(inter_indices, i_n, idx_i64)
+                                : -1;
+
+  for (int c_idx = tid; c_idx < 384; c_idx += NWARPS * 32) {
+    const int grp = c_idx >> 7;
+    const int ch_l = c_idx & 127;
+    const int chan_base = (grp == 0) ? (i_h * 128) : ((grp == 1) ? ((H + i_h) * 128) : ((2 * H + i_hv) * 128));
+    const bool do_w = (grp == 2) ? true : write_qk;
+    __half (*dst_sm)[128] = (grp == 2) ? s_v : s_qk_tmp[grp];
+    gdn_conv1d_128ch_direct(
+        raw_qkv, conv_states, conv_w, conv_bias, inter_conv_window,
+        dst_sm, bos, h0_idx, inter_idx, stride_qkv,
+        stride_cs_slot, stride_cs_dim, stride_cs_win,
+        stride_icw_slot, stride_icw_step, stride_icw_dim, stride_icw_win,
+        chan_base, T_step, ch_l, do_w, use_silu);
+  }
+  __syncthreads();
+
+  if (warp < T_step) {
+    uint2 qr = *reinterpret_cast<const uint2*>(&s_qk_tmp[0][warp][lane * 4]);
+    uint2 kr = *reinterpret_cast<const uint2*>(&s_qk_tmp[1][warp][lane * 4]);
+    const __half2* qh = reinterpret_cast<const __half2*>(&qr);
+    const __half2* kh = reinterpret_cast<const __half2*>(&kr);
+    float2 q01 = __half22float2(qh[0]), q23 = __half22float2(qh[1]);
+    float2 k01 = __half22float2(kh[0]), k23 = __half22float2(kh[1]);
+    float q_inv = rsqrtf(warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y) + 1e-6f) * scale;
+    float k_inv = rsqrtf(warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y) + 1e-6f);
+    s_q[warp][lane] = make_float4(q01.x * q_inv, q01.y * q_inv, q23.x * q_inv, q23.y * q_inv);
+    s_k[warp][lane] = make_float4(k01.x * k_inv, k01.y * k_inv, k23.x * k_inv, k23.y * k_inv);
+    if (lane == 0) {
+      const int64_t tok = static_cast<int64_t>(bos + warp);
+      const float neg_exp_A = -expf(load_scalar_any(A_log_ptr, i_hv, a_f32));
+      const float dt_val = load_scalar_any(dt_bias_ptr, i_hv, d_f32);
+      const float av = __half2float(__ldg(a_base + tok * stride_a_t + i_hv));
+      const float bv = __half2float(__ldg(b_base + tok * stride_b_t + i_hv));
+      const float x = av + dt_val;
+      const float bx = softplus_beta * x;
+      const float sp = (bx <= softplus_threshold) ? (log1pf(expf(bx)) / softplus_beta) : x;
+      s_decay[warp] = expf(neg_exp_A * sp);
+      s_beta[warp] = 1.0f / (1.0f + expf(-bv));
+    }
+  }
+
+  float2 h01[BV], h23[BV];
+  if (h0_idx >= 0) {
+    const __half* h_head = h0_source + h0_idx * stride_h0_slot + static_cast<int64_t>(i_hv) * 16384;
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      uint2 raw = __ldg(reinterpret_cast<const uint2*>(h_head + static_cast<int64_t>(v0 + u) * 128) + lane);
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      h01[u] = __half22float2(hh[0]);
+      h23[u] = __half22float2(hh[1]);
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      h01[u] = make_float2(0.0f, 0.0f);
+      h23[u] = make_float2(0.0f, 0.0f);
+    }
+  }
+  __syncthreads();
+
+  __half* inter_slot = (inter_idx >= 0)
+                           ? (inter_ssm + inter_idx * stride_is_slot + static_cast<int64_t>(i_hv) * 16384)
+                           : nullptr;
+  for (int t = 0; t < T_step; ++t) {
+    const float4 qv = s_q[t][lane];
+    const float4 kv4 = s_k[t][lane];
+    const float decay = s_decay[t];
+    const float beta = s_beta[t];
+    float v_lane = (lane < BV) ? __half2float(s_v[t][v0 + lane]) : 0.0f;
+    float o_lane = 0.0f;
+    __half* c_head = (inter_slot != nullptr)
+                         ? (inter_slot + static_cast<int64_t>(t) * stride_is_step)
+                         : nullptr;
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      h01[u].x *= decay; h01[u].y *= decay;
+      h23[u].x *= decay; h23[u].y *= decay;
+      float kv = warp_reduce_sum(h01[u].x * kv4.x + h01[u].y * kv4.y +
+                                 h23[u].x * kv4.z + h23[u].y * kv4.w);
+      float v_val = __shfl_sync(0xffffffff, v_lane, u);
+      float dv = (v_val - kv) * beta;
+      h01[u].x = fmaf(kv4.x, dv, h01[u].x);
+      h01[u].y = fmaf(kv4.y, dv, h01[u].y);
+      h23[u].x = fmaf(kv4.z, dv, h23[u].x);
+      h23[u].y = fmaf(kv4.w, dv, h23[u].y);
+      float ov = warp_reduce_sum(h01[u].x * qv.x + h01[u].y * qv.y +
+                                 h23[u].x * qv.z + h23[u].y * qv.w);
+      if (lane == u) o_lane = ov;
+      if (c_head != nullptr) {
+        __half2 p01 = __floats2half2_rn(h01[u].x, h01[u].y);
+        __half2 p23 = __floats2half2_rn(h23[u].x, h23[u].y);
+        uint2 ho;
+        reinterpret_cast<__half2*>(&ho)[0] = p01;
+        reinterpret_cast<__half2*>(&ho)[1] = p23;
+        st_global_cs_u2(reinterpret_cast<uint2*>(c_head + static_cast<int64_t>(v0 + u) * 128) + lane, ho);
+        h01[u] = __half22float2(p01);
+        h23[u] = __half22float2(p23);
+      }
+    }
+    if (lane < BV) {
+      s_o[t][v0 + lane] = __float2half_rn(o_lane);
+    }
+  }
+
+  __syncthreads();
+  if (warp < T_step) {
+    const int t = warp;
+    const int64_t tok = static_cast<int64_t>(bos + t);
+    uint2 xr = *reinterpret_cast<const uint2*>(&s_o[t][lane * 4]);
+    const __half2* xh = reinterpret_cast<const __half2*>(&xr);
+    float2 x0 = __half22float2(xh[0]), x1 = __half22float2(xh[1]);
+    float ss = warp_reduce_sum(x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y);
+    float rstd = rsqrtf(ss * (1.0f / 128.0f) + norm_eps);
+
+    uint2 zr = __ldg(reinterpret_cast<const uint2*>(z_base + tok * stride_z_t + static_cast<int64_t>(i_hv) * 128) + lane);
+    const __half2* zh = reinterpret_cast<const __half2*>(&zr);
+    float2 z0 = __half22float2(zh[0]), z1 = __half22float2(zh[1]);
+
+    float2 w0, w1;
+    if (nw_f32) {
+      float4 wr = __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(norm_w_ptr) + lane * 4));
+      w0 = make_float2(wr.x, wr.y);
+      w1 = make_float2(wr.z, wr.w);
+    } else {
+      uint2 wr = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(norm_w_ptr) + lane * 4));
+      const __half2* wh = reinterpret_cast<const __half2*>(&wr);
+      w0 = __half22float2(wh[0]);
+      w1 = __half22float2(wh[1]);
+    }
+    auto gate_fn = [&](float v) -> float {
+      float sig = 1.0f / (1.0f + __expf(-v));
+      return use_sigmoid ? sig : (v * sig);
+    };
+    uint2 yr;
+    reinterpret_cast<__half2*>(&yr)[0] = __floats2half2_rn(
+        (x0.x * rstd * w0.x) * gate_fn(z0.x),
+        (x0.y * rstd * w0.y) * gate_fn(z0.y));
+    reinterpret_cast<__half2*>(&yr)[1] = __floats2half2_rn(
+        (x1.x * rstd * w1.x) * gate_fn(z1.x),
+        (x1.y * rstd * w1.y) * gate_fn(z1.y));
+    *reinterpret_cast<uint2*>(y_out + (tok * HV + i_hv) * 128 + lane * 4) = yr;
+  }
+}
+
+// Coalesced-uint4 + overlapped-h0 (64 regs, 0 stack, 1 CTA/SM = 32 warps/SM) fused
+// conv1d + GDN verify + RMSNormGated for N*HV <= 80 (BS=5..10).
+__global__ void __launch_bounds__(1024, 1)
+sm70_gdn_verify_conv_norm_g1_u4_kernel(
+    const __half* __restrict__ raw_qkv,
+    const __half* __restrict__ conv_states,
+    const __half* __restrict__ conv_w,
+    const __half* __restrict__ conv_bias,
+    __half* __restrict__ inter_conv_window,
+    const __half* __restrict__ a_base,
+    const __half* __restrict__ b_base,
+    const void* __restrict__ A_log_ptr,
+    const void* __restrict__ dt_bias_ptr,
+    const __half* __restrict__ h0_source,
+    const void* __restrict__ h0_indices,
+    __half* __restrict__ inter_ssm,
+    const void* __restrict__ inter_indices,
+    const __half* __restrict__ z_base,
+    const void* __restrict__ norm_w_ptr,
+    __half* __restrict__ y_out,
+    float scale, float softplus_beta, float softplus_threshold, float norm_eps,
+    int64_t stride_qkv, int64_t stride_cs_slot,
+    int64_t stride_icw_slot, int64_t stride_icw_step,
+    int64_t stride_a_t, int64_t stride_b_t,
+    int64_t stride_h0_slot, int64_t stride_is_slot, int64_t stride_is_step,
+    int64_t stride_z_t,
+    int H, int HV, int T_step,
+    bool use_silu, bool a_f32, bool d_f32, bool nw_f32, bool idx_i64, bool use_sigmoid) {
+  constexpr int BV = 4;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int i_nhv = blockIdx.x;
+  const int i_n = i_nhv / HV;
+  const int i_hv = i_nhv - i_n * HV;
+  const int G = HV / H;
+  const int i_h = i_hv / G;
+  const bool write_qk = (i_hv == i_h * G);
+  const int v0 = warp * BV;
+  const int bos = i_n * T_step;
+
+  __shared__ float4 s_q[4][32];
+  __shared__ float4 s_k[4][32];
+  __shared__ __half s_v[4][128];
+  __shared__ float s_decay[4];
+  __shared__ float s_beta[4];
+  __shared__ __half s_o[4][128];
+  struct ConvSmemU4 {
+    __half cs[3][384];
+    __half raw[3][4][128];
+    __half qk_out[2][4][128];
+    __half icw[3][4][384];
+  };
+  __shared__ ConvSmemU4 sm;
+
+  const int64_t h0_idx = load_idx_any(h0_indices, i_n, idx_i64);
+  const int64_t inter_idx = (inter_indices != nullptr)
+                                ? load_idx_any(inter_indices, i_n, idx_i64)
+                                : -1;
+
+  const int chan_bases[3] = {i_h * 128, (H + i_h) * 128, (2 * H + i_hv) * 128};
+  if (tid < 144) {
+    const int grp = tid / 48;
+    const int u4_i = tid - grp * 48;
+    if (h0_idx >= 0) {
+      const __half* cs_slot = conv_states + h0_idx * stride_cs_slot;
+      *reinterpret_cast<uint4*>(&sm.cs[grp][u4_i * 8]) =
+          __ldg(reinterpret_cast<const uint4*>(cs_slot + static_cast<int64_t>(chan_bases[grp]) * 3) + u4_i);
+    } else {
+      *reinterpret_cast<uint4*>(&sm.cs[grp][u4_i * 8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  const int total_raw_u4 = 3 * T_step * 16;
+  if (tid < total_raw_u4) {
+    const int u4_i = tid & 15;
+    const int gt = tid >> 4;
+    const int grp = gt / T_step;
+    const int t = gt - grp * T_step;
+    *reinterpret_cast<uint4*>(&sm.raw[grp][t][u4_i * 8]) =
+        __ldg(reinterpret_cast<const uint4*>(raw_qkv + (bos + t) * stride_qkv + chan_bases[grp]) + u4_i);
+  }
+
+  float2 h01[BV], h23[BV];
+  if (h0_idx >= 0) {
+    const __half* h_head = h0_source + h0_idx * stride_h0_slot + static_cast<int64_t>(i_hv) * 16384;
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      uint2 raw = __ldg(reinterpret_cast<const uint2*>(h_head + static_cast<int64_t>(v0 + u) * 128) + lane);
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      h01[u] = __half22float2(hh[0]);
+      h23[u] = __half22float2(hh[1]);
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      h01[u] = make_float2(0.0f, 0.0f);
+      h23[u] = make_float2(0.0f, 0.0f);
+    }
+  }
+  __syncthreads();
+
+  if (tid < 384) {
+    const int grp = tid >> 7;
+    const int ch_l = tid & 127;
+    const int c = chan_bases[grp] + ch_l;
+    uint2 wr = __ldg(reinterpret_cast<const uint2*>(conv_w + static_cast<int64_t>(c) * 4));
+    const __half2* wh = reinterpret_cast<const __half2*>(&wr);
+    float2 wf01 = __half22float2(wh[0]);
+    float2 wf23 = __half22float2(wh[1]);
+    const float w0 = wf01.x, w1 = wf01.y, w2 = wf23.x, w3 = wf23.y;
+    const float b_val = (conv_bias != nullptr) ? __half2float(__ldg(conv_bias + c)) : 0.0f;
+
+    __half s0_h = sm.cs[grp][ch_l * 3 + 0];
+    __half s1_h = sm.cs[grp][ch_l * 3 + 1];
+    __half s2_h = sm.cs[grp][ch_l * 3 + 2];
+    __half (*dst_sm)[128] = (grp == 2) ? s_v : sm.qk_out[grp];
+
+    for (int t = 0; t < T_step; ++t) {
+      const __half xh = sm.raw[grp][t][ch_l];
+      float acc = b_val
+          + __half2float(s0_h) * w0
+          + __half2float(s1_h) * w1
+          + __half2float(s2_h) * w2
+          + __half2float(xh) * w3;
+      s0_h = s1_h;
+      s1_h = s2_h;
+      s2_h = xh;
+      sm.icw[grp][t][ch_l * 3 + 0] = s0_h;
+      sm.icw[grp][t][ch_l * 3 + 1] = s1_h;
+      sm.icw[grp][t][ch_l * 3 + 2] = s2_h;
+      if (use_silu) {
+        acc = acc / (1.0f + __expf(-acc));
+      }
+      dst_sm[t][ch_l] = __float2half_rn(acc);
+    }
+  }
+  __syncthreads();
+
+  if (h0_idx >= 0 && inter_idx >= 0) {
+    __half* icw_slot = inter_conv_window + inter_idx * stride_icw_slot;
+    const int n_grp = write_qk ? 3 : 1;
+    const int g_off = write_qk ? 0 : 2;
+    const int total_u4 = n_grp * T_step * 48;
+    if (tid < total_u4) {
+      const int gt = tid / 48;
+      const int u4_i = tid - gt * 48;
+      const int grp = g_off + (gt / T_step);
+      const int t = gt % T_step;
+      st_global_cs_u4(
+          reinterpret_cast<uint4*>(icw_slot + static_cast<int64_t>(t) * stride_icw_step
+                                   + static_cast<int64_t>(chan_bases[grp]) * 3) + u4_i,
+          *reinterpret_cast<const uint4*>(&sm.icw[grp][t][u4_i * 8]));
+    }
+  }
+  if (warp < T_step) {
+    uint2 qr = *reinterpret_cast<const uint2*>(&sm.qk_out[0][warp][lane * 4]);
+    uint2 kr = *reinterpret_cast<const uint2*>(&sm.qk_out[1][warp][lane * 4]);
+    const __half2* qh = reinterpret_cast<const __half2*>(&qr);
+    const __half2* kh = reinterpret_cast<const __half2*>(&kr);
+    float2 q01 = __half22float2(qh[0]), q23 = __half22float2(qh[1]);
+    float2 k01 = __half22float2(kh[0]), k23 = __half22float2(kh[1]);
+    float q_inv = rsqrtf(warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y) + 1e-6f) * scale;
+    float k_inv = rsqrtf(warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y) + 1e-6f);
+    s_q[warp][lane] = make_float4(q01.x * q_inv, q01.y * q_inv, q23.x * q_inv, q23.y * q_inv);
+    s_k[warp][lane] = make_float4(k01.x * k_inv, k01.y * k_inv, k23.x * k_inv, k23.y * k_inv);
+    if (lane == 0) {
+      const int64_t tok = static_cast<int64_t>(bos + warp);
+      const float neg_exp_A = -expf(load_scalar_any(A_log_ptr, i_hv, a_f32));
+      const float dt_val = load_scalar_any(dt_bias_ptr, i_hv, d_f32);
+      const float av = __half2float(__ldg(a_base + tok * stride_a_t + i_hv));
+      const float bv = __half2float(__ldg(b_base + tok * stride_b_t + i_hv));
+      const float x = av + dt_val;
+      const float bx = softplus_beta * x;
+      const float sp = (bx <= softplus_threshold) ? (log1pf(expf(bx)) / softplus_beta) : x;
+      s_decay[warp] = expf(neg_exp_A * sp);
+      s_beta[warp] = 1.0f / (1.0f + expf(-bv));
+    }
+  }
+  __syncthreads();
+
+  __half* inter_slot = (inter_idx >= 0)
+                           ? (inter_ssm + inter_idx * stride_is_slot + static_cast<int64_t>(i_hv) * 16384)
+                           : nullptr;
+  for (int t = 0; t < T_step; ++t) {
+    const float4 qv = s_q[t][lane];
+    const float4 kv4 = s_k[t][lane];
+    const float decay = s_decay[t];
+    const float beta = s_beta[t];
+    float v_lane = (lane < BV) ? __half2float(s_v[t][v0 + lane]) : 0.0f;
+    float o_lane = 0.0f;
+    __half* c_head = (inter_slot != nullptr)
+                         ? (inter_slot + static_cast<int64_t>(t) * stride_is_step)
+                         : nullptr;
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      h01[u].x *= decay; h01[u].y *= decay;
+      h23[u].x *= decay; h23[u].y *= decay;
+      float kv = warp_reduce_sum(h01[u].x * kv4.x + h01[u].y * kv4.y +
+                                 h23[u].x * kv4.z + h23[u].y * kv4.w);
+      float v_val = __shfl_sync(0xffffffff, v_lane, u);
+      float dv = (v_val - kv) * beta;
+      h01[u].x = fmaf(kv4.x, dv, h01[u].x);
+      h01[u].y = fmaf(kv4.y, dv, h01[u].y);
+      h23[u].x = fmaf(kv4.z, dv, h23[u].x);
+      h23[u].y = fmaf(kv4.w, dv, h23[u].y);
+      float ov = warp_reduce_sum(h01[u].x * qv.x + h01[u].y * qv.y +
+                                 h23[u].x * qv.z + h23[u].y * qv.w);
+      if (lane == u) o_lane = ov;
+      if (c_head != nullptr) {
+        __half2 p01 = __floats2half2_rn(h01[u].x, h01[u].y);
+        __half2 p23 = __floats2half2_rn(h23[u].x, h23[u].y);
+        uint2 ho;
+        reinterpret_cast<__half2*>(&ho)[0] = p01;
+        reinterpret_cast<__half2*>(&ho)[1] = p23;
+        st_global_cs_u2(reinterpret_cast<uint2*>(c_head + static_cast<int64_t>(v0 + u) * 128) + lane, ho);
+        h01[u] = __half22float2(p01);
+        h23[u] = __half22float2(p23);
+      }
+    }
+    if (lane < BV) {
+      s_o[t][v0 + lane] = __float2half_rn(o_lane);
+    }
+  }
+
+  __syncthreads();
+  if (warp < T_step) {
+    const int t = warp;
+    const int64_t tok = static_cast<int64_t>(bos + t);
+    uint2 xr = *reinterpret_cast<const uint2*>(&s_o[t][lane * 4]);
+    const __half2* xh = reinterpret_cast<const __half2*>(&xr);
+    float2 x0 = __half22float2(xh[0]), x1 = __half22float2(xh[1]);
+    float ss = warp_reduce_sum(x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y);
+    float rstd = rsqrtf(ss * (1.0f / 128.0f) + norm_eps);
+
+    uint2 zr = __ldg(reinterpret_cast<const uint2*>(z_base + tok * stride_z_t + static_cast<int64_t>(i_hv) * 128) + lane);
+    const __half2* zh = reinterpret_cast<const __half2*>(&zr);
+    float2 z0 = __half22float2(zh[0]), z1 = __half22float2(zh[1]);
+
+    float2 w0, w1;
+    if (nw_f32) {
+      float4 wr = __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(norm_w_ptr) + lane * 4));
+      w0 = make_float2(wr.x, wr.y);
+      w1 = make_float2(wr.z, wr.w);
+    } else {
+      uint2 wr = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(norm_w_ptr) + lane * 4));
+      const __half2* wh = reinterpret_cast<const __half2*>(&wr);
+      w0 = __half22float2(wh[0]);
+      w1 = __half22float2(wh[1]);
+    }
+    auto gate_fn = [&](float v) -> float {
+      float sig = 1.0f / (1.0f + __expf(-v));
+      return use_sigmoid ? sig : (v * sig);
+    };
+    uint2 yr;
+    reinterpret_cast<__half2*>(&yr)[0] = __floats2half2_rn(
+        (x0.x * rstd * w0.x) * gate_fn(z0.x),
+        (x0.y * rstd * w0.y) * gate_fn(z0.y));
+    reinterpret_cast<__half2*>(&yr)[1] = __floats2half2_rn(
+        (x1.x * rstd * w1.x) * gate_fn(z1.x),
+        (x1.y * rstd * w1.y) * gate_fn(z1.y));
+    *reinterpret_cast<uint2*>(y_out + (tok * HV + i_hv) * 128 + lane * 4) = yr;
+  }
+}
+
+void verify_conv_norm_g1(
+    torch::Tensor raw_qkv,
+    torch::Tensor conv_states,
+    torch::Tensor conv_w,
+    c10::optional<torch::Tensor> conv_bias,
+    torch::Tensor inter_conv_window,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor h0_source,
+    torch::Tensor h0_indices,
+    torch::Tensor inter_ssm,
+    torch::Tensor inter_indices,
+    torch::Tensor z,
+    torch::Tensor norm_w,
+    torch::Tensor y_out,
+    double scale,
+    double softplus_beta,
+    double softplus_threshold,
+    double norm_eps,
+    int N,
+    int T_step,
+    int H,
+    int HV,
+    bool use_silu,
+    bool use_sigmoid) {
+  if (N <= 0 || T_step <= 0) return;
+  TORCH_CHECK(T_step <= 4, "verify_conv_norm_g1 requires 1 <= T_step <= 4");
+  c10::cuda::CUDAGuard guard(raw_qkv.device());
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+  const __half* cb = conv_bias.has_value()
+                         ? reinterpret_cast<const __half*>(conv_bias->data_ptr())
+                         : nullptr;
+  const bool a_f32 = (A_log.scalar_type() == torch::kFloat32);
+  const bool d_f32 = (dt_bias.scalar_type() == torch::kFloat32);
+  const bool nw_f32 = (norm_w.scalar_type() == torch::kFloat32);
+  const bool idx_i64 = (h0_indices.scalar_type() == torch::kInt64);
+  TORCH_CHECK(inter_indices.scalar_type() == h0_indices.scalar_type(),
+              "h0_indices and inter_indices must share dtype");
+
+  const int total_heads = N * HV;
+  const bool u4_aligned =
+      (conv_states.stride(2) == 1) && (conv_states.stride(1) == 3) &&
+      (inter_conv_window.stride(3) == 1) && (inter_conv_window.stride(2) == 3) &&
+      ((reinterpret_cast<uintptr_t>(raw_qkv.data_ptr()) & 15u) == 0) &&
+      ((raw_qkv.stride(0) & 7) == 0) &&
+      ((reinterpret_cast<uintptr_t>(conv_states.data_ptr()) & 15u) == 0) &&
+      ((conv_states.stride(0) & 7) == 0) &&
+      ((reinterpret_cast<uintptr_t>(inter_conv_window.data_ptr()) & 15u) == 0) &&
+      ((inter_conv_window.stride(0) & 7) == 0) &&
+      ((inter_conv_window.stride(1) & 7) == 0);
+
+  if (total_heads <= 80 && u4_aligned) {
+    sm70_gdn_verify_conv_norm_g1_u4_kernel<<<total_heads, 1024, 0, stream>>>(
+        reinterpret_cast<const __half*>(raw_qkv.data_ptr()),
+        reinterpret_cast<const __half*>(conv_states.data_ptr()),
+        reinterpret_cast<const __half*>(conv_w.data_ptr()), cb,
+        reinterpret_cast<__half*>(inter_conv_window.data_ptr()),
+        reinterpret_cast<const __half*>(a.data_ptr()),
+        reinterpret_cast<const __half*>(b.data_ptr()),
+        A_log.data_ptr(), dt_bias.data_ptr(),
+        reinterpret_cast<const __half*>(h0_source.data_ptr()), h0_indices.data_ptr(),
+        reinterpret_cast<__half*>(inter_ssm.data_ptr()), inter_indices.data_ptr(),
+        reinterpret_cast<const __half*>(z.data_ptr()), norm_w.data_ptr(),
+        reinterpret_cast<__half*>(y_out.data_ptr()),
+        static_cast<float>(scale), static_cast<float>(softplus_beta),
+        static_cast<float>(softplus_threshold), static_cast<float>(norm_eps),
+        raw_qkv.stride(0), conv_states.stride(0),
+        inter_conv_window.stride(0), inter_conv_window.stride(1),
+        a.stride(a.dim() - 2), b.stride(b.dim() - 2),
+        h0_source.stride(0), inter_ssm.stride(0), inter_ssm.stride(1), z.stride(0),
+        H, HV, T_step, use_silu, a_f32, d_f32, nw_f32, idx_i64, use_sigmoid);
+  } else if (total_heads <= 80) {
+    sm70_gdn_verify_conv_norm_g1_direct_kernel<4, 32, 1><<<total_heads, 1024, 0, stream>>>(
+        reinterpret_cast<const __half*>(raw_qkv.data_ptr()),
+        reinterpret_cast<const __half*>(conv_states.data_ptr()),
+        reinterpret_cast<const __half*>(conv_w.data_ptr()), cb,
+        reinterpret_cast<__half*>(inter_conv_window.data_ptr()),
+        reinterpret_cast<const __half*>(a.data_ptr()),
+        reinterpret_cast<const __half*>(b.data_ptr()),
+        A_log.data_ptr(), dt_bias.data_ptr(),
+        reinterpret_cast<const __half*>(h0_source.data_ptr()), h0_indices.data_ptr(),
+        reinterpret_cast<__half*>(inter_ssm.data_ptr()), inter_indices.data_ptr(),
+        reinterpret_cast<const __half*>(z.data_ptr()), norm_w.data_ptr(),
+        reinterpret_cast<__half*>(y_out.data_ptr()),
+        static_cast<float>(scale), static_cast<float>(softplus_beta),
+        static_cast<float>(softplus_threshold), static_cast<float>(norm_eps),
+        raw_qkv.stride(0),
+        conv_states.stride(0), conv_states.stride(1), conv_states.stride(2),
+        inter_conv_window.stride(0), inter_conv_window.stride(1),
+        inter_conv_window.stride(2), inter_conv_window.stride(3),
+        a.stride(a.dim() - 2), b.stride(b.dim() - 2),
+        h0_source.stride(0), inter_ssm.stride(0), inter_ssm.stride(1), z.stride(0),
+        H, HV, T_step, use_silu, a_f32, d_f32, nw_f32, idx_i64, use_sigmoid);
+  } else {
+    sm70_gdn_verify_conv_norm_g1_direct_kernel<8, 16, 2><<<total_heads, 512, 0, stream>>>(
+        reinterpret_cast<const __half*>(raw_qkv.data_ptr()),
+        reinterpret_cast<const __half*>(conv_states.data_ptr()),
+        reinterpret_cast<const __half*>(conv_w.data_ptr()), cb,
+        reinterpret_cast<__half*>(inter_conv_window.data_ptr()),
+        reinterpret_cast<const __half*>(a.data_ptr()),
+        reinterpret_cast<const __half*>(b.data_ptr()),
+        A_log.data_ptr(), dt_bias.data_ptr(),
+        reinterpret_cast<const __half*>(h0_source.data_ptr()), h0_indices.data_ptr(),
+        reinterpret_cast<__half*>(inter_ssm.data_ptr()), inter_indices.data_ptr(),
+        reinterpret_cast<const __half*>(z.data_ptr()), norm_w.data_ptr(),
+        reinterpret_cast<__half*>(y_out.data_ptr()),
+        static_cast<float>(scale), static_cast<float>(softplus_beta),
+        static_cast<float>(softplus_threshold), static_cast<float>(norm_eps),
+        raw_qkv.stride(0),
+        conv_states.stride(0), conv_states.stride(1), conv_states.stride(2),
+        inter_conv_window.stride(0), inter_conv_window.stride(1),
+        inter_conv_window.stride(2), inter_conv_window.stride(3),
+        a.stride(a.dim() - 2), b.stride(b.dim() - 2),
+        h0_source.stride(0), inter_ssm.stride(0), inter_ssm.stride(1), z.stride(0),
+        H, HV, T_step, use_silu, a_f32, d_f32, nw_f32, idx_i64, use_sigmoid);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void verify_norm_g1(
     torch::Tensor mixed_qkv,
     torch::Tensor a,
@@ -3835,6 +4495,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("qsa_qkv_strided_gemma_rmsnorm", &sglang::sm70_gdn::qsa_qkv_strided_gemma_rmsnorm, "SM70 QSA fused strided Q+K GemmaRMSNorm D=256 FP16");
   m.def("mamba_state_scatter_with_mask", &sglang::sm70_gdn::mamba_state_scatter_with_mask, "SM70 native vectorized mamba state scatter with mask");
   m.def("verify_norm_g1", &sglang::sm70_gdn::verify_norm_g1, "SM70 GDN 1-CTA/head fused verify + rmsnorm_gated");
+  m.def("verify_conv_norm_g1", &sglang::sm70_gdn::verify_conv_norm_g1, "SM70 GDN 1-CTA/head fused conv1d + verify + rmsnorm_gated");
   m.def("mamba_state_scatter_all", &sglang::sm70_gdn::mamba_state_scatter_all, "SM70 fused Mamba SSM+Conv+Track state scatter");
   m.def("causal_conv1d_fwd", &sglang::sm70_gdn::causal_conv1d_fwd, "SM70 native row-major causal_conv1d_fwd width=4 FP16");
 }

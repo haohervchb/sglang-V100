@@ -58,8 +58,23 @@ def _get_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     return pool[slot]
 
 
+_ENABLED_HMMA: Optional[bool] = None
+
+
 def enabled() -> bool:
-    return os.environ.get("SGLANG_SM70_HMMA_GEMM", "1") == "1"
+    global _ENABLED_HMMA
+    if _ENABLED_HMMA is None:
+        _ENABLED_HMMA = os.environ.get("SGLANG_SM70_HMMA_GEMM", "1") == "1"
+    return _ENABLED_HMMA
+
+
+def _is_sm70(device: torch.device) -> bool:
+    dev_idx = device.index if device.index is not None else 0
+    val = _SM70_DEV_CACHE.get(dev_idx)
+    if val is None:
+        val = torch.cuda.get_device_capability(device) == (7, 0)
+        _SM70_DEV_CACHE[dev_idx] = val
+    return val
 
 
 # (N, K) -> config (mb_16, mb_32, wn, wk, kt, sk) for M<=16 vs M>16.
@@ -107,6 +122,7 @@ _GEMM_CONFIGS: dict[tuple[int, int], tuple[tuple[int, int, int, int, int], tuple
     (768,  2048):  ((2, 1, 4, 64,  8), (2, 1, 4, 64,  8), (4, 1, 4, 64,  4)),  # DFlash qkv_proj (zero splitKreduce)
     (1280, 2048):  ((2, 1, 4, 64,  4), (4, 1, 4, 64,  4), (4, 1, 4, 64,  4)),  # DFlash stacked KV proj
     (2048, 1536):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 1, 4, 64,  2)),  # DFlash down_proj (2.80x-2.93x)
+    (2048, 2560):  ((2, 1, 4, 64,  4), (2, 2, 2, 64,  4), (4, 2, 2, 64,  2)),  # DFlash fc K-shard TP4 (1.3-1.7x)
     (2048,10240):  ((2, 1, 4, 64,  8), None,               None),               # DFlash fc (cuBLAS wins M>16)
     (8192, 2048):  ((2, 2, 2, 64,  1), (4, 2, 2, 64,  1), (4, 2, 2, 64,  1)),  # PLE key_proj (2.12x-3.08x)
 }
@@ -132,6 +148,7 @@ _GEMM_CONFIGS_M8: dict[tuple[int, int], tuple[int, int, int, int, int]] = {
     (1280, 2048): (1, 1, 4, 64, 4),  # DFlash stacked KV proj
     (2048, 2048): (1, 1, 4, 64, 4),  # DFlash o_proj / dense 2048
     (2048, 1536): (1, 1, 4, 64, 4),  # DFlash down_proj
+    (2048, 2560): (1, 1, 4, 64, 4),  # DFlash fc K-shard TP4
 }
 
 
@@ -256,7 +273,7 @@ def hc_mix_supported(
         and x_norm.data_ptr() % 16 == 0
         and w_down.data_ptr() % 16 == 0
         and w_up.data_ptr() % 16 == 0
-        and torch.cuda.get_device_capability(x_norm.device) == (7, 0)
+        and _is_sm70(x_norm.device)
     )
 
 
@@ -336,7 +353,7 @@ def gdn_qkvzba_supported(x: torch.Tensor, merged_w: torch.Tensor) -> bool:
         and x.data_ptr() % 16 == 0
         and merged_w.data_ptr() % 16 == 0
         and x.device == merged_w.device
-        and torch.cuda.get_device_capability(x.device) == (7, 0)
+        and _is_sm70(x.device)
     )
 
 

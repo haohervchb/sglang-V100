@@ -288,9 +288,30 @@ class DFlashAttention(nn.Module):
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             q, k = apply_qk_norm(q, k, self.q_norm, self.k_norm, self.head_dim)
             q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn(q, k, v, forward_batch)
+        _can_fuse_out_scale = (
+            self.wide_output_scale != 1.0
+            and getattr(self, "g_proj", None) is None
+            and q.is_cuda
+            and q.dtype == torch.float16
+        )
+        _out_scale_consumed = False
+        if _can_fuse_out_scale:
+            from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
+                clear_pending_dflash_output_scale,
+                set_pending_dflash_output_scale,
+                was_dflash_output_scale_consumed,
+            )
+
+            set_pending_dflash_output_scale(1.0 / self.wide_output_scale)
+            try:
+                attn_output = self.attn(q, k, v, forward_batch)
+            finally:
+                clear_pending_dflash_output_scale()
+            _out_scale_consumed = was_dflash_output_scale_consumed()
+        else:
+            attn_output = self.attn(q, k, v, forward_batch)
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        if self.wide_output_scale != 1.0:
+        if self.wide_output_scale != 1.0 and not _out_scale_consumed:
             attn_output = attn_output / self.wide_output_scale
         output, _ = self.o_proj(attn_output)
         return output
@@ -466,6 +487,86 @@ def _dflash_grouped_conv_taps2_kernel(
     tl.store(out_ptr + n * HIDDEN_SIZE + c, acc, mask=mask)
 
 
+@triton.jit
+def _df_round_fp32_to_bf16_rne(value):
+    bits = value.to(tl.uint32, bitcast=True)
+    rounded_bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return rounded_bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _dflash_grouped_conv_taps2_laguna_rmsnorm_kernel(
+    x_ptr,
+    delta_ptr,
+    base_ptr,
+    residual_ptr,
+    norm_w_ptr,
+    out_ptr,
+    residual_out_ptr,
+    row_scales_ptr,
+    stride_xn,
+    stride_dn,
+    stride_dt,
+    stride_dg,
+    num_tokens,
+    block_size,
+    in_inv_res_scale,
+    residual_scale: tl.constexpr,
+    eps: tl.constexpr,
+    HAS_ROW_SCALES: tl.constexpr,
+    CAST_X_BEFORE_OUT_MUL: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    c = tl.arange(0, BLOCK_C)
+    mask = (n < num_tokens) & (c < HIDDEN_SIZE)
+    g = c // GROUP_SIZE
+
+    x0 = tl.load(x_ptr + n * stride_xn + c, mask=mask, other=0.0).to(tl.float32)
+    if HAS_ROW_SCALES:
+        rs0 = tl.load(row_scales_ptr + n).to(tl.float32) * in_inv_res_scale
+        x0 = x0 * rs0
+    b0 = tl.load(base_ptr + c, mask=mask, other=0.0).to(tl.float32)
+    d0 = tl.load(delta_ptr + n * stride_dn + g * stride_dg, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    acc = (b0 + d0) * x0
+
+    if (n % block_size) >= 1:
+        x1 = tl.load(x_ptr + (n - 1) * stride_xn + c, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        if HAS_ROW_SCALES:
+            rs1 = tl.load(row_scales_ptr + (n - 1)).to(tl.float32) * in_inv_res_scale
+            x1 = x1 * rs1
+        b1 = tl.load(base_ptr + HIDDEN_SIZE + c, mask=mask, other=0.0).to(tl.float32)
+        d1 = tl.load(
+            delta_ptr + n * stride_dn + stride_dt + g * stride_dg,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        acc = acc + (b1 + d1) * x1
+
+    # Match exact FP16 conv output quantization before Laguna BF16-emulated residual+RMSNorm.
+    acc = acc.to(tl.float16).to(tl.float32)
+    row_off = n * HIDDEN_SIZE + c
+    res = tl.load(residual_ptr + row_off, mask=mask, other=0.0).to(tl.float32)
+    val = _df_round_fp32_to_bf16_rne(acc * residual_scale + res)
+    tl.store(residual_out_ptr + row_off, val, mask=mask)
+
+    variance = tl.sum(val * val, axis=0) / HIDDEN_SIZE
+    normalized = val * tl.rsqrt(variance + eps)
+    if CAST_X_BEFORE_OUT_MUL:
+        normalized = _df_round_fp32_to_bf16_rne(normalized)
+    w = _df_round_fp32_to_bf16_rne(
+        tl.load(norm_w_ptr + c, mask=mask, other=0.0).to(tl.float32)
+    )
+    out = _df_round_fp32_to_bf16_rne(normalized * w)
+    tl.store(out_ptr + row_off, out, mask=mask)
+
+
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
 def _grouped_conv(
     hidden_states: torch.Tensor,
@@ -619,6 +720,68 @@ class DFlashGroupedConv(nn.Module):
             in_inv_res_scale=in_inv_res_scale,
         )
 
+    def finish_and_laguna_norm(
+        self,
+        hidden_states: torch.Tensor,
+        coefficients: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        norm_module: nn.Module,
+        *,
+        row_scales: Optional[torch.Tensor] = None,
+        in_inv_res_scale: float = 1.0,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if (
+            self.taps != 2
+            or _is_npu
+            or residual is None
+            or not isinstance(norm_module, LagunaRMSNorm)
+            or getattr(norm_module, "residual_scale", 1.0) == 1.0
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.float16
+            or hidden_states.ndim != 2
+            or coefficients.ndim != 3
+            or hidden_states.stride(-1) != 1
+            or hidden_states.shape[0] == 0
+        ):
+            return None
+        num_tokens, hidden_size = hidden_states.shape
+        block_c = triton.next_power_of_2(hidden_size)
+        if block_c > 8192:
+            return None
+        base = self.base_kernel[1]
+        if not base.is_contiguous():
+            base = base.contiguous()
+        res = residual if residual.is_contiguous() else residual.contiguous()
+        out = torch.empty_like(hidden_states)
+        res_out = torch.empty_like(res, dtype=torch.float32)
+        has_rs = row_scales is not None
+        _dflash_grouped_conv_taps2_laguna_rmsnorm_kernel[(num_tokens,)](
+            hidden_states,
+            coefficients,
+            base,
+            res,
+            norm_module.weight,
+            out,
+            res_out,
+            row_scales if has_rs else hidden_states,
+            hidden_states.stride(0),
+            coefficients.stride(0),
+            coefficients.stride(1),
+            coefficients.stride(2),
+            num_tokens,
+            self.block_size,
+            float(in_inv_res_scale),
+            float(norm_module.residual_scale),
+            float(norm_module.variance_epsilon),
+            HAS_ROW_SCALES=has_rs,
+            CAST_X_BEFORE_OUT_MUL=bool(getattr(norm_module, "cast_x_before_out_mul", False)),
+            HIDDEN_SIZE=hidden_size,
+            GROUP_SIZE=self.group_size,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        return out, res_out
+
 
 class DFlashDecoderLayer(nn.Module):
     attention_cls = DFlashAttention
@@ -652,19 +815,25 @@ class DFlashDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        *,
+        skip_input_norm: bool = False,
+        next_norm: Optional[nn.Module] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor] | Tuple[torch.Tensor, torch.Tensor, bool]:
         if hidden_states.numel() == 0:
             # Keep return types consistent for upstream callers.
             if residual is None:
                 residual = hidden_states
+            if next_norm is not None:
+                return hidden_states, residual, False
             return hidden_states, residual
 
         # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        if not skip_input_norm:
+            if residual is None:
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
         attention_kernel = None
         if self.attention_conv is not None:
@@ -674,10 +843,17 @@ class DFlashDecoderLayer(nn.Module):
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        _attn_fused = None
         if attention_kernel is not None:
-            attn_out = self.attention_conv.finish(attn_out, attention_kernel)
-
-        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+            _attn_fused = self.attention_conv.finish_and_laguna_norm(
+                attn_out, attention_kernel, residual, self.post_attention_layernorm
+            )
+        if _attn_fused is not None:
+            hidden_states, residual = _attn_fused
+        else:
+            if attention_kernel is not None:
+                attn_out = self.attention_conv.finish(attn_out, attention_kernel)
+            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
 
         mlp_kernel = None
         _fuse_mlp_scale = (
@@ -691,20 +867,50 @@ class DFlashDecoderLayer(nn.Module):
                     1.0 / self.mlp.gate_up_input_scale if _fuse_mlp_scale else 1.0
                 ),
             )
+        _next_norm_done = False
         if _fuse_mlp_scale:
             hidden_states, _mlp_row_scales = self.mlp(
                 hidden_states, input_prescaled=True, return_row_scales=True
             )
-            hidden_states = self.mlp_conv.finish(
-                hidden_states,
-                mlp_kernel,
-                row_scales=_mlp_row_scales,
-                in_inv_res_scale=1.0 / self.mlp.wide_output_scale,
+            _mlp_fused = (
+                self.mlp_conv.finish_and_laguna_norm(
+                    hidden_states,
+                    mlp_kernel,
+                    residual,
+                    next_norm,
+                    row_scales=_mlp_row_scales,
+                    in_inv_res_scale=1.0 / self.mlp.wide_output_scale,
+                )
+                if next_norm is not None
+                else None
             )
+            if _mlp_fused is not None:
+                hidden_states, residual = _mlp_fused
+                _next_norm_done = True
+            else:
+                hidden_states = self.mlp_conv.finish(
+                    hidden_states,
+                    mlp_kernel,
+                    row_scales=_mlp_row_scales,
+                    in_inv_res_scale=1.0 / self.mlp.wide_output_scale,
+                )
         else:
             hidden_states = self.mlp(hidden_states)
             if mlp_kernel is not None:
-                hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
+                _mlp_fused = (
+                    self.mlp_conv.finish_and_laguna_norm(
+                        hidden_states, mlp_kernel, residual, next_norm
+                    )
+                    if next_norm is not None
+                    else None
+                )
+                if _mlp_fused is not None:
+                    hidden_states, residual = _mlp_fused
+                    _next_norm_done = True
+                else:
+                    hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
+        if next_norm is not None:
+            return hidden_states, residual, _next_norm_done
         return hidden_states, residual
 
 
@@ -909,12 +1115,24 @@ class DFlashDraftModel(nn.Module):
         hidden_states = self._to_runtime_dtype(input_embeds)
         residual: Optional[torch.Tensor] = None
 
-        for layer in self.layers:
-            hidden_states, residual = layer(
-                positions, hidden_states, forward_batch, residual
+        num_layers = len(self.layers)
+        _skip_in_norm = False
+        for i, layer in enumerate(self.layers):
+            _next_norm = (
+                self.layers[i + 1].input_layernorm
+                if (i + 1 < num_layers)
+                else self.norm
+            )
+            hidden_states, residual, _skip_in_norm = layer(
+                positions,
+                hidden_states,
+                forward_batch,
+                residual,
+                skip_input_norm=_skip_in_norm,
+                next_norm=_next_norm,
             )
 
-        if hidden_states.numel() != 0:
+        if hidden_states.numel() != 0 and not _skip_in_norm:
             if residual is None:
                 hidden_states = self.norm(hidden_states)
             else:

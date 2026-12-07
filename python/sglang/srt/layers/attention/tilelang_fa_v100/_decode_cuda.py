@@ -423,6 +423,36 @@ def sm70_cuda_qsa_indexer_decode(
     return logits
 
 
+import threading as _threading_df
+
+_PENDING_DFLASH_OUT_SCALE = _threading_df.local()
+
+
+def set_pending_dflash_output_scale(scale: float) -> None:
+    _PENDING_DFLASH_OUT_SCALE.scale = float(scale)
+    _PENDING_DFLASH_OUT_SCALE.consumed = False
+
+
+def pop_pending_dflash_output_scale() -> float | None:
+    s = getattr(_PENDING_DFLASH_OUT_SCALE, "scale", None)
+    _PENDING_DFLASH_OUT_SCALE.scale = None
+    return s
+
+
+def mark_dflash_output_scale_consumed() -> None:
+    _PENDING_DFLASH_OUT_SCALE.consumed = True
+
+
+def was_dflash_output_scale_consumed() -> bool:
+    c = bool(getattr(_PENDING_DFLASH_OUT_SCALE, "consumed", False))
+    _PENDING_DFLASH_OUT_SCALE.consumed = False
+    return c
+
+
+def clear_pending_dflash_output_scale() -> None:
+    _PENDING_DFLASH_OUT_SCALE.scale = None
+
+
 def sm70_cuda_dflash_sliding_verify(
     q,
     k_cache,
@@ -454,46 +484,136 @@ def sm70_cuda_dflash_sliding_verify(
     v_view = _qsa_cache_view(v_cache).view(-1, 1, 128)
     rpi_arg = req_pool_indices if (req_pool_indices.dtype == torch.int32 and req_pool_indices.is_contiguous()) else req_pool_indices.to(dtype=torch.int32).contiguous()
     pl_arg = prefix_lens if (prefix_lens.dtype == torch.int32 and prefix_lens.is_contiguous()) else prefix_lens.to(dtype=torch.int32).contiguous()
+    pending_scale = pop_pending_dflash_output_scale()
+    out_scale = float(pending_scale) if pending_scale is not None else 1.0
     if host_kv_cache is not None and not k_cache.is_cuda and hasattr(ext, "sm70_dflash_sliding_verify_hostkv"):
-        ext.sm70_dflash_sliding_verify_hostkv(
-            q.contiguous(),
-            host_kv_cache.gpu_k_cache[layer_offset].view(-1, 1, 128),
-            host_kv_cache.gpu_v_cache[layer_offset].view(-1, 1, 128),
-            k_view,
-            v_view,
-            host_kv_cache.cache_tags[layer_offset],
-            host_kv_cache.cache_stamps[layer_offset],
-            host_kv_cache.step_counters[layer_offset],
-            host_kv_cache.miss_pages,
-            host_kv_cache.fetch_page_ids,
-            host_kv_cache.fetch_dst_pages,
-            host_kv_cache.counters,
-            host_kv_cache.stats_accum[layer_offset],
-            req_to_token,
-            rpi_arg,
-            pl_arg,
-            T,
-            int(sliding_window_size),
-            float(softmax_scale),
-            partial_o,
-            partial_lse,
-            out,
-        )
+        if pending_scale is not None and out_scale != 1.0:
+            try:
+                ext.sm70_dflash_sliding_verify_hostkv(
+                    q.contiguous(),
+                    host_kv_cache.gpu_k_cache[layer_offset].view(-1, 1, 128),
+                    host_kv_cache.gpu_v_cache[layer_offset].view(-1, 1, 128),
+                    k_view,
+                    v_view,
+                    host_kv_cache.cache_tags[layer_offset],
+                    host_kv_cache.cache_stamps[layer_offset],
+                    host_kv_cache.step_counters[layer_offset],
+                    host_kv_cache.miss_pages,
+                    host_kv_cache.fetch_page_ids,
+                    host_kv_cache.fetch_dst_pages,
+                    host_kv_cache.counters,
+                    host_kv_cache.stats_accum[layer_offset],
+                    req_to_token,
+                    rpi_arg,
+                    pl_arg,
+                    T,
+                    int(sliding_window_size),
+                    float(softmax_scale),
+                    partial_o,
+                    partial_lse,
+                    out,
+                    out_scale,
+                )
+                mark_dflash_output_scale_consumed()
+            except TypeError:
+                ext.sm70_dflash_sliding_verify_hostkv(
+                    q.contiguous(),
+                    host_kv_cache.gpu_k_cache[layer_offset].view(-1, 1, 128),
+                    host_kv_cache.gpu_v_cache[layer_offset].view(-1, 1, 128),
+                    k_view,
+                    v_view,
+                    host_kv_cache.cache_tags[layer_offset],
+                    host_kv_cache.cache_stamps[layer_offset],
+                    host_kv_cache.step_counters[layer_offset],
+                    host_kv_cache.miss_pages,
+                    host_kv_cache.fetch_page_ids,
+                    host_kv_cache.fetch_dst_pages,
+                    host_kv_cache.counters,
+                    host_kv_cache.stats_accum[layer_offset],
+                    req_to_token,
+                    rpi_arg,
+                    pl_arg,
+                    T,
+                    int(sliding_window_size),
+                    float(softmax_scale),
+                    partial_o,
+                    partial_lse,
+                    out,
+                )
+        else:
+            ext.sm70_dflash_sliding_verify_hostkv(
+                q.contiguous(),
+                host_kv_cache.gpu_k_cache[layer_offset].view(-1, 1, 128),
+                host_kv_cache.gpu_v_cache[layer_offset].view(-1, 1, 128),
+                k_view,
+                v_view,
+                host_kv_cache.cache_tags[layer_offset],
+                host_kv_cache.cache_stamps[layer_offset],
+                host_kv_cache.step_counters[layer_offset],
+                host_kv_cache.miss_pages,
+                host_kv_cache.fetch_page_ids,
+                host_kv_cache.fetch_dst_pages,
+                host_kv_cache.counters,
+                host_kv_cache.stats_accum[layer_offset],
+                req_to_token,
+                rpi_arg,
+                pl_arg,
+                T,
+                int(sliding_window_size),
+                float(softmax_scale),
+                partial_o,
+                partial_lse,
+                out,
+            )
     else:
-        ext.sm70_dflash_sliding_verify(
-            q.contiguous(),
-            k_view,
-            v_view,
-            req_to_token,
-            rpi_arg,
-            pl_arg,
-            T,
-            int(sliding_window_size),
-            float(softmax_scale),
-            partial_o,
-            partial_lse,
-            out,
-        )
+        if pending_scale is not None and out_scale != 1.0:
+            try:
+                ext.sm70_dflash_sliding_verify(
+                    q.contiguous(),
+                    k_view,
+                    v_view,
+                    req_to_token,
+                    rpi_arg,
+                    pl_arg,
+                    T,
+                    int(sliding_window_size),
+                    float(softmax_scale),
+                    partial_o,
+                    partial_lse,
+                    out,
+                    out_scale,
+                )
+                mark_dflash_output_scale_consumed()
+            except TypeError:
+                ext.sm70_dflash_sliding_verify(
+                    q.contiguous(),
+                    k_view,
+                    v_view,
+                    req_to_token,
+                    rpi_arg,
+                    pl_arg,
+                    T,
+                    int(sliding_window_size),
+                    float(softmax_scale),
+                    partial_o,
+                    partial_lse,
+                    out,
+                )
+        else:
+            ext.sm70_dflash_sliding_verify(
+                q.contiguous(),
+                k_view,
+                v_view,
+                req_to_token,
+                rpi_arg,
+                pl_arg,
+                T,
+                int(sliding_window_size),
+                float(softmax_scale),
+                partial_o,
+                partial_lse,
+                out,
+            )
     return out
 
 

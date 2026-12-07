@@ -413,10 +413,12 @@ class DFlashWorkerV2(DFlashWorker):
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
             device = next_token_ids.device
-            ctx_lens = torch.tensor(batch.extend_lens, dtype=torch.int32, device=device)
+            ctx_lens = torch.tensor(
+                batch.extend_lens, dtype=torch.int32, pin_memory=True
+            ).to(device, non_blocking=True)
             draft_seq_lens = torch.tensor(
-                batch.prefix_lens, dtype=torch.int32, device=device
-            )
+                batch.prefix_lens, dtype=torch.int32, pin_memory=True
+            ).to(device, non_blocking=True)
 
             if batch.out_cache_loc is None:
                 raise RuntimeError(

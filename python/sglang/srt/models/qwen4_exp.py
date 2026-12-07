@@ -8,6 +8,17 @@ from typing import Any, Iterable, List, Optional, Set, Tuple
 import msgspec
 import sympy
 import torch
+
+_Q4_SM70_CACHE: dict[int, bool] = {}
+
+
+def _q4_is_sm70(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else 0
+    v = _Q4_SM70_CACHE.get(idx)
+    if v is None:
+        v = torch.cuda.get_device_capability(device) == (7, 0)
+        _Q4_SM70_CACHE[idx] = v
+    return v
 import torch.nn.functional as F
 import triton
 import triton.language as tl
@@ -1989,7 +2000,7 @@ class Qwen4ExpAttentionDecoderLayer(
             or forward_batch.forward_mode.is_idle()
             or getattr(forward_batch, "return_logprob", False)
             or is_dp_attention_enabled()
-            or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
+            or not _q4_is_sm70(hidden_states.device)
         ):
             return None
         mode = forward_batch.forward_mode
@@ -2127,7 +2138,7 @@ class Qwen4ExpAttentionDecoderLayer(
             or self.indexer.token_topk != 2048
             or sparse_backend is None
             or getattr(sparse_backend, "page_size", None) != 16
-            or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
+            or not _q4_is_sm70(hidden_states.device)
         ):
             return False
         if is_decode_mode:
@@ -2578,7 +2589,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and hidden_states.is_cuda
             and hidden_states.shape[0] > _branch_hc_max_m
             and hidden_states.shape[0] % tp_size == 0
-            and torch.cuda.get_device_capability(hidden_states.device) == (7, 0)
+            and _q4_is_sm70(hidden_states.device)
         )
         sp_enter = self._sp_hc_enter_layer
         use_branch_hc = (
