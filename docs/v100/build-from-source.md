@@ -1,6 +1,6 @@
 # Building SGLang-V100 (SM70) From Source
 
-This guide covers building the full `sglang-V100` (`v5.7`) SM70 stack from source on Linux — either **natively on the host** (no Docker) or by **building the Docker image yourself**.
+This guide covers building the full `sglang-V100` (`v6`) SM70 stack from source on Linux — either **natively on the host** (no Docker) or by **building the Docker image yourself**.
 
 If you just want to run models immediately without compiling anything, use the pre-compiled Docker image in the [Quick Start](../../README.md#quick-start--pull-the-docker-image-and-play-no-repo-needed) instead.
 
@@ -68,9 +68,9 @@ What `install_v100.sh` builds automatically (all pinned to validated revisions):
 > MAX_JOBS=2 NVCC_THREADS=1 bash "$HOME/sglang-V100/scripts/install_v100.sh"
 > ```
 
-### 4. Build the two `v5.7` native attention extensions (Grouped-QSA + Vision)
+### 4. Build the two `v6` native attention extensions (Grouped-QSA + Vision)
 
-These two native SM70 libraries are required for full `v5.7` speed on **Qwen4-35B-A3B**, **Inkling-2-Mini**, and **Qwen3.8 Flash Next** (multimodal vision):
+These two native SM70 libraries are required for full `v6` speed on **Qwen4-35B-A3B**, **Inkling-2-Mini**, and **Qwen3.8 Flash Next** (multimodal vision):
 
 ```bash
 conda activate sglang-v100
@@ -195,7 +195,7 @@ DOCKER_BUILDKIT=1 docker build --network=host \
   -t sglang-v100-base:local .
 ```
 
-### 2. Build the full `v5.7` serving image (with Grouped-QSA, Vision `flash_attn_v100`, and all 12 pre-compiled SM70 extensions)
+### 2. Build the full `v6` serving image (with Grouped-QSA, Vision `flash_attn_v100`, and all 13 pre-compiled SM70 extensions)
 
 To build quickly on top of the validated native base layer:
 

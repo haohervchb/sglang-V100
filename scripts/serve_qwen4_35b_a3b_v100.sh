@@ -577,6 +577,8 @@ export SGLANG_SM70_GDN_BUILD_DIR=$(_resolve_ext_dir "${SGLANG_SM70_GDN_BUILD_DIR
 export SGLANG_V100_DECODE_CUDA_BUILD_DIR=$(_resolve_ext_dir "${SGLANG_V100_DECODE_CUDA_BUILD_DIR:-}" /opt/sglang-v100-prebuilt/longctx_decode "$q4_cache_dir/attention")
 export SGLANG_SM70_V100W_BUILD_DIR=$(_resolve_ext_dir "${SGLANG_SM70_V100W_BUILD_DIR:-}" /opt/sglang-v100-prebuilt/v100w "$q4_cache_dir/v100w")
 export SGLANG_SM70_GROUPED_QSA_HMMA_BUILD_DIR=$(_resolve_ext_dir "${SGLANG_SM70_GROUPED_QSA_HMMA_BUILD_DIR:-}" /opt/sglang-v100-prebuilt/grouped_qsa_hmma "$q4_cache_dir/grouped_qsa_hmma")
+export SGLANG_SM70_W8A16_BUILD_DIR=$(_resolve_ext_dir "${SGLANG_SM70_W8A16_BUILD_DIR:-}" /opt/sglang-v100-prebuilt/w8a16 "$q4_cache_dir/w8a16")
+export SGLANG_SM70_QSA_HOST_KV_BUILD_DIR=$(_resolve_ext_dir "${SGLANG_SM70_QSA_HOST_KV_BUILD_DIR:-}" /opt/sglang-v100-prebuilt/host_kv "$q4_cache_dir/host_kv")
 
 if [[ -d "$q4_repo_dir/python/sglang" ]]; then
   export PYTHONPATH="${PYTHONPATH:-$q4_repo_dir/python}"

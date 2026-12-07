@@ -17,7 +17,7 @@ q4_script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
 q4_script_dir=$(dirname -- "$q4_script_path")
 q4_repo_dir=$(cd -- "$q4_script_dir/.." && pwd)
 
-q4_image=${QWEN4_IMAGE:-geesegeesegeese/sglang-v100:v5.7}
+q4_image=${QWEN4_IMAGE:-geesegeesegeese/sglang-v100:v6}
 q4_container=${QWEN4_CONTAINER:-qwen4-35b}
 q4_cache=${HF_HOME:-$HOME/.cache/huggingface}
 q4_jit_volume=${QWEN4_JIT_VOLUME:-qwen4-v100-jit}

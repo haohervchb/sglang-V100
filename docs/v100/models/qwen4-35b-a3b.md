@@ -62,7 +62,7 @@ GPU, and NVLink vs PCIe topology. You can also override explicitly with
 | --- | --- | ---: | --- | --- | --- | ---: |
 | `nvlink-4x32` *(auto)* | 4× V100 32 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / **1,915,456** *(DFlash2)* | **`+2,873,200` Host KV** (`ratio 1.50` @ 256 GB) + `145` Mamba + QSA Indexer + Draft KV | **10.48 GB** |
 | `pcie-4x32` *(auto)* | 4× V100 32 GB PCIe | 4 | PCIe NCCL | **1M** / **1,888,576** *(DFlash2)* | **`+2,832,880` Host KV** (`ratio 1.50` @ 256 GB) + `145` Mamba + QSA Indexer + Draft KV | **10.87 GB** |
-| `nvlink-4x16` *(auto)* | 4× V100 16 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / **137,456** *(strict 15.75 GiB cap)* | **`+1,099,648` Host KV** (`ratio 8.00` @ 128–256 GB; `~750K` @ 96 GB) + `385` Mamba + QSA Indexer | **10.48 GB** |
+| `nvlink-4x16` *(auto)* | 4× V100 16 GB SXM2 | 4 | NVLink 300 GB/s | **1M** / **1,064,960** *(Auto Active Host-KV + 160 MiB 8-way GPU tee-cache, `15.21 GiB` peak VRAM)* | Pinned Host RAM Active KV (`5.08 GB/rank`, `QSA_HOST_KV=1` auto-ON when RAM ≥ 36 GiB + `memlock=-1`; GPU-only `137K` fallback) | **10.48 GB** |
 | `pcie-4x16` *(auto)* | 4× V100 16 GB PCIe | 4 | PCIe NCCL | **1M** / **108,672** *(strict 15.75 GiB cap)* | **`+869,376` Host KV** (`ratio 8.00` @ 128–256 GB) + `385` Mamba + QSA Indexer + Draft KV | **10.87 GB** |
 | `nvlink-2x32` *(auto)* | 2× V100 32 GB SXM2 | 2 | NVLink | **1M** / **752,224** *(DFlash2)* | **`+2,933,680` Host KV** (`ratio 3.90` @ 128–256 GB; **`+2,031,008` @ 96 GB**; GPU-only @ 64 GB) | **19.87 GB** *(18.87 Target)* |
 | `pcie-2x32` *(auto)* | 2× V100 32 GB PCIe | 2 | PCIe NCCL | **1M** / **755,760** *(DFlash2)* | **`+2,947,472` Host KV** (`ratio 3.90` @ 128–256 GB) + `250` Mamba + QSA Indexer + Draft KV | **19.87 GB** |
@@ -82,7 +82,41 @@ GPU, and NVLink vs PCIe topology. You can also override explicitly with
 
 ---
 
-## Measured V100 Performance
+## `v6` Lossless Roofline & Multi-Topology Benchmarks (Current Release)
+
+All `v6` measurements below are **100% strictly lossless** (`SGLANG_SM70_W8A16_DENSE` OFF, FP16 target `lm_head`, exact math `17*23+19=410` + 85K/262K/446K NIAH needle recall verified) on `Qwen/Qwen4-35B-A3B-FP8` + `DFlash2-4` (`FP8 E5M2 KV`, `1M` ctx):
+
+### `4×32` NVLink (`v5.7` → `v5.8-prefill-wall` → `v6` Progression)
+
+| Metric (`4× V100-SXM2-32GB NV2`, TP4) | `v5.7` Baseline | `v5.8-prefill-wall` | **`v6` (Current)** | Gain vs `v5.7` |
+|---|---:|---:|---:|---:|
+| **Peak `8192`-tok Prefill Chunk** | `15,037 tok/s` | `21,588 tok/s` | **`21,731 tok/s`** (`21.2K` @ 70K) | **`+44.5%`** |
+| **Long-Context Prefill (400K chunk / 446K NIAH E2E)** | `11.2K` / `11.5K tok/s` | `19,031` / `19,407 tok/s` | **`19,008` / `19,603 tok/s`** | **`+70.0%` E2E** |
+| **Small Prefill (`~500` / `~1,000` tok)** | — | `179.2` / `297.3 ms` *(R1)* | **`123.2` / `158.5 ms`** | **`-31%` / `-47%` lat** |
+| **BS=1 @ 1K Decode Step (min / med · ops)** | `~11–12.6 ms` | `8.92 / 9.07 ms` (`1,033`) | **`8.18 / 8.29 ms` (`874`)** · `249–314 tok/s` | **`-25%` to `-34%`** |
+| **BS=1 @ 446K Decode Step (min / med)** | `~13.9 ms` *(187K)* | `10.20 / 10.35 ms` | **`9.21 / 9.27 ms`** (`+0.98 ms` vs 1K) | **Flat to 446K** |
+| **BS=4 (`M=16`) Step · Stream Decode** | `616 tok/s` | `13.64 / 14.15 ms` | **`10.65 / 10.80 ms`** · **`706.5 tok/s`** | **`-23.7%` vs `v5.8`** |
+| **BS=8 (`M=32`) Step · Stream Decode** | `1,030 tok/s` | `15.73 / 16.57 ms` | **`12.26 / 12.57 ms`** · **`1,182.7 tok/s`** | **`-24.1%` vs `v5.8`** |
+| **BS=12 / BS=15 Step · Stream Decode** | — | — | **`14.77 / 15.34 ms`** (`1,513`) · **`15.88 / 16.49 ms`** (`1,736`) | Exact CUDA graphs |
+| **BS=16 (`M=64`) Step · Stream Decode** | `1,671 tok/s` | `20.11 / 20.64 ms` (`1,220`) | **`15.91 / 16.77 ms` (`842`)** · **`1,776–1,804 tok/s`** | **`-18.8%` vs `v5.8`** |
+| **Continuous Mixed Serving (C8 / C16 rolling 350–900t)** | — | `554` / `940 tok/s` *(R1 log)* | **`641.1` / `1,088.2 tok/s`** E2E (`225`/`346 ms` TTFT) | **`+15.7%` E2E** |
+
+### Validated `4×16` (Active QSA Host-KV) & `2×32` (TP2) Topologies (`v6`)
+
+| Metric | **`4×16` NVLink (Auto Active Host-KV, strict 16 GB cap)** | **`2×32` NVLink (TP2)** | **`4×32` NVLink (TP4 Ref)** |
+|---|---:|---:|---:|
+| **Peak VRAM / GPU** | **`15.21 GiB`** (`15,576 MiB` — fits `<16 GiB`) | `30.32 GiB` (`31,052 MiB`) | `29.8 GiB` |
+| **Active KV Capacity** | **`1,064,960` tok** (pinned Host RAM + `160 MiB` 8-way GPU cache) | **`752,224` tok GPU** (+ HiCache) | `1,906,272` tok GPU |
+| **Math / 85K NIAH / 262K NIAH** | **PASS / PASS / PASS** | **PASS / PASS / PASS** | **PASS / PASS / PASS** *(446K)* |
+| **Prefill (Chunk Peak / 85K / 262K E2E)** | `14,219` *(2K)* / **`9,684`** / **`7,796 tok/s`** | `10,385` *(8K)* / **`9,865`** / **`9,575 tok/s`** | `21,731` / `19,549` / `19,603` *(446K)* |
+| **BS=1 @ 1K (Step · Stream)** | **`8.42 / 8.48 ms`** · **`242.5 tok/s`** | **`13.77 / 13.90 ms`** · **`154.2 tok/s`** | `8.18 / 8.29 ms` · `249–314 tok/s` |
+| **BS=2 / BS=4 (Step · Stream)** | `10.43 ms` (`390`) · **`12.11 ms` (`706.1 tok/s`)** | `17.99 ms` (`241`) · **`19.87 ms` (`424.3 tok/s`)** | `10.05 ms` (`395`) · `10.80 ms` (`706.5 tok/s`) |
+| **Max Concurrency (Step · Stream)** | **BS=6: `12.47 / 12.79 ms` · `972.3 tok/s`** | **BS=8: `21.75 ms` (`725.3`) · BS=12: `26.62 ms` (`880.2 tok/s`)** | BS=16: `16.77 ms` (`1,776–1,804 tok/s`) |
+| **BS=1 @ 262K (Step · Stream)** | **`10.80 / 11.30 ms`** · **`143.4 tok/s`** | **`14.52 / 14.66 ms`** · **`123.4 tok/s`** (`+0.76 ms` vs 1K) | *(446K: `9.21 / 9.27 ms`)* |
+
+---
+
+## Measured V100 Performance (Historical `v5.7` Detailed Baselines)
 
 All measurements below were taken on **4× Tesla V100-SXM2-32GB** with reasoning
 parser (`qwen4`), tool-call parser (`qwen4`), and multimodal vision
@@ -200,11 +234,11 @@ HBM + pinned host PLE memory:
 
 ## Start Docker (Recommended, Zero-Config, No Repo Checkout Needed)
 
-Pull `geesegeesegeese/sglang-v100:v5.7` (or `:latest`),
+Pull `geesegeesegeese/sglang-v100:v6` (or `:latest`),
 extract `qwen4_35b.sh`, and launch with your desired port:
 
 ```bash
-export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v5.7
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v6
 docker pull "$QWEN4_IMAGE"
 docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
@@ -214,7 +248,7 @@ Everything happens automatically:
 1. Detects `4×32`, `4×16`, or `2×32` GPUs AND NVLink vs PCIe (`nvidia-smi topo -m`).
 2. Checks `$HF_HOME/hub` (and optional `/models`) and **auto-downloads** `Qwen/Qwen4-35B-A3B-FP8` and `RadixArk/Qwen4-35B-A3B-Dflash2` if not already cached.
 3. Saves `.v100w` rank packs on first boot for **~4 s instant weight loading** on every restart.
-4. Enables **1M context (`1,048,576`)**, **HiCache Host RAM offload**, **DFlash2-4** (`DFLASH_BLOCK_SIZE=8` optional), **`qwen4` reasoning & tool-call parsers**, and **multimodal vision (`fa2_v100`)** with all **12 SM70 C++/CUDA extensions pre-compiled inside `/opt/sglang-v100-prebuilt`** (zero runtime `nvcc` builds, zero `.cache` permission errors).
+4. Enables **1M context (`1,048,576`)**, **HiCache Host RAM offload**, **DFlash2-4** (`DFLASH_BLOCK_SIZE=8` optional), **`qwen4` reasoning & tool-call parsers**, and **multimodal vision (`fa2_v100`)** with all **13 SM70 C++/CUDA extensions pre-compiled inside `/opt/sglang-v100-prebuilt`** (zero runtime `nvcc` builds, zero `.cache` permission errors).
 
 ### Common Docker Commands & Overrides
 
@@ -249,7 +283,7 @@ docker run --rm --init --gpus all --network host --ipc host \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
   -v qwen4-v100-jit:/root/sglang-v100-jit \
   -e CUDA_VISIBLE_DEVICES= \
-  geesegeesegeese/sglang-v100:v5.7 \
+  geesegeesegeese/sglang-v100:v6 \
   /usr/local/bin/serve-qwen4 --port 8082
 ```
 

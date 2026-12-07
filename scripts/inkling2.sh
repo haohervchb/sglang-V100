@@ -10,7 +10,7 @@ ink_script_dir=$(dirname -- "$ink_script_path")
 ink_repo_dir=$(cd -- "$ink_script_dir/.." && pwd)
 ink_action=${1:-start}
 if (( $# )); then shift; fi
-ink_image=${INKLING2_IMAGE:-geesegeesegeese/sglang-v100:v5.7}
+ink_image=${INKLING2_IMAGE:-geesegeesegeese/sglang-v100:v6}
 ink_container=${INKLING2_CONTAINER:-inkling2}
 ink_cache=${HF_HOME:-$HOME/.cache/huggingface}
 ink_jit_volume=${INKLING2_JIT_VOLUME:-inkling2-v100-jit}

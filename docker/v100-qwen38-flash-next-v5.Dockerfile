@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Validated V100 SM70 v5.7 profile (Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, Qwen3.8-Flash-Next), built atop the native SM70 stack from v4.
+# Validated V100 SM70 v6 profile (Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, Qwen3.8-Flash-Next), built atop the native SM70 stack from v4.
 FROM geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v4@sha256:9aa44672321e21e38e6727a218cd67710e683c195fc2fc713f482e85e2d61735
 
 ENV SGLANG_PYTHON=/opt/venv/bin/python \
@@ -124,14 +124,23 @@ for label, fn in [
         assert hasattr(ext, "nv2_all_gather_dim1_f16_to_f32"), "missing nv2_all_gather_dim1_f16_to_f32"
         assert hasattr(ext, "nv2_hc_sig_mul_mean_push_ag_f16"), "missing nv2_hc_sig_mul_mean_push_ag_f16"
         assert hasattr(ext, "hc_combine_norm_large_m_f16"), "missing hc_combine_norm_large_m_f16"
+        assert hasattr(ext, "nv2_branch_hc_down_up_hmma_push_ar_f16"), "missing nv2_branch_hc_down_up_hmma_push_ar_f16"
     elif label == "gdn_decode":
         assert hasattr(ext, "wmma_prefill"), "missing wmma_prefill"
+        assert hasattr(ext, "hmma_prefill"), "missing hmma_prefill"
         assert hasattr(ext, "prepare_packed"), "missing prepare_packed"
+        assert hasattr(ext, "causal_conv1d_fwd"), "missing causal_conv1d_fwd"
+        assert hasattr(ext, "rmsnorm_gated_strided"), "missing rmsnorm_gated_strided"
+        assert hasattr(ext, "qsa_qkv_strided_gemma_rmsnorm"), "missing qsa_qkv_strided_gemma_rmsnorm"
+        assert hasattr(ext, "verify_conv_norm_g1"), "missing verify_conv_norm_g1"
+        assert hasattr(ext, "mamba_state_scatter_all"), "missing mamba_state_scatter_all"
     elif label == "fp8_moe":
         assert hasattr(ext, "topk8_e256_softmax"), "missing topk8_e256_softmax"
         assert hasattr(ext, "topk8_e256_softmax_silu_mul"), "missing topk8_e256_softmax_silu_mul"
+        assert hasattr(ext, "topk8_e256_softmax_silu_mul_sort_v4"), "missing topk8_e256_softmax_silu_mul_sort_v4"
         assert hasattr(ext, "shared_gate_add_inplace"), "missing shared_gate_add_inplace"
         assert hasattr(ext, "shared_down_gate_add_inplace"), "missing shared_down_gate_add_inplace"
+        assert hasattr(ext, "shared_down_gate_reduce_w2_f16"), "missing shared_down_gate_reduce_w2_f16"
     elif label == "grouped_qsa_hmma":
         assert hasattr(ext, "fwd_g12"), "missing fwd_g12"
         assert hasattr(ext, "plan_g12"), "missing plan_g12"
@@ -169,7 +178,7 @@ RUN chmod -R a+rwX /opt/sglang-v100-prebuilt \
 # Revision metadata comes last so it does not invalidate native build layers.
 ARG SGLANG_SOURCE_REVISION=unknown
 LABEL org.opencontainers.image.title="SGLang for NVIDIA V100" \
-      org.opencontainers.image.version="v5.7" \
+      org.opencontainers.image.version="v6" \
       org.opencontainers.image.revision="${SGLANG_SOURCE_REVISION}"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60m --retries=3 \

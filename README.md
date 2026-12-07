@@ -7,15 +7,15 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 [Community reports](#community-field-reports) · [Archived models](docs/v100/legacy-models.md) ·
 [Attribution](#references-and-attribution)
 
-**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v5.7`)
+**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v6`)
 
 ### Quick Start — Pull the Docker Image and Play (No Repo Needed)
 
-Everything is pre-compiled inside the container (all 12 SM70 CUDA/C++ kernels, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-sizes Host RAM HiCache, and auto-downloads weights from HuggingFace):
+Everything is pre-compiled inside the container (all 13 SM70 CUDA/C++ kernels, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-enables Active QSA Host-KV on `4×16` or HiCache on `4×32`/`2×32`, and auto-downloads weights from HuggingFace):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v5.7
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v5.7 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+docker pull geesegeesegeese/sglang-v100:v6
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v6 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
 ```
 
@@ -28,9 +28,9 @@ oldest. Older models (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen3.6`, `Laguna-S-2.1`,
 `Qwen3.5-122B`), BF16 Qwen4 rows, and earlier Flash-Next v2/v4 milestones are
 archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
-| Model checkpoint | Mode (`v5.7`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
+| Model checkpoint | Mode (`v6`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
 | --- | --- | ---: | ---: | --- | --- |
-| **`Qwen/Qwen4-35B-A3B-FP8`** | **DFlash2-4, FP8 E5M2 KV** *(default)* | **15.0K tok/s** 8K chunks (`13.6K–13.8K` E2E @ 52K–103K) | **199–308 tok/s** *(184–308 non-greedy)* | **1.92M GPU KV** (+2.87M RAM HiCache, 1M ctx); **221 tok/s** @ 52.5K; **C4 616 / C8 1,030 / C16 1,671 tok/s**; 4×16/2×32/PCIe + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
+| **`Qwen/Qwen4-35B-A3B-FP8`** | **DFlash2-4, FP8 E5M2 KV** *(default)* | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **249–314 tok/s** (`8.18/8.29 ms` step; `9.21/9.27 ms` @ 446K) | **1.91M GPU KV** (+2.87M HiCache, 1M ctx); **C4 706 / C8 1,183 / C16 1,776–1,804 tok/s** (`10.8 / 12.6 / 16.8 ms` step); **`4×16` 1M Active Host-KV** (`15.2 GiB`, C6 `972 tok/s`) · **`2×32`** (`10.4K` prefill, C12 `880 tok/s`) + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
 | `Qwen/Qwen4-35B-A3B-FP8` | Target only (`--spec none`) | **15.0K tok/s** (`14.0K` @ 153K) | **155 tok/s** *(150 non-greedy)* | `9.57 GB/GPU`; **145 tok/s** @ 52.5K; **C4 503 / C8 790 / C16 1,132 tok/s** | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
 | **`thinkingmachines/Inkling-2-Mini`** | **DSPARK-7**, FP16 KV | 10.5K tok/s (8K/25K) | **233.6 tok/s** (Math) | **C8 472 / C16 768 tok/s**; 7 V100 profiles (`4×32` down to `1×32` & `2×16`) | [Guide](docs/v100/models/inkling-2-mini.md) · [Docker](#serve-inkling-2-mini-from-docker) |
 | `thinkingmachines/Inkling-2-Mini` | Target only, FP16 KV | **10.7K tok/s** (8K/25K) | **130–140 tok/s** | **C4 429 / C8 640 / C16 1,133 tok/s** steady; `4×16`: 1,121 tok/s | [Guide](docs/v100/models/inkling-2-mini.md) |
@@ -41,7 +41,7 @@ archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
 ## Install on the host
 
-For the complete step-by-step native Linux & Docker build instructions (including CUDA 12.8, Rust gRPC, Grouped-QSA, Vision `flash_attn_v100`, and pre-compiling all 12 SM70 C++/CUDA extensions), see the **[Build from source guide](docs/v100/build-from-source.md)**.
+For the complete step-by-step native Linux & Docker build instructions (including CUDA 12.8, Rust gRPC, Grouped-QSA, Vision `flash_attn_v100`, and pre-compiling all 13 SM70 C++/CUDA extensions), see the **[Build from source guide](docs/v100/build-from-source.md)**.
 
 Quick host install on Ubuntu:
 
@@ -72,13 +72,13 @@ or pull the current image directly:
 docker pull geesegeesegeese/sglang-v100:latest
 ```
 
-For a reproducible deployment, pin the tested `v5.7` release (includes Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 12 SM70 C++/CUDA extensions pre-compiled):
+For a reproducible deployment, pin the tested `v6` release (includes Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 13 SM70 C++/CUDA extensions pre-compiled):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v5.7
+docker pull geesegeesegeese/sglang-v100:v6
 ```
 
-Build the Docker image from source (see [Build from source](docs/v100/build-from-source.md#option-b-build-the-docker-image-from-source) for both the clean `v100.Dockerfile` base build and the full `v5.7` serving image):
+Build the Docker image from source (see [Build from source](docs/v100/build-from-source.md#option-b-build-the-docker-image-from-source) for both the clean `v100.Dockerfile` base build and the full `v6` serving image):
 
 ```bash
 cd "$HOME/sglang-V100"
@@ -104,27 +104,28 @@ launch examples are below. Run one server at a time on the GPUs and activate
 ### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, DFlash2-4, Multimodal)
 
 `Qwen/Qwen4-35B-A3B-FP8` (**default**, `10.48–10.84 GB/GPU` on TP4) and
-`Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in `v5.7` with native SM70 Block-128×128
-FP8 MoE v2, native CUDA GDN `T=4/8` verify (6× faster than Triton), standalone
-Volta `hmma.884` grouped Page4 QSA, Volta WMMA DFlash2 sliding-window & grouped
-QSA indexer verify (`12.6–13.9 ms/step` flat `0.5K–187K`), `.v100w` instant warm startup (`3.97 s`
-target + `0.73 s` draft), and **zero-config hardware auto-detection** across
-`4×32`, `4×16`, and `2×32` on both **SXM2 NVLink** (full 300 GB/s NV2 P2P +
-Branch-HC + custom all-reduce) and **PCIe** (automatic PCIe-safe NCCL
-fallback). By default, **FP8 E5M2 KV cache (`1.92M` GPU KV on `4×32`, `752K` on `2×32`,
-`137K`/`109K` inside strict `15.75 GiB` `4×16`) + 1M native context (`1,048,576`) +
-smart RAM/cgroup/memlock-aware HiCache pinned Host RAM offload (`KV + MAMBA +
-QSAIndexerPoolHost + DFlash2`, up to `+2.95M` host KV), DFlash2 block-4
-(`RadixArk/Qwen4-35B-A3B-Dflash2`, `DFLASH_BLOCK_SIZE=8` optional for pure math), `--reasoning-parser qwen4`,
-`--tool-call-parser qwen4`, multimodal vision (`fa2_v100`), `.v100w` instant
-loading, and automatic HuggingFace Hub weight downloads are all ON**.
+`Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in **`v6`** with **100% lossless Volta SM70
+silicon-wall prefill (`21.7K tok/s` peak 8K chunks, `19.6K tok/s` E2E at 446K NIAH)
+and fused decode (`8.18 / 8.29 ms` BS=1 @ 1K, `9.21 / 9.27 ms` @ 446K, `10.80 ms` BS=4,
+`12.57 ms` BS=8, `15.91 / 16.77 ms` BS=16)** powered by native Volta `hmma.884` GDN prefill
+& row-major `causal_conv1d_fwd`, direct compressed-512 Full-D E5M2 QSA grouped prefill &
+11-bit Split-K `fast_topk`, FP8 MoE `v4c`/`v5b`/`w13_k16` + fused `topk8+sort_v4`,
+M-split zero-fence NV2 Branch-HC `down+up`, fused GDN `conv1d+verify+RMSNormGated` (`BS=5..16`),
+fused DFlash2 `conv+Laguna RMSNorm` & `output_scale`, zero-sync small prefill (`121 ms` @ 500 tok,
+`158 ms` @ 1K tok), `.v100w` instant warm startup (`3.97 s` target + `0.73 s` draft), and
+**zero-config hardware auto-detection** across `4×32`, `4×16`, and `2×32` on both
+**SXM2 NVLink** (300 GB/s NV2 P2P) and **PCIe** (NCCL fallback). By default, **FP8 E5M2 KV
+(`1.91M` GPU KV on `4×32`, `752K` on `2×32`, and auto-ON `1.06M` Active QSA Host-KV with
+8-way `160 MiB` GPU tee-cache inside `15.21 GiB` peak VRAM on `4×16`) + 1M native context +
+smart RAM/cgroup/memlock-aware HiCache, DFlash2-4, `qwen4` reasoning/tool parsers, multimodal
+vision (`fa2_v100`), `.v100w` fast-pack, and automatic HuggingFace Hub downloads are all ON**.
 
 #### Serve Qwen4-35B-A3B from Docker
 
 **No repository checkout is needed.** Extract `qwen4_35b.sh` from the image and pass your port:
 
 ```bash
-export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v5.7
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v6
 docker pull "$QWEN4_IMAGE"
 docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
@@ -221,7 +222,7 @@ bash qwen38.sh
 This starts port **8082**, model name **qwen**, and keeps downloaded model
 weights, `.v100w` pre-packed rank files (`~/.cache/huggingface/v100w-packs`),
 and runtime Triton/TileLang caches in persistent host volumes. The current
-release tag is `v5.7`; replace `latest` above with that
+release tag is `v6`; replace `latest` above with that
 tag to pin it. No Conda, host CUDA compiler or systemd setup is required: all
 native SM70 C++/CUDA extensions are pre-compiled inside the image, and on first
 startup (when sufficient disk space is available under `HF_HOME`) the server
