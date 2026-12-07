@@ -709,10 +709,17 @@ def hc_sig_mul_mean_all_gather_gate_f16(
     inject_weight: torch.Tensor,
     hidden_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    gate_out = torch.empty((up.shape[0], 4), dtype=torch.float16, device=up.device)
+    if (
+        hidden_size == 2048
+        and os.environ.get("SGLANG_SM70_NV2_AG_ZEROCOPY", "1") != "0"
+        and hasattr(_EXT, "nv2_hc_sig_mul_mean_push_ag_gate_zc_f16")
+    ):
+        out = _EXT.nv2_hc_sig_mul_mean_push_ag_gate_zc_f16(up, x, inject_weight, gate_out)
+        return out, gate_out
     out = torch.empty(
         (up.shape[0] * 4, hidden_size), dtype=torch.float16, device=up.device
     )
-    gate_out = torch.empty((up.shape[0], 4), dtype=torch.float16, device=up.device)
     _EXT.nv2_hc_sig_mul_mean_push_ag_gate_f16(up, x, inject_weight, out, gate_out)
     return out, gate_out
 

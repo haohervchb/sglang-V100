@@ -320,6 +320,27 @@ def sm70_topk8_e256_softmax_silu_mul(
     return topk_weights, topk_ids, shared_inter
 
 
+def sm70_topk8_e256_softmax_silu_mul_gate(
+    fused_out: torch.Tensor,
+    inter_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ext = load_fp8_moe_ext()
+    if ext is None or not hasattr(ext, "topk8_e256_softmax_silu_mul_gate"):
+        raise RuntimeError("topk8_e256_softmax_silu_mul_gate unavailable")
+    M = fused_out.shape[0]
+    topk_weights = torch.empty((M, 8), dtype=torch.float32, device=fused_out.device)
+    topk_ids = torch.empty((M, 8), dtype=torch.int32, device=fused_out.device)
+    shared_inter = torch.empty(
+        (M, inter_size), dtype=torch.float16, device=fused_out.device
+    )
+    shared_gate = torch.empty((M, 1), dtype=torch.float16, device=fused_out.device)
+    fo = fused_out if fused_out.is_contiguous() else fused_out.contiguous()
+    ext.topk8_e256_softmax_silu_mul_gate(
+        fo, topk_weights, topk_ids, shared_inter, shared_gate
+    )
+    return topk_weights, topk_ids, shared_inter, shared_gate
+
+
 def sm70_shared_gate_add_inplace(
     final_out: torch.Tensor,
     x: torch.Tensor,
@@ -357,6 +378,7 @@ def sm70_shared_down_gate_add_inplace(
     w_down: torch.Tensor,
     x: torch.Tensor,
     w_gate: torch.Tensor,
+    pre_gate: Optional[torch.Tensor] = None,
 ) -> bool:
     ext = load_fp8_moe_ext()
     if ext is None or not hasattr(ext, "shared_down_gate_add_inplace"):
@@ -379,5 +401,9 @@ def sm70_shared_down_gate_add_inplace(
     wd = w_down if w_down.is_contiguous() else w_down.contiguous()
     xc = x if x.is_contiguous() else x.contiguous()
     wg = w_gate if w_gate.is_contiguous() else w_gate.contiguous()
-    ext.shared_down_gate_add_inplace(final_out, si, wd, xc, wg)
+    if pre_gate is not None:
+        pg = pre_gate if pre_gate.is_contiguous() else pre_gate.contiguous()
+        ext.shared_down_gate_add_inplace(final_out, si, wd, xc, wg, pg)
+    else:
+        ext.shared_down_gate_add_inplace(final_out, si, wd, xc, wg)
     return True

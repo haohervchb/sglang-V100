@@ -1,6 +1,7 @@
 from typing import Optional
 
 import msgspec
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -320,11 +321,21 @@ class GatedResidual(HyperConnectionBase):
             down_silu, gate_r = nv2.push_ar_hc_down_gate_f16(
                 dg_part, need_gate, hc_lowrank=hc_lowrank
             )
-            if m <= 128 and hmma.supported(down_silu, self._branch_w_up_r):
-                up_r = hmma.linear(down_silu, self._branch_w_up_r)
+            if (
+                m <= 64
+                and self.hidden_size == 2048
+                and hc_lowrank == 256
+                and os.environ.get("SGLANG_SM70_BRANCH_HC_M64", "1") != "0"
+            ):
+                mixed = nv2.branch_hc_up_mul_push_ar_gemv_f16(
+                    down_silu, self._branch_w_up_r, normed_r
+                )
             else:
-                up_r = F.linear(down_silu, self._branch_w_up_r)
-            mixed = nv2.branch_hc_sig_mul_push_ar_f16(up_r, normed_r)
+                if m <= 128 and hmma.supported(down_silu, self._branch_w_up_r):
+                    up_r = hmma.linear(down_silu, self._branch_w_up_r)
+                else:
+                    up_r = F.linear(down_silu, self._branch_w_up_r)
+                mixed = nv2.branch_hc_sig_mul_push_ar_f16(up_r, normed_r)
         return mixed, (res_r, gate_r)
 
     def _sm70_w8a16_post_load(self) -> None:

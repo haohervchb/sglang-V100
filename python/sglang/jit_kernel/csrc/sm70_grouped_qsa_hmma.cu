@@ -701,25 +701,79 @@ plan_g12_page4_kernel(
   }
   __syncthreads();
 
+  // Fast 7-bucket singleton-warp ballot compaction:
+  //   b0     = multi-warp shared pages (popc(wmask) >= 2)
+  //   b1..b6 = pure singleton-warp pages (only warp 0..5 active -> 5/6 warps skip QK+PV!)
+  // Pass 2 uses warp-ballot compaction to preserve contiguous 16-token sub-page locality!
+  __shared__ int s_bcnt[8];
+  __shared__ int s_boff[8];
+  if (tid < 8) {
+    s_bcnt[tid] = 0;
+    s_boff[tid] = 0;
+  }
+  __syncthreads();
+
+  auto mask_to_wbucket = [](uint32_t lo, uint32_t hi) __attribute__((always_inline)) -> int {
+    const int wm = ((lo & 0x000000FFu) != 0u ? 1 : 0) |
+                   ((lo & 0x0000FF00u) != 0u ? 2 : 0) |
+                   ((lo & 0x00FF0000u) != 0u ? 4 : 0) |
+                   ((lo & 0xFF000000u) != 0u ? 8 : 0) |
+                   ((hi & 0x000000FFu) != 0u ? 16 : 0) |
+                   ((hi & 0x0000FF00u) != 0u ? 32 : 0);
+    if (wm == 0) return 7;
+    if ((wm & (wm - 1)) == 0) {
+      return 1 + (__ffs(wm) - 1);
+    }
+    return 0;
+  };
+
+  for (int base = 0; base < kG12HTSize; base += 512) {
+    const int i = base + tid;
+    const int k = (i < kG12HTSize) ? ht_key[i] : -1;
+    const int b = (k >= 0) ? mask_to_wbucket(ht_lo[i], ht_hi[i]) : 7;
+    if (b < 7) {
+      atomicAdd(&s_bcnt[b], 1);
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int acc = 0;
+#pragma unroll
+    for (int bb = 0; bb < 7; ++bb) {
+      s_boff[bb] = acc;
+      acc += s_bcnt[bb];
+    }
+    s_out_cnt = acc;
+  }
+  __syncthreads();
+
   int32_t* po = out_pages + static_cast<int64_t>(g) * max_pages;
   uint64_t* mo = out_masks + static_cast<int64_t>(g) * max_pages;
   for (int base = 0; base < kG12HTSize; base += 512) {
     const int i = base + tid;
     const int k = (i < kG12HTSize) ? ht_key[i] : -1;
-    const bool valid = (k >= 0);
-    const uint32_t mask = __ballot_sync(0xffffffffu, valid);
-    if (mask != 0u) {
-      int wbase = 0;
-      if (lane == 0) {
-        wbase = atomicAdd(&s_out_cnt, __popc(mask));
-      }
-      wbase = __shfl_sync(0xffffffffu, wbase, 0);
-      if (valid) {
-        const int pos = wbase + __popc(mask & ((1u << lane) - 1u));
-        if (pos < max_pages) {
-          po[pos] = k;
-          mo[pos] = static_cast<uint64_t>(ht_lo[i]) |
-                    (static_cast<uint64_t>(ht_hi[i]) << 32);
+    const uint32_t lo = (k >= 0) ? ht_lo[i] : 0u;
+    const uint32_t hi = (k >= 0) ? ht_hi[i] : 0u;
+    const int b = (k >= 0) ? mask_to_wbucket(lo, hi) : 7;
+    if (__any_sync(0xffffffffu, b < 7)) {
+#pragma unroll
+      for (int bb = 0; bb < 7; ++bb) {
+        const uint32_t m = __ballot_sync(0xffffffffu, b == bb);
+        if (m != 0u) {
+          int wbase = 0;
+          if (lane == 0) {
+            wbase = atomicAdd(&s_boff[bb], __popc(m));
+          }
+          wbase = __shfl_sync(0xffffffffu, wbase, 0);
+          if (b == bb) {
+            const int pos = wbase + __popc(m & ((1u << lane) - 1u));
+            if (pos < max_pages) {
+              po[pos] = k;
+              mo[pos] = static_cast<uint64_t>(lo) |
+                        (static_cast<uint64_t>(hi) << 32);
+            }
+          }
         }
       }
     }

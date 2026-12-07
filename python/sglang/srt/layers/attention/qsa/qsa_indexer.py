@@ -1,6 +1,9 @@
-from __future__ import annotations
-import os
 """QSA indexer for Qwen4-Exp checkpoints."""
+
+from __future__ import annotations
+
+import math
+import os
 
 
 from typing import Tuple
@@ -578,18 +581,38 @@ class QSAIndexer(MultiPlatformOp):
                 )
                 logits = None
             else:
-                logits = qsa_mqa_prefill(
-                    q[chunk_slice],
-                    compressed_keys,
-                    row_starts[chunk_slice],
-                    row_ends[chunk_slice],
-                )
-                block_indices = qsa_fast_topk(
-                    logits,
-                    row_starts[chunk_slice],
-                    row_ends[chunk_slice],
-                    topk=self.block_topk,
-                )
+                block_indices = None
+                if (
+                    self.block_topk == 512
+                    and q.is_cuda
+                    and q.shape[1:] == (4, 128)
+                    and compressed_keys.shape[1:] == (1, 128)
+                ):
+                    from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
+                        sm70_cuda_qsa_mqa_prefill_topk,
+                    )
+                    block_indices = sm70_cuda_qsa_mqa_prefill_topk(
+                        q[chunk_slice],
+                        compressed_keys,
+                        row_starts[chunk_slice],
+                        row_ends[chunk_slice],
+                        math.sqrt(q.shape[-1]),
+                        topk=self.block_topk,
+                    )
+                logits = None
+                if block_indices is None:
+                    logits = qsa_mqa_prefill(
+                        q[chunk_slice],
+                        compressed_keys,
+                        row_starts[chunk_slice],
+                        row_ends[chunk_slice],
+                    )
+                    block_indices = qsa_fast_topk(
+                        logits,
+                        row_starts[chunk_slice],
+                        row_ends[chunk_slice],
+                        topk=self.block_topk,
+                    )
             selected = expand_qsa_block_indices(
                 block_indices,
                 query_positions[chunk_slice],
@@ -618,19 +641,41 @@ class QSAIndexer(MultiPlatformOp):
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
-            logits = qsa_mqa_prefill(
-                q[chunk_slice],
-                compressed_keys,
-                row_starts[chunk_slice],
-                row_ends[chunk_slice],
-            )
-            out[chunk_slice] = qsa_fast_topk(
-                logits,
-                row_starts[chunk_slice],
-                row_ends[chunk_slice],
-                topk=self.block_topk,
-            )
-            del logits
+            fused_idx = None
+            if (
+                self.block_topk == 512
+                and q.is_cuda
+                and q.shape[1:] == (4, 128)
+                and compressed_keys.shape[1:] == (1, 128)
+            ):
+                from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
+                    sm70_cuda_qsa_mqa_prefill_topk,
+                )
+                fused_idx = sm70_cuda_qsa_mqa_prefill_topk(
+                    q[chunk_slice],
+                    compressed_keys,
+                    row_starts[chunk_slice],
+                    row_ends[chunk_slice],
+                    math.sqrt(q.shape[-1]),
+                    topk=self.block_topk,
+                )
+            if fused_idx is not None:
+                out[chunk_slice] = fused_idx
+                del fused_idx
+            else:
+                logits = qsa_mqa_prefill(
+                    q[chunk_slice],
+                    compressed_keys,
+                    row_starts[chunk_slice],
+                    row_ends[chunk_slice],
+                )
+                out[chunk_slice] = qsa_fast_topk(
+                    logits,
+                    row_starts[chunk_slice],
+                    row_ends[chunk_slice],
+                    topk=self.block_topk,
+                )
+                del logits
         return out
 
     def select_decode_tokens(

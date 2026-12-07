@@ -500,6 +500,44 @@ def sm70_cuda_qsa_mqa_prefill(
     return logits
 
 
+def sm70_cuda_qsa_mqa_prefill_topk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    score_scale: float,
+    topk: int = 512,
+) -> torch.Tensor | None:
+    """Fused Volta hmma.884 QSA MQA prefill + 100% exact bmax32-pruned Top-512."""
+    if (
+        topk != 512
+        or os.environ.get("SGLANG_SM70_QSA_MQA_PREFILL_HMMA", "1") == "0"
+        or os.environ.get("SGLANG_SM70_QSA_MQA_PREFILL_FP16", "1") == "0"
+        or os.environ.get("SGLANG_SM70_QSA_MQA_PREFILL_BMAX_TOPK", "1") == "0"
+    ):
+        return None
+    rows, keys = int(q.shape[0]), int(k.shape[0])
+    if rows < 64 or keys < 24576:
+        return None
+    ext = _load_sm70_cuda_decode_ops()
+    if ext is None or not hasattr(ext, "sm70_qsa_mqa_prefill_topk"):
+        return None
+    q_c = q if (q.dtype == torch.float16 and q.is_contiguous()) else q.to(torch.float16).contiguous()
+    k2 = k[:, 0] if k.ndim == 3 else k
+    k_c = k2 if (k2.dtype == torch.float16 and k2.is_contiguous()) else k2.to(torch.float16).contiguous()
+    s_c = row_starts if (row_starts.device == q.device and row_starts.dtype == torch.int32 and row_starts.is_contiguous()) else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+    e_c = row_ends if (row_ends.device == q.device and row_ends.dtype == torch.int32 and row_ends.is_contiguous()) else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+    num_b32 = (keys + 31) >> 5
+    logits_f16 = torch.empty((rows, keys), dtype=torch.float16, device=q.device)
+    bmax32_f16 = torch.empty((rows, num_b32), dtype=torch.float16, device=q.device)
+    out_indices = torch.empty((rows, 512), dtype=torch.int32, device=q.device)
+    ext.sm70_qsa_mqa_prefill_topk(
+        q_c, k_c, s_c, e_c, logits_f16, bmax32_f16, out_indices, float(score_scale)
+    )
+    del logits_f16, bmax32_f16
+    return out_indices
+
+
 def write_dflash_kv_stacked_prefix_valid(
     cache_k: torch.Tensor,
     cache_v: torch.Tensor,

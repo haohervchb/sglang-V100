@@ -324,6 +324,207 @@ __global__ void sm70_gdn_verify_kernel(
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// 2b. Multi-Warp SM70 MTP Target-Verify GDN Kernel (NWARPS=4, 128 threads/CTA)
+//     All 4 warps prepare up to 4 tokens (q/k l2norm, softplus, expf, sigmoid)
+//     in parallel into 4.1 KB SMEM, eliminating 4x redundant q/k/a/b loads &
+//     transcendental ops AND breaking Volta 32-CTA/SM limit (64 warps/SM)!
+// ---------------------------------------------------------------------------
+template <int BV, int NWARPS, typename ALogT, typename DtBiasT, typename IdxT, typename SeqT>
+__global__ void __launch_bounds__(NWARPS * 32, 8)
+sm70_gdn_verify_mw_kernel(
+    const __half* __restrict__ q_base,
+    const __half* __restrict__ k_base,
+    const __half* __restrict__ v_base,
+    const __half* __restrict__ a_base,
+    const __half* __restrict__ b_base,
+    const ALogT* __restrict__ A_log_ptr,
+    const DtBiasT* __restrict__ dt_bias_ptr,
+    __half* __restrict__ h0_source,
+    const IdxT* __restrict__ h0_indices,
+    const SeqT* __restrict__ cu_seqlens,
+    __half* __restrict__ inter_buf,
+    const IdxT* __restrict__ inter_indices,
+    __half* __restrict__ out_base,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int64_t stride_q_t,
+    int64_t stride_k_t,
+    int64_t stride_v_t,
+    int64_t stride_a_t,
+    int64_t stride_b_t,
+    int64_t stride_h0_slot,
+    int64_t stride_inter_slot,
+    int64_t stride_inter_step,
+    int H,
+    int HV,
+    int fixed_T,
+    bool use_qk_l2norm,
+    bool disable_state_update,
+    bool cache_intermediate,
+    bool quantize_each_step) {
+  const int warp = threadIdx.x >> 5;  // 0..NWARPS-1
+  const int lane = threadIdx.x & 31;  // 0..31
+  const int i_nhv = blockIdx.y;
+  const int i_n = i_nhv / HV;
+  const int i_hv = i_nhv - i_n * HV;
+  const int i_h = i_hv / (HV / H);
+  const int v0 = (blockIdx.x * NWARPS + warp) * BV;
+
+  int bos, T_step;
+  if (cu_seqlens != nullptr) {
+    bos = static_cast<int>(cu_seqlens[i_n]);
+    int eos = static_cast<int>(cu_seqlens[i_n + 1]);
+    T_step = eos - bos;
+  } else {
+    bos = i_n * fixed_T;
+    T_step = fixed_T;
+  }
+  if (T_step <= 0) return;
+
+  __shared__ float4 s_q[NWARPS][32];
+  __shared__ float4 s_k[NWARPS][32];
+  __shared__ float s_decay[NWARPS];
+  __shared__ float s_beta[NWARPS];
+
+  const int64_t h0_idx = static_cast<int64_t>(h0_indices[i_n]);
+  float2 h01[BV], h23[BV];
+
+  if (h0_idx >= 0) {
+    const __half* h_head = h0_source + h0_idx * stride_h0_slot + (int64_t)i_hv * (128 * 128);
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      uint2 raw = __ldg(reinterpret_cast<const uint2*>(h_head + (int64_t)(v0 + u) * 128) + lane);
+      const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+      h01[u] = __half22float2(hh[0]);
+      h23[u] = __half22float2(hh[1]);
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      h01[u] = make_float2(0.0f, 0.0f);
+      h23[u] = make_float2(0.0f, 0.0f);
+    }
+  }
+
+  const float neg_exp_A = -expf(to_f32(__ldg(A_log_ptr + i_hv)));
+  const float dt_val = to_f32(__ldg(dt_bias_ptr + i_hv));
+  const int64_t inter_idx = (cache_intermediate && inter_indices != nullptr)
+                                ? static_cast<int64_t>(inter_indices[i_n])
+                                : -1;
+  __half* inter_slot_base = (inter_idx >= 0)
+                                ? (inter_buf + inter_idx * stride_inter_slot + (int64_t)i_hv * (128 * 128))
+                                : nullptr;
+
+  for (int t_blk = 0; t_blk < T_step; t_blk += NWARPS) {
+    const int chunk = (T_step - t_blk < NWARPS) ? (T_step - t_blk) : NWARPS;
+    if (warp < chunk) {
+      const int64_t tok_p = static_cast<int64_t>(bos + t_blk + warp);
+      const __half* q_ptr = q_base + tok_p * stride_q_t + (int64_t)i_h * 128;
+      const __half* k_ptr = k_base + tok_p * stride_k_t + (int64_t)i_h * 128;
+      float2 q01, q23, k01, k23;
+      load_k128_vec4(q_ptr, lane, q01, q23);
+      load_k128_vec4(k_ptr, lane, k01, k23);
+      if (use_qk_l2norm) {
+        float q_sq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
+        float k_sq = warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
+        float q_inv = rsqrtf(q_sq + 1e-6f) * scale;
+        float k_inv = rsqrtf(k_sq + 1e-6f);
+        q01.x *= q_inv; q01.y *= q_inv; q23.x *= q_inv; q23.y *= q_inv;
+        k01.x *= k_inv; k01.y *= k_inv; k23.x *= k_inv; k23.y *= k_inv;
+      } else {
+        q01.x *= scale; q01.y *= scale; q23.x *= scale; q23.y *= scale;
+      }
+      s_q[warp][lane] = make_float4(q01.x, q01.y, q23.x, q23.y);
+      s_k[warp][lane] = make_float4(k01.x, k01.y, k23.x, k23.y);
+      if (lane == 0) {
+        const float a_val = __half2float(__ldg(a_base + tok_p * stride_a_t + i_hv));
+        const float b_val = __half2float(__ldg(b_base + tok_p * stride_b_t + i_hv));
+        const float x = a_val + dt_val;
+        const float bx = softplus_beta * x;
+        const float sp = (bx <= softplus_threshold) ? (log1pf(expf(bx)) / softplus_beta) : x;
+        s_decay[warp] = expf(neg_exp_A * sp);
+        s_beta[warp] = 1.0f / (1.0f + expf(-b_val));
+      }
+    }
+    __syncthreads();
+
+    for (int dt = 0; dt < chunk; ++dt) {
+      const int t = t_blk + dt;
+      const int64_t tok = static_cast<int64_t>(bos + t);
+      const __half* v_ptr = v_base + tok * stride_v_t + (int64_t)i_hv * 128;
+
+      const float4 qv = s_q[dt][lane];
+      const float4 kv4 = s_k[dt][lane];
+      const float decay = s_decay[dt];
+      const float beta = s_beta[dt];
+
+      float v_lane = (lane < BV) ? __half2float(__ldg(v_ptr + v0 + lane)) : 0.0f;
+      float o_lane = 0.0f;
+
+      __half* o_base = out_base + (tok * HV + i_hv) * 128;
+      __half* c_head = (inter_slot_base != nullptr)
+                           ? (inter_slot_base + (int64_t)t * stride_inter_step)
+                           : nullptr;
+
+#pragma unroll
+      for (int u = 0; u < BV; ++u) {
+        h01[u].x *= decay; h01[u].y *= decay;
+        h23[u].x *= decay; h23[u].y *= decay;
+
+        float kv = warp_reduce_sum(h01[u].x * kv4.x + h01[u].y * kv4.y +
+                                   h23[u].x * kv4.z + h23[u].y * kv4.w);
+        float v_val = __shfl_sync(0xffffffff, v_lane, u);
+        float dv = (v_val - kv) * beta;
+
+        h01[u].x = fmaf(kv4.x, dv, h01[u].x);
+        h01[u].y = fmaf(kv4.y, dv, h01[u].y);
+        h23[u].x = fmaf(kv4.z, dv, h23[u].x);
+        h23[u].y = fmaf(kv4.w, dv, h23[u].y);
+
+        float ov = warp_reduce_sum(h01[u].x * qv.x + h01[u].y * qv.y +
+                                   h23[u].x * qv.z + h23[u].y * qv.w);
+        if (lane == u) {
+          o_lane = ov;
+        }
+
+        if (c_head != nullptr) {
+          __half2 p01 = __floats2half2_rn(h01[u].x, h01[u].y);
+          __half2 p23 = __floats2half2_rn(h23[u].x, h23[u].y);
+          uint2 h_out;
+          __half2* ho = reinterpret_cast<__half2*>(&h_out);
+          ho[0] = p01;
+          ho[1] = p23;
+          st_global_cs_u2(reinterpret_cast<uint2*>(c_head + (int64_t)(v0 + u) * 128) + lane, h_out);
+          if (quantize_each_step) {
+            h01[u] = __half22float2(p01);
+            h23[u] = __half22float2(p23);
+          }
+        }
+      }
+
+      if (lane < BV) {
+        o_base[v0 + lane] = __float2half_rn(o_lane);
+      }
+    }
+    if (t_blk + NWARPS < T_step) __syncthreads();
+  }
+
+  if (!disable_state_update && h0_idx >= 0) {
+    __half* h_head = h0_source + h0_idx * stride_h0_slot + (int64_t)i_hv * (128 * 128);
+#pragma unroll
+    for (int u = 0; u < BV; ++u) {
+      uint2 h_out;
+      __half2* ho = reinterpret_cast<__half2*>(&h_out);
+      ho[0] = __floats2half2_rn(h01[u].x, h01[u].y);
+      ho[1] = __floats2half2_rn(h23[u].x, h23[u].y);
+      reinterpret_cast<uint2*>(h_head + (int64_t)(v0 + u) * 128)[lane] = h_out;
+    }
+  }
+}
+
 template <int BV, typename ALogT, typename DtBiasT, typename IdxT>
 void launch_packed_decode_bv(
     torch::Tensor mixed_qkv, torch::Tensor a, torch::Tensor b,
@@ -404,6 +605,36 @@ void launch_verify_bv(
   int64_t stride_inter_step = inter_buf_opt.has_value() ? inter_buf_opt->stride(1) : 0;
   int64_t stride_a = a.stride(a.dim() - 2);
   int64_t stride_b = b.stride(b.dim() - 2);
+  static const bool use_mw = []() {
+    const char* e = std::getenv("SGLANG_SM70_GDN_VERIFY_MW");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+  }();
+  if (use_mw && (128 % (BV * 4) == 0)) {
+    dim3 grid(128 / (BV * 4), N * HV);
+    sm70_gdn_verify_mw_kernel<BV, 4, ALogT, DtBiasT, IdxT, SeqT><<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const __half*>(q.data_ptr()),
+        reinterpret_cast<const __half*>(k.data_ptr()),
+        reinterpret_cast<const __half*>(v.data_ptr()),
+        reinterpret_cast<const __half*>(a.data_ptr()),
+        reinterpret_cast<const __half*>(b.data_ptr()),
+        reinterpret_cast<const ALogT*>(A_log.data_ptr()),
+        reinterpret_cast<const DtBiasT*>(dt_bias.data_ptr()),
+        reinterpret_cast<__half*>(h0_source.data_ptr()),
+        h0_indices.data_ptr<IdxT>(),
+        cu_ptr,
+        inter_ptr,
+        inter_idx_ptr,
+        reinterpret_cast<__half*>(out.data_ptr()),
+        static_cast<float>(scale),
+        static_cast<float>(softplus_beta),
+        static_cast<float>(softplus_threshold),
+        q.stride(1), k.stride(1), v.stride(1),
+        stride_a, stride_b,
+        h0_source.stride(0), stride_inter_slot, stride_inter_step,
+        H, HV, fixed_T,
+        use_qk_l2norm, disable_state_update, inter_ptr != nullptr, quantize_each_step);
+    return;
+  }
   dim3 grid(128 / BV, N * HV);
   sm70_gdn_verify_kernel<BV, ALogT, DtBiasT, IdxT, SeqT><<<grid, 32, 0, stream>>>(
       reinterpret_cast<const __half*>(q.data_ptr()),

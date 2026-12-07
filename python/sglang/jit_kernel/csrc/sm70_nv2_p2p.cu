@@ -29,6 +29,8 @@ namespace sglang::sm70_nv2_p2p {
 
 constexpr int kNumGPU = 4;
 constexpr int kPullSlots = 3;
+constexpr int kZcSlots = 2;
+constexpr int kTotalPullDataSlots = kPullSlots + kZcSlots;
 constexpr size_t kPullSlotBytes = 44ull * 1024 * 1024;  // 44 MB (> 8192*2560*2B = 41.94 MB)
 constexpr int kPullCTAs = 80;                            // Constant 1 CTA per SM on V100
 
@@ -54,6 +56,7 @@ struct NV2Context {
   uint32_t* local_pull_flags = nullptr; // [kNumGPU] monotonic step per peer
   uint32_t* d_local_arrive = nullptr;   // [kPullSlots] local grid arrive counter
   uint32_t* d_pull_step = nullptr;      // [kPullCTAs] per-CTA monotonic step (init 1)
+  uint64_t zc_toggle = 0;
 
   void* local_push_data = nullptr;      // [kPushEpochs * kNumGPU * kPushRankBytes]
   uint32_t* d_push_epoch = nullptr;     // [kPushCTAs] per-CTA epoch in {0,1,2} (init 0)
@@ -1438,6 +1441,431 @@ nv2_branch_hc_up_mul_hmma_push_ar_kernel(
 // 10. FUSED M=5..512 sigmoid(up_r) * x_norm_r / 4 + Lamport NV2 Push AR
 //     Constant kPushCTAs = 32, Block = H/8 (1 uint4/thread across H).
 // ============================================================================
+// ============================================================================
+// Lever #3A: Fused M=9..64 HMMA Branch-HC Down+Gate + Lamport Push-AR
+//   64 CTAs = 2 M-halves (<=32 rows each) x 32 D-tiles (8 cols each = 256).
+//   CTAs with c_u4==0 also compute the 4 gate rows [256..259] reusing sX!
+//   256 threads = 4 M-warps x 2 K-warps, 28.5 KB SMEM -> 3 CTAs/SM!
+// ============================================================================
+__global__ void __launch_bounds__(256, 3)
+nv2_branch_hc_down_gate_hmma_m64_push_ar_kernel(
+    const __half* __restrict__ x_norm_r,       // [M, 2048]
+    const __half* __restrict__ w_down_gate_r,  // [256 or 264, 2048]
+    __half* __restrict__ out_down_silu,        // [M, 256]
+    float* __restrict__ out_gate_r,            // [M] or nullptr
+    PushPtrs ptrs,
+    uint32_t* __restrict__ d_epoch,
+    int rank,
+    int M,
+    int stride_u4) {
+  constexpr int H = 2048;
+  constexpr int D = 256;
+  constexpr int kDU4 = 32;
+  constexpr int kKTile = 128;
+  constexpr int kKPad = 136;
+  constexpr int kNumKT = H / kKTile;  // 16
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int tid = threadIdx.x;
+  const uint32_t epoch = d_epoch[bid];
+  const int c_u4 = bid & 31;       // 0..31
+  const int m_half = bid >> 5;     // 0..1
+  const int m0 = m_half * 32;
+  const int m_cnt = min(32, max(0, M - m0));
+  if (m_cnt <= 0) {
+    if (tid == 0) {
+      d_epoch[bid] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+    }
+    return;
+  }
+
+  const bool do_gate = (c_u4 == 0 && out_gate_r != nullptr && stride_u4 > kDU4);
+  const int warp = tid >> 5;       // 0..7
+  const int lane = tid & 31;       // 0..31
+  const int wm = warp >> 1;        // 0..3 (8 M-rows each -> 32 rows)
+  const int wk = warp & 1;         // 0..1 (64 K-elems each per 128-K tile)
+  const int qp = (lane >> 2) & 3;  // 0..3 (16 K-elems each -> 4x k=4 HMMA!)
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const size_t epoch_off = (size_t)epoch * kNumGPU * kPushRankBytes;
+  uint4* push_p[kNumGPU];
+  uint4* poll_p[kNumGPU];
+#pragma unroll
+  for (int p = 0; p < kNumGPU; ++p) {
+    push_p[p] = reinterpret_cast<uint4*>(ptrs.data[p] + epoch_off + (size_t)rank * kPushRankBytes);
+    poll_p[p] = reinterpret_cast<uint4*>(ptrs.data[rank] + epoch_off + (size_t)p * kPushRankBytes);
+  }
+
+  union SmemM64 {
+    struct {
+      __half sX[2][32 * kKPad];   // 17,408 B
+      __half sW[2][8 * kKPad];    //  4,352 B
+      __half sWg[2][8 * kKPad];   //  4,352 B
+    } st;
+    struct {
+      float sRed[2][32 * 8];      //  2,048 B
+      float sRedG[2][32 * 8];     //  2,048 B
+    } rd;
+  };
+  __shared__ SmemM64 smem;
+  __shared__ __half s_row[32][8];
+  __shared__ __half s_row_g[32][8];
+
+  // Cooperative load: 256 threads load [32, 128] = 512 uint4s (2 uint4s/thread)
+  // and [8, 128] = 128 uint4s (tid < 128 loads 1 uint4/thread)!
+  const int x_r0 = tid >> 4;          // 0..15
+  const int x_c_u4 = tid & 15;        // 0..15 (16 uint4s = 128 halfs)
+  const int w_r = tid >> 4;           // 0..7 when tid < 128
+  const int w_c_u4 = tid & 15;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  const uint4* x_ptr0 = reinterpret_cast<const uint4*>(
+      x_norm_r + (size_t)(m0 + min(x_r0, m_cnt - 1)) * H) + x_c_u4;
+  const uint4* x_ptr1 = reinterpret_cast<const uint4*>(
+      x_norm_r + (size_t)(m0 + min(x_r0 + 16, m_cnt - 1)) * H) + x_c_u4;
+  const uint4* w_ptr = reinterpret_cast<const uint4*>(
+      w_down_gate_r + (size_t)(c_u4 * 8 + (w_r & 7)) * H) + w_c_u4;
+  const uint4* wg_ptr = reinterpret_cast<const uint4*>(
+      w_down_gate_r + (size_t)(256 + (w_r & 7)) * H) + w_c_u4;
+
+  // Prefetch tile 0
+  *reinterpret_cast<uint4*>(smem.st.sX[0] + x_r0 * kKPad + x_c_u4 * 8) =
+      (x_r0 < m_cnt) ? __ldg(x_ptr0) : z4;
+  *reinterpret_cast<uint4*>(smem.st.sX[0] + (x_r0 + 16) * kKPad + x_c_u4 * 8) =
+      (x_r0 + 16 < m_cnt) ? __ldg(x_ptr1) : z4;
+  if (tid < 128) {
+    *reinterpret_cast<uint4*>(smem.st.sW[0] + w_r * kKPad + w_c_u4 * 8) = __ldcs(w_ptr);
+    if (do_gate) {
+      *reinterpret_cast<uint4*>(smem.st.sWg[0] + w_r * kKPad + w_c_u4 * 8) = __ldcs(wg_ptr);
+    }
+  }
+  __syncthreads();
+
+  float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float cg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const int wk_k0 = wk * 64 + qp * 4;
+
+#pragma unroll
+  for (int kt = 0; kt < kNumKT; ++kt) {
+    const int stage = kt & 1;
+    const int nstage = stage ^ 1;
+    uint4 rX0, rX1, rW, rWg;
+    if (kt + 1 < kNumKT) {
+      const int nu4 = (kt + 1) * 16;
+      rX0 = (x_r0 < m_cnt) ? __ldg(x_ptr0 + nu4) : z4;
+      rX1 = (x_r0 + 16 < m_cnt) ? __ldg(x_ptr1 + nu4) : z4;
+      if (tid < 128) {
+        rW = __ldcs(w_ptr + nu4);
+        if (do_gate) rWg = __ldcs(wg_ptr + nu4);
+      }
+    }
+
+    const __half* ax = smem.st.sX[stage] + (wm * 8 + r) * kKPad + wk_k0;
+    const __half* bx = smem.st.sW[stage] + r * kKPad + wk_k0;
+#pragma unroll
+    for (int kk = 0; kk < 64; kk += 16) {
+      const uint2 a = *reinterpret_cast<const uint2*>(ax + kk);
+      const uint2 b = *reinterpret_cast<const uint2*>(bx + kk);
+      SM70_NV2_MMA_8N8K4(c, a.x, a.y, b.x, b.y);
+      if (do_gate) {
+        const uint2 bg = *reinterpret_cast<const uint2*>(smem.st.sWg[stage] + r * kKPad + wk_k0 + kk);
+        SM70_NV2_MMA_8N8K4(cg, a.x, a.y, bg.x, bg.y);
+      }
+    }
+
+    if (kt + 1 < kNumKT) {
+      *reinterpret_cast<uint4*>(smem.st.sX[nstage] + x_r0 * kKPad + x_c_u4 * 8) = rX0;
+      *reinterpret_cast<uint4*>(smem.st.sX[nstage] + (x_r0 + 16) * kKPad + x_c_u4 * 8) = rX1;
+      if (tid < 128) {
+        *reinterpret_cast<uint4*>(smem.st.sW[nstage] + w_r * kKPad + w_c_u4 * 8) = rW;
+        if (do_gate) {
+          *reinterpret_cast<uint4*>(smem.st.sWg[nstage] + w_r * kKPad + w_c_u4 * 8) = rWg;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  // Sum 4 quadpairs within each warp
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    c[i] += __shfl_xor_sync(0xffffffffu, c[i], 4);
+    c[i] += __shfl_xor_sync(0xffffffffu, c[i], 8);
+  }
+  if (do_gate) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      cg[i] += __shfl_xor_sync(0xffffffffu, cg[i], 4);
+      cg[i] += __shfl_xor_sync(0xffffffffu, cg[i], 8);
+    }
+  }
+  __syncthreads();
+
+  if (qp == 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int lrow = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+      const int lcol = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+      smem.rd.sRed[wk][(wm * 8 + lrow) * 8 + lcol] = c[i];
+      if (do_gate) {
+        smem.rd.sRedG[wk][(wm * 8 + lrow) * 8 + lcol] = cg[i];
+      }
+    }
+  }
+  __syncthreads();
+
+  // 256 threads reduce [32, 8] across 2 K-warps (exact 1 elem/thread!)
+  {
+    const int m_loc = tid >> 3;
+    const int col = tid & 7;
+    if (m_loc < m_cnt) {
+      s_row[m_loc][col] = __float2half_rn(smem.rd.sRed[0][tid] + smem.rd.sRed[1][tid]);
+      if (do_gate) {
+        s_row_g[m_loc][col] = __float2half_rn(smem.rd.sRedG[0][tid] + smem.rd.sRedG[1][tid]);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Lamport Push-AR for all m_cnt rows (<= 32 threads!)
+  if (tid < m_cnt) {
+    const int m = m0 + tid;
+    uint4 v = clear_pos_zero_u4(*reinterpret_cast<const uint4*>(&s_row[tid][0]));
+    const uint32_t offset = (uint32_t)m * (uint32_t)stride_u4 + (uint32_t)c_u4;
+#pragma unroll
+    for (int p = 0; p < kNumGPU; ++p) st_vol_u4(push_p[p] + offset, v);
+
+    uint4 v0, v1, v2, v3;
+    while (true) {
+      v0 = ld_vol_u4(poll_p[0] + offset);
+      v1 = ld_vol_u4(poll_p[1] + offset);
+      v2 = ld_vol_u4(poll_p[2] + offset);
+      v3 = ld_vol_u4(poll_p[3] + offset);
+      if (!has_pos_zero_u4(v0) && !has_pos_zero_u4(v1) &&
+          !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) break;
+    }
+    st_vol_u4(poll_p[0] + offset, z4);
+    st_vol_u4(poll_p[1] + offset, z4);
+    st_vol_u4(poll_p[2] + offset, z4);
+    st_vol_u4(poll_p[3] + offset, z4);
+
+    const __half2* ha = reinterpret_cast<const __half2*>(&v0);
+    const __half2* hb = reinterpret_cast<const __half2*>(&v1);
+    const __half2* hc = reinterpret_cast<const __half2*>(&v2);
+    const __half2* hd = reinterpret_cast<const __half2*>(&v3);
+    uint4 out_v;
+    __half2* ho = reinterpret_cast<__half2*>(&out_v);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 fa = __half22float2(ha[j]);
+      float2 fb = __half22float2(hb[j]);
+      float2 fc = __half22float2(hc[j]);
+      float2 fd = __half22float2(hd[j]);
+      float x0 = (fa.x + fb.x + fc.x + fd.x) * 0.25f;
+      float x1 = (fa.y + fb.y + fc.y + fd.y) * 0.25f;
+      ho[j] = __floats2half2_rn(x0 / (1.0f + __expf(-x0)), x1 / (1.0f + __expf(-x1)));
+    }
+    reinterpret_cast<uint4*>(out_down_silu + (size_t)m * D)[c_u4] = out_v;
+
+    if (do_gate) {
+      uint4 vg = clear_pos_zero_u4(*reinterpret_cast<const uint4*>(&s_row_g[tid][0]));
+      const uint32_t goff = (uint32_t)m * (uint32_t)stride_u4 + (uint32_t)kDU4;
+#pragma unroll
+      for (int p = 0; p < kNumGPU; ++p) st_vol_u4(push_p[p] + goff, vg);
+      while (true) {
+        v0 = ld_vol_u4(poll_p[0] + goff);
+        v1 = ld_vol_u4(poll_p[1] + goff);
+        v2 = ld_vol_u4(poll_p[2] + goff);
+        v3 = ld_vol_u4(poll_p[3] + goff);
+        if (!has_pos_zero_u4(v0) && !has_pos_zero_u4(v1) &&
+            !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) break;
+      }
+      st_vol_u4(poll_p[0] + goff, z4);
+      st_vol_u4(poll_p[1] + goff, z4);
+      st_vol_u4(poll_p[2] + goff, z4);
+      st_vol_u4(poll_p[3] + goff, z4);
+
+      const int j = rank >> 1;
+      float2 fa = __half22float2(reinterpret_cast<const __half2*>(&v0)[j]);
+      float2 fb = __half22float2(reinterpret_cast<const __half2*>(&v1)[j]);
+      float2 fc = __half22float2(reinterpret_cast<const __half2*>(&v2)[j]);
+      float2 fd = __half22float2(reinterpret_cast<const __half2*>(&v3)[j]);
+      float gsum = ((rank & 1) == 0) ? (fa.x + fb.x + fc.x + fd.x)
+                                     : (fa.y + fb.y + fc.y + fd.y);
+      out_gate_r[m] = 2.0f / (1.0f + __expf(-(gsum * 0.25f)));
+    }
+  }
+
+  if (tid == 0) {
+    d_epoch[bid] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
+// ============================================================================
+// Lever #3B: Fused M=9..64 HMMA Branch-HC Up+SigMul + Lamport Push-AR
+//   64 CTAs = 64 x 32-col tiles (= 2048 H exact!).
+//   256 threads = 8 M-warps (8 rows each -> ALL M<=64 rows, ZERO K-reduction!).
+//   42.0 KB SMEM -> 2 CTAs/SM (16 warps/SM)! Exact 1 uint4/thread NV2 push at M=64!
+// ============================================================================
+__global__ void __launch_bounds__(256, 2)
+nv2_branch_hc_up_mul_hmma_m64_push_ar_kernel(
+    const __half* __restrict__ down_silu,  // [M, 256]
+    const __half* __restrict__ w_up_r,     // [2048, 256]
+    const __half* __restrict__ x_norm_r,   // [M, 2048]
+    __half* __restrict__ out_mixed,        // [M, 2048]
+    PushPtrs ptrs,
+    uint32_t* __restrict__ d_epoch,
+    int rank,
+    int M) {
+  constexpr int H = 2048;
+  constexpr int D = 256;
+  constexpr int kHU4 = 256;
+  constexpr int kKTile = 64;
+  constexpr int kKPad = 72;
+  constexpr int kXPad = 264;
+
+  const int b = static_cast<int>(blockIdx.x);
+  const int tid = threadIdx.x;        // 0..255
+  const int warp = tid >> 5;          // 0..7 (8 M-warps -> 64 rows!)
+  const int lane = tid & 31;          // 0..31
+  const int qp = (lane >> 2) & 3;     // 0..3 -> 32 output cols!
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const uint32_t epoch = d_epoch[b];
+  const size_t epoch_off = (size_t)epoch * kNumGPU * kPushRankBytes;
+
+  uint4* push_p[kNumGPU];
+  uint4* poll_p[kNumGPU];
+#pragma unroll
+  for (int p = 0; p < kNumGPU; ++p) {
+    push_p[p] = reinterpret_cast<uint4*>(ptrs.data[p] + epoch_off + (size_t)rank * kPushRankBytes);
+    poll_p[p] = reinterpret_cast<uint4*>(ptrs.data[rank] + epoch_off + (size_t)p * kPushRankBytes);
+  }
+
+  union SmemUpM64 {
+    __half sX[64 * kXPad];            // 33,792 B: full [M<=64, 256] loaded ONCE
+    __half sOut[64][32];              //  4,096 B: staged output for coalesced uint4 push
+  };
+  __shared__ SmemUpM64 sx;
+  __shared__ __half sW[2][32 * kKPad]; // 9,216 B: double-buffered [32, 64] weight tile
+
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  const uint4* down_u4 = reinterpret_cast<const uint4*>(down_silu);
+  // Load [M<=64, 256] = 2048 uint4s -> 8 uint4s/thread across 256 threads
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int idx = tid + it * 256;
+    const int m = idx >> 5;           // 0..63
+    const int c_u4 = idx & 31;        // 0..31
+    *reinterpret_cast<uint4*>(sx.sX + m * kXPad + c_u4 * 8) =
+        (m < M) ? __ldg(down_u4 + m * 32 + c_u4) : z4;
+  }
+
+  // Load W tile 0: [32, 64] = 256 uint4s -> EXACTLY 1 uint4/thread!
+  const int w_row = tid >> 3;         // 0..31
+  const int w_col_u4 = tid & 7;       // 0..7
+  const int row_base = b * 32;
+  const uint4* w_ptr = reinterpret_cast<const uint4*>(
+      w_up_r + (size_t)(row_base + w_row) * D) + w_col_u4;
+  *reinterpret_cast<uint4*>(sW[0] + w_row * kKPad + w_col_u4 * 8) = __ldcs(w_ptr);
+  __syncthreads();
+
+  float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const bool warp_active = (warp * 8 < M);
+  const int w_srow = qp * 8 + r;
+  const __half* ax_row = sx.sX + (warp * 8 + r) * kXPad;
+
+#pragma unroll
+  for (int kt = 0; kt < 4; ++kt) {
+    const int st = kt & 1;
+    const int nst = st ^ 1;
+    uint4 rw;
+    if (kt < 3) {
+      rw = __ldcs(w_ptr + (kt + 1) * 8);
+    }
+
+    if (warp_active) {
+      const __half* ax = ax_row + kt * kKTile;
+      const __half* bx = sW[st] + w_srow * kKPad;
+#pragma unroll
+      for (int kk = 0; kk < 64; kk += 8) {
+        const uint4 a01 = *reinterpret_cast<const uint4*>(ax + kk);
+        const uint4 b01 = *reinterpret_cast<const uint4*>(bx + kk);
+        SM70_NV2_MMA_8N8K4(c, a01.x, a01.y, b01.x, b01.y);
+        SM70_NV2_MMA_8N8K4(c, a01.z, a01.w, b01.z, b01.w);
+      }
+    }
+
+    if (kt < 3) {
+      *reinterpret_cast<uint4*>(sW[nst] + w_row * kKPad + w_col_u4 * 8) = rw;
+      __syncthreads();
+    }
+  }
+
+  // Ensure all warps finished reading sx.sX before aliasing write to sx.sOut!
+  __syncthreads();
+
+  if (warp_active) {
+    const int hi16 = (lane >> 4) & 1;
+    const int lr0 = (lane & 1) + (hi16 ? 4 : 0);
+    const int lr1 = lr0 + 2;
+    const int c0 = qp * 8 + (((lane >> 1) & 1) << 1);
+    const int m0 = warp * 8 + lr0;
+    const int m1 = warp * 8 + lr1;
+    if (m0 < M) {
+      const __half* xp0 = x_norm_r + (size_t)m0 * H + row_base;
+      float2 x01 = __half22float2(__ldg(reinterpret_cast<const __half2*>(xp0 + c0)));
+      float2 x45 = __half22float2(__ldg(reinterpret_cast<const __half2*>(xp0 + c0 + 4)));
+      *reinterpret_cast<__half2*>(&sx.sOut[m0][c0]) = __floats2half2_rn(
+          (1.0f / (1.0f + __expf(-c[0]))) * x01.x * 0.25f,
+          (1.0f / (1.0f + __expf(-c[1]))) * x01.y * 0.25f);
+      *reinterpret_cast<__half2*>(&sx.sOut[m0][c0 + 4]) = __floats2half2_rn(
+          (1.0f / (1.0f + __expf(-c[4]))) * x45.x * 0.25f,
+          (1.0f / (1.0f + __expf(-c[5]))) * x45.y * 0.25f);
+    }
+    if (m1 < M) {
+      const __half* xp1 = x_norm_r + (size_t)m1 * H + row_base;
+      float2 x23 = __half22float2(__ldg(reinterpret_cast<const __half2*>(xp1 + c0)));
+      float2 x67 = __half22float2(__ldg(reinterpret_cast<const __half2*>(xp1 + c0 + 4)));
+      *reinterpret_cast<__half2*>(&sx.sOut[m1][c0]) = __floats2half2_rn(
+          (1.0f / (1.0f + __expf(-c[2]))) * x23.x * 0.25f,
+          (1.0f / (1.0f + __expf(-c[3]))) * x23.y * 0.25f);
+      *reinterpret_cast<__half2*>(&sx.sOut[m1][c0 + 4]) = __floats2half2_rn(
+          (1.0f / (1.0f + __expf(-c[6]))) * x67.x * 0.25f,
+          (1.0f / (1.0f + __expf(-c[7]))) * x67.y * 0.25f);
+    }
+  }
+  __syncthreads();
+
+  // Exact 1 uint4/thread Lamport Push-AR for M=64 (M * 4 <= 256)!
+  if (tid < M * 4) {
+    const int m = tid >> 2;
+    const int g = tid & 3;
+    uint4 v = clear_pos_zero_u4(*reinterpret_cast<const uint4*>(&sx.sOut[m][g * 8]));
+    const uint32_t offset = (uint32_t)m * kHU4 + (uint32_t)(b * 4 + g);
+#pragma unroll
+    for (int p = 0; p < kNumGPU; ++p) st_vol_u4(push_p[p] + offset, v);
+
+    uint4 v0, v1, v2, v3;
+    while (true) {
+      v0 = ld_vol_u4(poll_p[0] + offset);
+      v1 = ld_vol_u4(poll_p[1] + offset);
+      v2 = ld_vol_u4(poll_p[2] + offset);
+      v3 = ld_vol_u4(poll_p[3] + offset);
+      if (!has_pos_zero_u4(v0) && !has_pos_zero_u4(v1) &&
+          !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) break;
+    }
+    st_vol_u4(poll_p[0] + offset, z4);
+    st_vol_u4(poll_p[1] + offset, z4);
+    st_vol_u4(poll_p[2] + offset, z4);
+    st_vol_u4(poll_p[3] + offset, z4);
+    reinterpret_cast<uint4*>(out_mixed)[offset] = add_4_f16_u4_fp32(v0, v1, v2, v3);
+  }
+
+  if (tid == 0) {
+    d_epoch[b] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
 template <int H>
 __global__ void __launch_bounds__(H / 8, 2)
 nv2_branch_hc_sig_mul_push_ar_kernel(
@@ -2154,7 +2582,7 @@ std::vector<std::vector<int64_t>> init_local_and_get_handles(int rank, int devic
   g_ctx.rank = rank;
   g_ctx.world_size = kNumGPU;
 
-  const size_t pull_data_bytes = kPullSlots * kPullSlotBytes;
+  const size_t pull_data_bytes = kTotalPullDataSlots * kPullSlotBytes;
   const size_t pull_flag_bytes = kNumGPU * sizeof(uint32_t);
   const size_t push_data_bytes = kPushEpochs * kNumGPU * kPushRankBytes;
 
@@ -2437,7 +2865,12 @@ void nv2_branch_hc_down_gate_gemv_push_ar_f16(
   if (H == 2560 && D == 320) {
     dispatch_down_gate_gemv<2560, 320>(M, xp, wp, op, gate_ptr, ptrs, stride_u4, stream);
   } else if (H == 2048 && D == 256) {
-    dispatch_down_gate_gemv<2048, 256>(M, xp, wp, op, gate_ptr, ptrs, stride_u4, stream);
+    if (M > 8 && M <= 64) {
+      nv2_branch_hc_down_gate_hmma_m64_push_ar_kernel<<<kPushCTAs, 256, 0, stream>>>(
+          xp, wp, op, gate_ptr, ptrs, g_ctx.d_push_epoch, g_ctx.rank, M, stride_u4);
+    } else {
+      dispatch_down_gate_gemv<2048, 256>(M, xp, wp, op, gate_ptr, ptrs, stride_u4, stream);
+    }
   } else {
     TORCH_CHECK(false, "nv2_branch_hc_down_gate_gemv_push_ar_f16 unsupported (H,D)=(", H, ",", D, ")");
   }
@@ -2528,7 +2961,12 @@ void nv2_branch_hc_up_mul_push_ar_gemv_f16(
   if (H == 2560 && D == 320) {
     dispatch_up_mul_gemv<2560, 320>(M, dp, wp, xp, op, ptrs, stream);
   } else if (H == 2048 && D == 256) {
-    dispatch_up_mul_gemv<2048, 256>(M, dp, wp, xp, op, ptrs, stream);
+    if (M > 8 && M <= 64) {
+      nv2_branch_hc_up_mul_hmma_m64_push_ar_kernel<<<kPushCTAs, 256, 0, stream>>>(
+          dp, wp, xp, op, ptrs, g_ctx.d_push_epoch, g_ctx.rank, M);
+    } else {
+      dispatch_up_mul_gemv<2048, 256>(M, dp, wp, xp, op, ptrs, stream);
+    }
   } else {
     TORCH_CHECK(false, "nv2_branch_hc_up_mul_push_ar_gemv_f16 unsupported (H,D)=(", H, ",", D, ")");
   }
@@ -3456,10 +3894,11 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
     uint32_t* __restrict__ d_step,
     int rank,
     uint32_t M_local,
-    uint32_t h_u4) {
+    uint32_t h_u4,
+    int zc_data_slot) {
   const uint32_t step = d_step[blockIdx.x];
-  const uint32_t slot = step % kPullSlots;
-  const size_t slot_off = (size_t)slot * kPullSlotBytes;
+  const uint32_t data_slot = (zc_data_slot >= 0) ? (uint32_t)zc_data_slot : (step % kPullSlots);
+  const size_t slot_off = (size_t)data_slot * kPullSlotBytes;
   const uint32_t shard_u4 = M_local * h_u4;
 
   const uint4* up_u4 = reinterpret_cast<const uint4*>(up);
@@ -3468,7 +3907,8 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
   const uint4* w1_u4 = w0_u4 + 4u * h_u4;
   const uint4* w2_u4 = w0_u4 + 8u * h_u4;
   const uint4* w3_u4 = w0_u4 + 12u * h_u4;
-  uint4* dst = reinterpret_cast<uint4*>(out);
+  uint4* dst = (out != nullptr) ? reinterpret_cast<uint4*>(out)
+                                : reinterpret_cast<uint4*>(ptrs.data[rank] + slot_off);
   uint4* dst_self = dst + (size_t)rank * shard_u4;
 
   const int p1 = (rank + 1) & 3;
@@ -3556,21 +3996,23 @@ nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel(
 
   grid_p2p_barrier(ptrs, rank, step);
 
-  const uint32_t tid = blockIdx.x * 512u + threadIdx.x;
-  const uint32_t stride = kPullCTAs * 512u;
-  const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p1 * shard_u4;
-  const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p2 * shard_u4;
-  const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p3 * shard_u4;
-  uint4* d1 = dst + (size_t)p1 * shard_u4;
-  uint4* d2 = dst + (size_t)p2 * shard_u4;
-  uint4* d3 = dst + (size_t)p3 * shard_u4;
-  for (uint32_t i = tid; i < shard_u4; i += stride) {
-    const uint4 v1 = s1[i];
-    const uint4 v2 = s2[i];
-    const uint4 v3 = s3[i];
-    d1[i] = v1;
-    d2[i] = v2;
-    d3[i] = v3;
+  if (out != nullptr) {
+    const uint32_t tid = blockIdx.x * 512u + threadIdx.x;
+    const uint32_t stride = kPullCTAs * 512u;
+    const uint4* s1 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p1 * shard_u4;
+    const uint4* s2 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p2 * shard_u4;
+    const uint4* s3 = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot_off) + (size_t)p3 * shard_u4;
+    uint4* d1 = dst + (size_t)p1 * shard_u4;
+    uint4* d2 = dst + (size_t)p2 * shard_u4;
+    uint4* d3 = dst + (size_t)p3 * shard_u4;
+    for (uint32_t i = tid; i < shard_u4; i += stride) {
+      const uint4 v1 = s1[i];
+      const uint4 v2 = s2[i];
+      const uint4 v3 = s3[i];
+      d1[i] = v1;
+      d2[i] = v2;
+      d3[i] = v3;
+    }
   }
 
   if (threadIdx.x == 0) {
@@ -3751,6 +4193,13 @@ void hc_combine_norm_large_m_f16(
   }
 }
 
+
+// ============================================================================
+// Lever #2: Fused SP-HC Prefill hc_up([M_local, 256] @ [8192, 256]^T) +
+//           sig_mul_mean(4 branches) + NV2 Push-AG + inject gate_dot4!
+//   Eliminates 5.30 GB/chunk of transient `_up` HBM R/W across 79 HC blocks!
+//   64 CTAs x 512 threads (16 warps = 2 M-warps x 8 H-warps), 78.8 KB SMEM.
+// ============================================================================
 void nv2_hc_sig_mul_mean_push_ag_gate_f16(
     torch::Tensor up,
     torch::Tensor x,
@@ -3771,7 +4220,48 @@ void nv2_hc_sig_mul_mean_push_ag_gate_f16(
       reinterpret_cast<const __half*>(inject_weight.data_ptr()),
       reinterpret_cast<__half*>(out.data_ptr()),
       reinterpret_cast<__half*>(gate_out.data_ptr()),
-      make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M_local, 256u);
+      make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M_local, 256u, -1);
+}
+
+torch::Tensor nv2_hc_sig_mul_mean_push_ag_gate_zc_f16(
+    torch::Tensor up,
+    torch::Tensor x,
+    torch::Tensor inject_weight,
+    torch::Tensor gate_out) {
+  TORCH_CHECK(g_ctx.initialized, "NV2 P2P not initialized");
+  const uint32_t M_local = static_cast<uint32_t>(up.size(0));
+  TORCH_CHECK(up.size(1) == 4 * 2048 && x.sizes() == up.sizes());
+  TORCH_CHECK(inject_weight.size(0) == 4 && inject_weight.size(1) == 4 * 2048);
+  TORCH_CHECK(gate_out.size(0) == static_cast<int64_t>(M_local) && gate_out.size(1) == 4);
+  auto opts = up.options();
+  if (M_local == 0) return torch::empty({0, 2048}, opts);
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(stream, &status);
+  const size_t total_bytes = static_cast<size_t>(M_local) * 4ull * 2048ull * 2ull;
+  if (status == cudaStreamCaptureStatusNone && total_bytes <= kPullSlotBytes) {
+    const int zc_slot = kPullSlots + static_cast<int>(g_ctx.zc_toggle++ & 1ull);
+    const size_t slot_off = static_cast<size_t>(zc_slot) * kPullSlotBytes;
+    nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
+        reinterpret_cast<const __half*>(up.data_ptr()),
+        reinterpret_cast<const __half*>(x.data_ptr()),
+        reinterpret_cast<const __half*>(inject_weight.data_ptr()),
+        nullptr,
+        reinterpret_cast<__half*>(gate_out.data_ptr()),
+        make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M_local, 256u, zc_slot);
+    void* view_ptr = static_cast<char*>(g_ctx.local_pull_data) + slot_off;
+    return torch::from_blob(
+        view_ptr, {static_cast<int64_t>(M_local) * 4, 2048}, opts);
+  }
+  auto out = torch::empty({static_cast<int64_t>(M_local) * 4, 2048}, opts);
+  nv2_hc_sig_mul_mean_push_ag_gate_f16_kernel<<<kPullCTAs, 512, 0, stream>>>(
+      reinterpret_cast<const __half*>(up.data_ptr()),
+      reinterpret_cast<const __half*>(x.data_ptr()),
+      reinterpret_cast<const __half*>(inject_weight.data_ptr()),
+      reinterpret_cast<__half*>(out.data_ptr()),
+      reinterpret_cast<__half*>(gate_out.data_ptr()),
+      make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M_local, 256u, -1);
+  return out;
 }
 
 void hc_combine_norm_precomputed_gate_f16(
@@ -3884,6 +4374,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nv2_hc_sig_mul_mean_push_ag_f16", &sglang::sm70_nv2_p2p::nv2_hc_sig_mul_mean_push_ag_f16);
   m.def("hc_apply_gate_gemma_rmsnorm_f16", &sglang::sm70_nv2_p2p::hc_apply_gate_gemma_rmsnorm_f16);
   m.def("nv2_hc_sig_mul_mean_push_ag_gate_f16", &sglang::sm70_nv2_p2p::nv2_hc_sig_mul_mean_push_ag_gate_f16, "NV2 HC sig_mul_mean push-AG fused with gate_dot4");
+  m.def("nv2_hc_sig_mul_mean_push_ag_gate_zc_f16", &sglang::sm70_nv2_p2p::nv2_hc_sig_mul_mean_push_ag_gate_zc_f16, "Zero-copy ring-view NV2 HC sig_mul_mean push-AG fused with gate_dot4");
   m.def("hc_combine_norm_precomputed_gate_f16", &sglang::sm70_nv2_p2p::hc_combine_norm_precomputed_gate_f16, "HC 4-branch single-read-y combine+norm with precomputed gate");
   m.def("hc_combine_norm_large_m_f16", &sglang::sm70_nv2_p2p::hc_combine_norm_large_m_f16);
 }

@@ -548,13 +548,45 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return False
         n_g, k = wg.shape
         n_s = ws.shape[0]
-        fused = torch.empty((n_g + n_s, k), dtype=torch.float16, device=wg.device)
-        fused[:n_g].copy_(wg.data)
-        fused[n_g:].copy_(ws.data)
-        # Share storage so zero extra VRAM is used and fallback paths stay valid.
-        wg.data = fused[:n_g]
-        ws.data = fused[n_g:]
-        self._sm70_fused_rs_w = fused
+        wgate = (
+            getattr(self.shared_expert_gate, "weight", None)
+            if (
+                self.shared_expert_gate is not None
+                and getattr(self.shared_expert_gate, "bias", None) is None
+            )
+            else None
+        )
+        can_fuse_gate = (
+            wgate is not None
+            and wgate.is_cuda
+            and wgate.dtype == torch.float16
+            and wgate.ndim == 2
+            and wgate.shape == (1, k)
+            and hasattr(ext, "topk8_e256_softmax_silu_mul_gate")
+        )
+        if can_fuse_gate:
+            fused = torch.zeros(
+                (n_g + n_s + 8, k), dtype=torch.float16, device=wg.device
+            )
+            fused[:n_g].copy_(wg.data)
+            fused[n_g : n_g + n_s].copy_(ws.data)
+            fused[n_g + n_s : n_g + n_s + 1].copy_(wgate.data)
+            wg.data = fused[:n_g]
+            ws.data = fused[n_g : n_g + n_s]
+            wgate.data = fused[n_g + n_s : n_g + n_s + 1]
+            self._sm70_fused_rs_w = fused
+            self._sm70_fused_rs_w_nogate = fused[: n_g + n_s]
+            self._sm70_fused_rs_has_gate = True
+        else:
+            fused = torch.empty((n_g + n_s, k), dtype=torch.float16, device=wg.device)
+            fused[:n_g].copy_(wg.data)
+            fused[n_g:].copy_(ws.data)
+            # Share storage so zero extra VRAM is used and fallback paths stay valid.
+            wg.data = fused[:n_g]
+            ws.data = fused[n_g:]
+            self._sm70_fused_rs_w = fused
+            self._sm70_fused_rs_w_nogate = fused
+            self._sm70_fused_rs_has_gate = False
         self._sm70_fused_rs_inter = n_s // 2
         return True
 
@@ -564,17 +596,35 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         use_reduce_scatter: bool,
     ):
         from sglang.jit_kernel import sm70_dense_gemv as dgemv
-        from sglang.jit_kernel.sm70_fp8_moe import sm70_topk8_e256_softmax_silu_mul
+        from sglang.jit_kernel.sm70_fp8_moe import (
+            sm70_topk8_e256_softmax_silu_mul,
+            sm70_topk8_e256_softmax_silu_mul_gate,
+        )
         from sglang.jit_kernel.sm70_qwen_fusions import gate, gate_supported
 
-        fused_w = self._sm70_fused_rs_w
-        if dgemv.supported(hidden_states, fused_w):
-            fused_out = dgemv.linear(hidden_states, fused_w)
+        _precomputed_shared_gate = None
+        if (
+            hidden_states.shape[0] >= 32
+            and getattr(self, "_sm70_fused_rs_has_gate", False)
+        ):
+            fused_out = F.linear(hidden_states, self._sm70_fused_rs_w)
+            (
+                topk_weights,
+                topk_ids,
+                shared_inter,
+                _precomputed_shared_gate,
+            ) = sm70_topk8_e256_softmax_silu_mul_gate(
+                fused_out, self._sm70_fused_rs_inter
+            )
         else:
-            fused_out = F.linear(hidden_states, fused_w)
-        topk_weights, topk_ids, shared_inter = sm70_topk8_e256_softmax_silu_mul(
-            fused_out, self._sm70_fused_rs_inter
-        )
+            fused_w = getattr(self, "_sm70_fused_rs_w_nogate", self._sm70_fused_rs_w)
+            if dgemv.supported(hidden_states, fused_w):
+                fused_out = dgemv.linear(hidden_states, fused_w)
+            else:
+                fused_out = F.linear(hidden_states, fused_w)
+            topk_weights, topk_ids, shared_inter = sm70_topk8_e256_softmax_silu_mul(
+                fused_out, self._sm70_fused_rs_inter
+            )
         from sglang.jit_kernel.sm70_fp8_moe import (
             sm70_shared_down_gate_add_inplace,
             sm70_shared_gate_add_inplace,
@@ -616,11 +666,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output, _ = self.shared_expert.down_proj(
                 shared_inter, skip_all_reduce=False
             )
-        _pending_shared_gate = None
+        _pending_shared_gate = _precomputed_shared_gate
         if _can_moe_rs:
             from sglang.jit_kernel import sm70_nv2_p2p as _nv2
 
-            if self.shared_expert_gate is not None:
+            if self.shared_expert_gate is not None and _pending_shared_gate is None:
                 if gate_supported(
                     hidden_states,
                     self.shared_expert_gate.weight,
@@ -637,6 +687,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             _nv2.set_pending_moe_rs(shared_output, _pending_shared_gate)
             _did_set_moe_rs = True
         elif _use_fused_down_gate_add:
+            pass
+        elif _pending_shared_gate is not None:
             pass
         elif (
             self.shared_expert_gate is not None
@@ -666,6 +718,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 self.shared_expert.down_proj.weight,
                 hidden_states,
                 self.shared_expert_gate.weight,
+                _precomputed_shared_gate,
             ):
                 return final_hidden_states, None, False
             shared_output, _ = self.shared_expert.down_proj(
@@ -709,7 +762,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output = None
             topk_output = self.topk.empty_topk_output(hidden_states.device)
             final_hidden_states = self.experts(hidden_states, topk_output)
-        elif hidden_states.shape[0] <= 512 and self._maybe_init_sm70_fused_router_shared(hidden_states):
+        elif (hidden_states.shape[0] <= 512 or os.environ.get("SGLANG_SM70_FUSE_ROUTER_SHARED_PREFILL", "1") != "0") and self._maybe_init_sm70_fused_router_shared(hidden_states):
             final_hidden_states, shared_output, _did_set_moe_rs = (
                 self._forward_sm70_fused_router_shared(hidden_states, use_reduce_scatter)
             )
