@@ -2127,9 +2127,6 @@ class Qwen4ExpAttentionDecoderLayer(
             or self.indexer.token_topk != 2048
             or sparse_backend is None
             or getattr(sparse_backend, "page_size", None) != 16
-            or os.environ.get("SGLANG_SM70_QSA_GROUPED_PREFILL", "0") != "1"
-            or os.environ.get("SGLANG_SM70_QSA_HMMA", "1") == "0"
-            or os.environ.get("SGLANG_SM70_QSA_G12", "1") == "0"
             or torch.cuda.get_device_capability(hidden_states.device) != (7, 0)
         ):
             return False
@@ -2149,6 +2146,12 @@ class Qwen4ExpAttentionDecoderLayer(
                 and tuple(k_buf.shape[1:]) == (1, 256)
                 and os.environ.get("SGLANG_SM70_QSA_COMBINE", "1") == "1"
             )
+        if (
+            os.environ.get("SGLANG_SM70_QSA_GROUPED_PREFILL", "0") != "1"
+            or os.environ.get("SGLANG_SM70_QSA_HMMA", "1") == "0"
+            or os.environ.get("SGLANG_SM70_QSA_G12", "1") == "0"
+        ):
+            return False
         ext_lens = forward_batch.extend_seq_lens_cpu
         seq_lens = forward_batch.seq_lens_cpu
         if (

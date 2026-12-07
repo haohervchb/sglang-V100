@@ -942,7 +942,10 @@ class QSAIndexer(MultiPlatformOp):
                 verify_group_size=verify_group_size,
                 return_block_indices=(
                     return_block_indices
-                    and indexer_metadata.decode_logical_positions is None
+                    and (
+                        indexer_metadata.decode_logical_positions is None
+                        or indexer_metadata.is_cuda_graph
+                    )
                 ),
             )
 
