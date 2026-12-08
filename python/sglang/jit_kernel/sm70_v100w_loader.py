@@ -293,7 +293,7 @@ def save_v100w_pack(model: nn.Module, model_config: Any) -> bool:
         skip_param_names.add("lm_head.weight")
 
     for mname, mod in model.named_modules():
-        if getattr(mod, "_sm70_branch_sharded", False):
+        if getattr(mod, "_sm70_branch_sharded", False) and not getattr(mod, "_sm70_branch_hc_keep_full", False):
             branch_hc_modules.append(mname)
             # Skip empty placeholder weights on branch-sharded GatedResidual
             skip_param_names.add(f"{mname}.input_mix_weight_down.weight" if mname else "input_mix_weight_down.weight")
@@ -828,6 +828,18 @@ def try_load_v100w_pack(
         from sglang.jit_kernel import sm70_nv2_p2p as _nv2
         from sglang.srt.distributed.parallel_state import get_tp_group
         _nv2.register_branch_weight_arena(branch_blocks, get_tp_group())
+
+    # Slice branch-HC views for keep-full eligible modules (e.g. MTP) even when
+    # loaded from an existing .v100w cache that stored full HC weights.
+    for _, mod in model.named_modules():
+        if (
+            getattr(mod, "_sm70_branch_hc_eligible", False)
+            and getattr(mod, "_sm70_branch_hc_keep_full", False)
+            and not getattr(mod, "_sm70_branch_sharded", False)
+        ):
+            post_fn = getattr(mod, "_sm70_branch_hc_post_load", None)
+            if post_fn is not None:
+                post_fn()
 
     for mname in manifest.get("w8a16_modules", []):
         mod = mod_map[mname]

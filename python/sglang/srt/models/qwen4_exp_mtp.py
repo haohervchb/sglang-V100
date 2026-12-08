@@ -146,16 +146,33 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self._init_pre_fc_norms(config)
         return self._fuse_residual_linear_shared
 
+    def _sm70_fp16_linear(self, x: torch.Tensor, linear_mod: nn.Linear) -> torch.Tensor:
+        if linear_mod.bias is None and x.is_cuda and x.dtype == torch.float16:
+            dgemv = getattr(self, "_cached_sm70_dgemv", None)
+            if dgemv is None:
+                from sglang.jit_kernel import sm70_dense_gemv as dgemv
+
+                self._cached_sm70_dgemv = dgemv
+            x_2d = x.reshape(-1, x.shape[-1])
+            if not x_2d.is_contiguous():
+                x_2d = x_2d.contiguous()
+            if dgemv.supported(x_2d, linear_mod.weight):
+                out_2d = dgemv.linear(x_2d, linear_mod.weight)
+                return out_2d.view(*x.shape[:-1], linear_mod.weight.shape[0])
+        return linear_mod(x)
+
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        input_embeds = self._sm70_fp16_linear(
+            self.pre_fc_norm_embedding(input_embeds), self.fc_embedding
+        )
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
         decoder_view = hidden_states.view(
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
-        encoder_inputs = self.fc_hidden(decoder_view)
+        encoder_inputs = self._sm70_fp16_linear(decoder_view, self.fc_hidden)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
 
     def _fuse_standard(

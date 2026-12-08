@@ -932,6 +932,17 @@ class QSAIndexer(MultiPlatformOp):
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
+            use_direct_blocks = bool(
+                return_block_indices
+                and self.compress_ratio == 4
+                and self.block_topk == 512
+                and self.token_topk == 2048
+                and q.is_cuda
+                and (
+                    indexer_metadata.decode_logical_positions is None
+                    or indexer_metadata.is_cuda_graph
+                )
+            )
             seqlens_i32 = indexer_metadata.get_seqlens_int32()
             if select_row_indices is not None:
                 q = q.index_select(0, select_row_indices)
@@ -939,10 +950,11 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_lengths = compressed_lengths.index_select(
                     0, select_row_indices
                 )
-                logical_positions = logical_positions.index_select(
-                    0, select_row_indices
-                )
-                seqlens_i32 = seqlens_i32.index_select(0, select_row_indices)
+                if not use_direct_blocks:
+                    logical_positions = logical_positions.index_select(
+                        0, select_row_indices
+                    )
+                    seqlens_i32 = seqlens_i32.index_select(0, select_row_indices)
             verify_group_size = 1
             if is_target_verify and select_row_indices is None:
                 spec_info = getattr(forward_batch, "spec_info", None)
@@ -958,13 +970,7 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 seqlens_i32,
                 verify_group_size=verify_group_size,
-                return_block_indices=(
-                    return_block_indices
-                    and (
-                        indexer_metadata.decode_logical_positions is None
-                        or indexer_metadata.is_cuda_graph
-                    )
-                ),
+                return_block_indices=use_direct_blocks,
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (

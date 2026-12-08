@@ -794,8 +794,9 @@ class DefaultModelLoader(BaseModelLoader):
                 if branch_hc_post is not None:
                     with device_loading_context(module, target_device):
                         if branch_hc_post():
-                            _freed_sm70_weights = True
-                            _sm70_branch_blocks.append(module)
+                            if not getattr(module, "_sm70_branch_hc_keep_full", False):
+                                _freed_sm70_weights = True
+                                _sm70_branch_blocks.append(module)
                 post_load = getattr(module, "_sm70_w8a16_post_load", None)
                 if post_load is not None:
                     with device_loading_context(module, target_device):

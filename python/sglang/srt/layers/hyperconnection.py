@@ -291,9 +291,11 @@ class GatedResidual(HyperConnectionBase):
         self._branch_w_up_r = nn.Parameter(w_up_r, requires_grad=False)
         self.register_buffer("_branch_gamma_r", gamma_r)
 
-        # Free full replicated FP16 weights across post-PLE HC blocks
-        w_down.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
-        w_up.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
+        # Free full replicated FP16 weights across post-PLE HC blocks unless
+        # full weights are retained for non-SP fallback (e.g. MTP prefill M > 512).
+        if not getattr(self, "_sm70_branch_hc_keep_full", False):
+            w_down.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
+            w_up.weight.data = torch.empty(0, device="cpu", dtype=torch.float16)
         self._sm70_branch_sharded = True
         return True
 
@@ -410,7 +412,7 @@ class GatedResidual(HyperConnectionBase):
             ).flatten(-2)
         gate_partials = None
         _hc_weight_slot = -1
-        if self._sm70_branch_sharded:
+        if self._sm70_branch_sharded and not getattr(self, "_sm70_branch_hc_keep_full", False):
             from sglang.jit_kernel import sm70_nv2_p2p as nv2
 
             w_down_w, w_up_w, _hc_weight_slot = nv2.acquire_hc_weights(

@@ -525,6 +525,49 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         )
                         _sm70_gdn.mark_pending_verify_norm_done()
                         return core_attn_out
+                if _sm70_gdn.can_verify_conv_mw(
+                    mixed_qkv,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    intermediate_conv_window_cache,
+                    layer.activation,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    ssm_states,
+                    cache_indices,
+                    intermediate_state_cache,
+                    intermediate_state_indices,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    batch_size,
+                    draft_token_num,
+                ):
+                    return _sm70_gdn.verify_conv_mw(
+                        mixed_qkv,
+                        conv_states,
+                        layer.conv_weights,
+                        layer.bias,
+                        intermediate_conv_window_cache,
+                        layer.activation,
+                        a,
+                        b,
+                        layer.A_log,
+                        layer.dt_bias,
+                        ssm_states,
+                        cache_indices,
+                        intermediate_state_cache,
+                        intermediate_state_indices,
+                        scale=layer.head_k_dim**-0.5,
+                        softplus_beta=1.0,
+                        softplus_threshold=20.0,
+                        H=layer.num_k_heads,
+                        HV=layer.num_v_heads,
+                        N=batch_size,
+                        T_step=draft_token_num,
+                    )
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)

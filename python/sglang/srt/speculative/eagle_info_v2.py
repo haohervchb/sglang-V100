@@ -139,13 +139,29 @@ class EagleDraftInputV2Mixin:
             # Pre-claim bonus slot here (like normal decode); resolve subtracts 1.
             r.kv_committed_len += 1
 
-        cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
-        nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens, dtype=torch.int32, device="cpu")
-
-        # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
-        # barrier has chained to the prev forward -> host stalls a full forward.
-        cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-        nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+        # Ring-buffered contiguous pinned host staging avoids 2 synchronous
+        # pageable HtoD stalls right between draft_extend and draft_forward.
+        pin_state = getattr(batch.req_to_token_pool, "_eagle_kv_lens_pin", None)
+        if pin_state is None or pin_state[0].shape[1] < 2 * bs:
+            cap = max(bs, 256)
+            pin_buf = torch.empty(
+                (4, 2 * cap),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=_is_cuda,
+            )
+            pin_state = [pin_buf, 0]
+            batch.req_to_token_pool._eagle_kv_lens_pin = pin_state
+        slot = pin_state[1] & 3
+        pin_state[1] = slot + 1
+        pair_cpu = pin_state[0][slot, : 2 * bs]
+        cur_kv_lens_cpu = pair_cpu[:bs]
+        nxt_kv_lens_cpu = pair_cpu[bs:]
+        cur_kv_lens_cpu.copy_(torch.tensor(cur_kv_lens, dtype=torch.int32))
+        nxt_kv_lens_cpu.copy_(torch.tensor(nxt_kv_lens, dtype=torch.int32))
+        pair_dev = pair_cpu.to(device=batch.device, non_blocking=True)
+        cur_kv_lens_device = pair_dev[:bs]
+        nxt_kv_lens_device = pair_dev[bs:]
         if page_size == 1:
             out_cache_loc = alloc_token_slots(batch.tree_cache, num_needed_tokens)
         else:

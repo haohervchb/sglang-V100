@@ -559,16 +559,6 @@ class MambaAttnBackendBase(AttentionBackend):
         if seq_lens_cpu is None and seq_lens is not None:
             # Zero-sync GPU-only padding mask (avoids FutureMap D2H stream.synchronize!)
             fill_val = self.get_cuda_graph_seq_len_fill_value()
-            is_pad = seq_lens[:bs] == fill_val
-            safe_req = torch.where(
-                is_pad, torch.zeros_like(req_pool_indices[:bs]), req_pool_indices[:bs]
-            )
-            req_pool_indices[:bs].copy_(safe_req)
-            mamba_indices = self.req_to_token_pool.get_mamba_indices(safe_req)
-            mamba_indices = torch.where(
-                is_pad, torch.full_like(mamba_indices, -1), mamba_indices
-            )
-            self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
             if forward_mode.is_decode_or_idle():
                 stride = 1
             elif forward_mode.is_target_verify():
@@ -576,10 +566,43 @@ class MambaAttnBackendBase(AttentionBackend):
             else:
                 raise ValueError(f"Invalid forward mode: {forward_mode=}")
             qsl = self.query_start_loc_list[bs - 1]
-            qsl[0].zero_()
-            torch.cumsum((~is_pad).to(torch.int32), dim=0, out=qsl[1 : bs + 1])
-            if stride > 1:
-                qsl[1 : bs + 1].mul_(stride)
+            req_to_mamba_map = getattr(
+                self.req_to_token_pool, "req_index_to_mamba_index_mapping", None
+            )
+            _used_fused_meta = False
+            if req_to_mamba_map is not None:
+                from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+                _used_fused_meta = _sm70_gdn.mamba_replay_metadata(
+                    seq_lens,
+                    req_pool_indices,
+                    req_to_mamba_map,
+                    self.state_indices_list[bs - 1],
+                    qsl,
+                    fill_val,
+                    bs,
+                    stride,
+                    -1,
+                )
+            if not _used_fused_meta:
+                is_pad = seq_lens[:bs] == fill_val
+                safe_req = torch.where(
+                    is_pad,
+                    torch.zeros_like(req_pool_indices[:bs]),
+                    req_pool_indices[:bs],
+                )
+                req_pool_indices[:bs].copy_(safe_req)
+                mamba_indices = self.req_to_token_pool.get_mamba_indices(safe_req)
+                mamba_indices = torch.where(
+                    is_pad, torch.full_like(mamba_indices, -1), mamba_indices
+                )
+                self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(
+                    mamba_indices
+                )
+                qsl[0].zero_()
+                torch.cumsum((~is_pad).to(torch.int32), dim=0, out=qsl[1 : bs + 1])
+                if stride > 1:
+                    qsl[1 : bs + 1].mul_(stride)
         else:
             if seq_lens_cpu is None:
                 num_padding = 0
@@ -1256,7 +1279,29 @@ class HybridLinearAttnBackend(AttentionBackend):
 
         from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
 
-        if _sm70_gdn.mamba_state_scatter_all(
+        _use_replay = (
+            type(self.linear_attn_backend).__name__ == "GDNAttnBackend"
+            and getattr(
+                self.linear_attn_backend.forward_metadata,
+                "retrieve_parent_token",
+                None,
+            )
+            is None
+            and _sm70_gdn.replay_ssm_enabled()
+            and ssm_states.dtype == torch.float16
+            and ssm_states.ndim == 5
+            and ssm_states.shape[-2:] == (128, 128)
+            and intermediate_state_cache.dtype == torch.float16
+            and intermediate_state_cache.ndim == 6
+            and 1 <= intermediate_state_cache.shape[2] <= 4
+            and intermediate_state_cache.shape[-2:] == (128, 128)
+        )
+        _commit_fn = (
+            _sm70_gdn.mamba_state_replay_commit_all
+            if _use_replay
+            else _sm70_gdn.mamba_state_scatter_all
+        )
+        if _commit_fn(
             ssm_states,
             intermediate_state_cache,
             conv_states,
@@ -1337,7 +1382,29 @@ class HybridLinearAttnBackend(AttentionBackend):
         )
         from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
 
-        if not _sm70_gdn.mamba_state_scatter_all(
+        _use_replay = (
+            type(self.linear_attn_backend).__name__ == "GDNAttnBackend"
+            and getattr(
+                self.linear_attn_backend.forward_metadata,
+                "retrieve_parent_token",
+                None,
+            )
+            is None
+            and _sm70_gdn.replay_ssm_enabled()
+            and mamba_caches.temporal.dtype == torch.float16
+            and mamba_caches.temporal.ndim == 5
+            and mamba_caches.temporal.shape[-2:] == (128, 128)
+            and mamba_caches.intermediate_ssm.dtype == torch.float16
+            and mamba_caches.intermediate_ssm.ndim == 6
+            and 1 <= mamba_caches.intermediate_ssm.shape[2] <= 4
+            and mamba_caches.intermediate_ssm.shape[-2:] == (128, 128)
+        )
+        _commit_fn = (
+            _sm70_gdn.mamba_state_replay_commit_all
+            if _use_replay
+            else _sm70_gdn.mamba_state_scatter_all
+        )
+        if not _commit_fn(
             mamba_caches.temporal,
             mamba_caches.intermediate_ssm,
             mamba_caches.conv[0],

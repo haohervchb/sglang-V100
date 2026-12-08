@@ -133,7 +133,10 @@ for label, fn in [
         assert hasattr(ext, "rmsnorm_gated_strided"), "missing rmsnorm_gated_strided"
         assert hasattr(ext, "qsa_qkv_strided_gemma_rmsnorm"), "missing qsa_qkv_strided_gemma_rmsnorm"
         assert hasattr(ext, "verify_conv_norm_g1"), "missing verify_conv_norm_g1"
+        assert hasattr(ext, "verify_conv_mw"), "missing verify_conv_mw"
         assert hasattr(ext, "mamba_state_scatter_all"), "missing mamba_state_scatter_all"
+        assert hasattr(ext, "mamba_state_replay_commit_all"), "missing mamba_state_replay_commit_all"
+        assert hasattr(ext, "mamba_replay_metadata"), "missing mamba_replay_metadata"
     elif label == "fp8_moe":
         assert hasattr(ext, "topk8_e256_softmax"), "missing topk8_e256_softmax"
         assert hasattr(ext, "topk8_e256_softmax_silu_mul"), "missing topk8_e256_softmax_silu_mul"

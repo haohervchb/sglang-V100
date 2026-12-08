@@ -2033,11 +2033,38 @@ class Qwen4ExpAttentionDecoderLayer(
                 or front_tokens != 0
             ):
                 return None
+            num_tok = hidden_states.shape[0]
+            ext_cpu = getattr(spec_info, "extend_seq_lens_cpu", None)
+            dtn = num_tok // bs
+            uniform_dtn = (
+                num_tok == bs * dtn
+                and (
+                    ext_cpu is None
+                    or (len(ext_cpu) >= bs and all(x == dtn for x in ext_cpu[:bs]))
+                )
+            )
+            if uniform_dtn:
+                cache = getattr(self, "_mtp_prune_base_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._mtp_prune_base_cache = cache
+                key = (bs, dtn, hidden_states.device)
+                base = cache.get(key)
+                if base is None:
+                    base = (
+                        torch.arange(bs, dtype=torch.int64, device=hidden_states.device)
+                        * dtn
+                        - 1
+                    )
+                    cache[key] = base
+                return (base + num_accept[:bs].to(torch.int64)).clamp(
+                    min=0, max=num_tok - 1
+                )
             req_ext_lens_i64 = req_ext_lens[:bs].long()
             block_ends = req_ext_lens_i64.cumsum(0) - 1
             return (
                 block_ends - (req_ext_lens_i64 - num_accept[:bs].long())
-            ).clamp(min=0, max=hidden_states.shape[0] - 1)
+            ).clamp(min=0, max=num_tok - 1)
         return None
 
     def _compute_qsa_topk_indices(
@@ -2083,8 +2110,9 @@ class Qwen4ExpAttentionDecoderLayer(
             # MTP draft prefill seeds sparse selections for its next decode;
             # it needs the indices even when this attention pass is dense.
             indexer_kwargs["skip_prefill_selection"] = True
-        elif (
-            isinstance(self.indexer, QSAIndexer)
+        if (
+            not indexer_kwargs.get("skip_prefill_selection", False)
+            and isinstance(self.indexer, QSAIndexer)
             and self._can_use_direct_qsa_block_indices(
                 hidden_states,
                 forward_batch,
@@ -2094,8 +2122,8 @@ class Qwen4ExpAttentionDecoderLayer(
             )
         ):
             # Feed compressed [rows, 512] block indices directly into SM70
-            # grouped-12 plan_g12_page4_kernel, skipping expand_qsa_block_indices
-            # and the 67 MB [rows, 2051] materialization.
+            # decode/verify/draft_extend or grouped-12 prefill, skipping
+            # expand_qsa_block_indices and [rows, 2051] materialization.
             indexer_kwargs["return_block_indices"] = True
         topk_indices = self.indexer(
             hidden_states,
@@ -2124,11 +2152,16 @@ class Qwen4ExpAttentionDecoderLayer(
     ) -> bool:
         fwd_mode = forward_batch.forward_mode
         is_prefill_mode = fwd_mode.is_extend_without_speculative()
-        is_decode_mode = fwd_mode.is_decode() or getattr(fwd_mode, "is_target_verify", lambda: False)()
+        is_draft_extend = getattr(fwd_mode, "is_draft_extend_v2", lambda: False)()
+        is_decode_mode = (
+            fwd_mode.is_decode()
+            or getattr(fwd_mode, "is_target_verify", lambda: False)()
+            or is_draft_extend
+        )
         if (
             not (is_prefill_mode or is_decode_mode)
             or capture_indices
-            or select_row_indices is not None
+            or (select_row_indices is not None and not is_draft_extend)
             or not hidden_states.is_cuda
             or hidden_states.dtype != torch.float16
             or self.num_heads != 4
@@ -2360,6 +2393,7 @@ class Qwen4ExpAttentionDecoderLayer(
             and (
                 forward_batch.forward_mode.is_decode()
                 or getattr(forward_batch.forward_mode, "is_target_verify", lambda: False)()
+                or getattr(forward_batch.forward_mode, "is_draft_extend_v2", lambda: False)()
             )
         ):
             _gate_for_fuse = gate.index_select(0, select_row_indices) if select_row_indices is not None else gate
@@ -2525,9 +2559,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             getattr(self.layers[idx], "_is_layer_to_capture", False)
             for idx in range(self.start_layer, self.end_layer)
         )
-        # Mark post-PLE HC blocks eligible for SM70 Branch-Sharded HC
-        if (
+        # Mark post-PLE HC blocks eligible for SM70 Branch-Sharded HC (target + MTP)
+        _mtp_branch_hc = (
             not self._is_nextn
+            or os.environ.get("SGLANG_SM70_BRANCH_HC_MTP", "1") == "1"
+        )
+        if (
+            _mtp_branch_hc
             and get_tp_group().world_size == 4
             and get_attention_tp_size() == 4
             and not is_dp_attention_enabled()
@@ -2540,7 +2578,12 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             for idx in range(self._sp_hc_enter_layer, self.end_layer):
                 self.layers[idx].attn_hyper_connection._sm70_branch_hc_eligible = True
                 self.layers[idx].mlp_hyper_connection._sm70_branch_hc_eligible = True
+                if self._is_nextn:
+                    self.layers[idx].attn_hyper_connection._sm70_branch_hc_keep_full = True
+                    self.layers[idx].mlp_hyper_connection._sm70_branch_hc_keep_full = True
             self.hyper_connection_mixer._sm70_branch_hc_eligible = True
+            if self._is_nextn:
+                self.hyper_connection_mixer._sm70_branch_hc_keep_full = True
 
     def set_dflash_completed_layers_to_capture(self, layer_ids: List[int]) -> None:
         outside = [i for i in layer_ids if not self.start_layer <= i < self.end_layer]

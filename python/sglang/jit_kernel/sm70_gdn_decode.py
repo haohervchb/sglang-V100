@@ -19,6 +19,8 @@ _ENABLED_CACHE: Optional[bool] = None
 _ENV_GDN_CUDA_CONV1D: Optional[bool] = None
 _ENV_GDN_VERIFY_NORM_G1: Optional[bool] = None
 _ENV_GDN_VERIFY_CONV_NORM_G1: Optional[bool] = None
+_ENV_GDN_VERIFY_CONV_MW: Optional[bool] = None
+_ENV_GDN_REPLAY_SSM: Optional[bool] = None
 _ENV_GDN_WMMA_PREFILL: Optional[bool] = None
 
 
@@ -94,6 +96,41 @@ def _load_ext():
         _EXT_FAILED = True
         return None
     return _EXT
+
+
+def replay_ssm_enabled() -> bool:
+    global _ENV_GDN_REPLAY_SSM
+    if _ENV_GDN_REPLAY_SSM is None:
+        _ENV_GDN_REPLAY_SSM = os.environ.get("SGLANG_SM70_GDN_REPLAY_SSM", "1") != "0"
+    if not _ENV_GDN_REPLAY_SSM or not enabled():
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "mamba_state_replay_commit_all")
+
+
+def use_replay_ssm_for_verify(
+    ssm_states: Optional[torch.Tensor],
+    inter_ssm: Optional[torch.Tensor],
+    disable_state_update: bool = True,
+    T_step: Optional[int] = None,
+) -> bool:
+    if not disable_state_update or not replay_ssm_enabled():
+        return False
+    if (
+        ssm_states is None
+        or ssm_states.dtype != torch.float16
+        or ssm_states.ndim != 4
+        or ssm_states.shape[-2:] != (128, 128)
+        or inter_ssm is None
+        or inter_ssm.dtype != torch.float16
+        or inter_ssm.ndim != 5
+        or not (1 <= inter_ssm.shape[1] <= 4)
+        or inter_ssm.shape[-2:] != (128, 128)
+    ):
+        return False
+    if T_step is not None and not (1 <= T_step <= 4):
+        return False
+    return True
 
 
 def can_packed_decode(
@@ -279,6 +316,11 @@ def verify(
         bool(use_qk_l2norm_in_kernel),
         bool(disable_state_update),
         bool(quantize_each_step),
+        use_replay_ssm_for_verify(
+            initial_state_source,
+            intermediate_states_buffer,
+            disable_state_update=disable_state_update,
+        ),
     )
     return out
 
@@ -779,6 +821,7 @@ def verify_norm_g1(
         int(HV),
         bool(use_sigmoid),
         True,
+        use_replay_ssm_for_verify(ssm_states, inter_ssm, True, T_step),
     )
     return y_out
 
@@ -938,8 +981,150 @@ def verify_conv_norm_g1(
         int(HV),
         use_silu,
         bool(use_sigmoid),
+        use_replay_ssm_for_verify(ssm_states, inter_ssm, True, T_step),
     )
     return y_out
+
+
+def can_verify_conv_mw(
+    raw_qkv: torch.Tensor,
+    conv_states: Optional[torch.Tensor],
+    conv_w: Optional[torch.Tensor],
+    conv_bias: Optional[torch.Tensor],
+    inter_conv_window: Optional[torch.Tensor],
+    activation: object,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    inter_ssm: Optional[torch.Tensor],
+    inter_indices: Optional[torch.Tensor],
+    H: int,
+    HV: int,
+    N: int,
+    T_step: int,
+) -> bool:
+    global _ENV_GDN_VERIFY_CONV_MW
+    if _ENV_GDN_VERIFY_CONV_MW is None:
+        _ENV_GDN_VERIFY_CONV_MW = (
+            os.environ.get("SGLANG_SM70_GDN_VERIFY_CONV_MW", "1") != "0"
+        )
+    if not enabled() or not _ENV_GDN_VERIFY_CONV_MW:
+        return False
+    dim = (2 * H + HV) * 128
+    if (
+        not (1 <= N <= 4)
+        or not (1 <= T_step <= 4)
+        or H <= 0
+        or HV <= 0
+        or (HV % H) != 0
+        or activation not in (None, False, True, "silu", "swish")
+        or raw_qkv.ndim != 2
+        or raw_qkv.shape[0] != N * T_step
+        or raw_qkv.shape[1] != dim
+        or raw_qkv.dtype != torch.float16
+        or raw_qkv.stride(-1) != 1
+        or conv_states is None
+        or conv_states.dtype != torch.float16
+        or conv_states.ndim != 3
+        or conv_states.shape[1] != dim
+        or conv_states.shape[2] != 3
+        or conv_w is None
+        or conv_w.dtype != torch.float16
+        or not conv_w.is_contiguous()
+        or conv_w.shape != (dim, 4)
+        or (conv_w.data_ptr() & 7) != 0
+        or (conv_bias is not None and (conv_bias.dtype != torch.float16 or not conv_bias.is_contiguous() or conv_bias.shape != (dim,)))
+        or inter_conv_window is None
+        or inter_conv_window.dtype != torch.float16
+        or inter_conv_window.ndim != 4
+        or inter_conv_window.shape[1] < T_step
+        or inter_conv_window.shape[2] != dim
+        or inter_conv_window.shape[3] != 3
+        or a.dtype != torch.float16
+        or b.dtype != torch.float16
+        or A_log.dtype not in (torch.float32, torch.float16)
+        or dt_bias.dtype not in (torch.float32, torch.float16)
+        or ssm_states.dtype != torch.float16
+        or ssm_states.ndim != 4
+        or ssm_states.shape[1] != HV
+        or ssm_states.shape[2] != 128
+        or ssm_states.shape[3] != 128
+        or ssm_states.stride(-1) != 1
+        or ssm_states.stride(-2) != 128
+        or ssm_states.stride(-3) != 16384
+        or inter_ssm is None
+        or inter_ssm.dtype != torch.float16
+        or inter_ssm.ndim != 5
+        or inter_ssm.shape[1] < T_step
+        or inter_ssm.shape[2] != HV
+        or inter_ssm.shape[3] != 128
+        or inter_ssm.shape[4] != 128
+        or inter_ssm.stride(-1) != 1
+        or inter_ssm.stride(-2) != 128
+        or inter_ssm.stride(-3) != 16384
+        or cache_indices.dtype not in (torch.int32, torch.int64)
+        or inter_indices is None
+        or inter_indices.dtype != cache_indices.dtype
+    ):
+        return False
+    ext = _load_ext()
+    return ext is not None and hasattr(ext, "verify_conv_mw")
+
+
+def verify_conv_mw(
+    raw_qkv: torch.Tensor,
+    conv_states: torch.Tensor,
+    conv_w: torch.Tensor,
+    conv_bias: Optional[torch.Tensor],
+    inter_conv_window: torch.Tensor,
+    activation: object,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    inter_ssm: torch.Tensor,
+    inter_indices: torch.Tensor,
+    scale: float,
+    softplus_beta: float,
+    softplus_threshold: float,
+    H: int,
+    HV: int,
+    N: int,
+    T_step: int,
+) -> torch.Tensor:
+    out = torch.empty((N * T_step, HV, 128), dtype=torch.float16, device=raw_qkv.device)
+    use_silu = bool(activation is True or activation in ("silu", "swish"))
+    _EXT.verify_conv_mw(
+        raw_qkv,
+        conv_states,
+        conv_w,
+        conv_bias,
+        inter_conv_window,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        ssm_states,
+        cache_indices,
+        inter_ssm,
+        inter_indices,
+        out,
+        float(scale),
+        float(softplus_beta),
+        float(softplus_threshold),
+        int(N),
+        int(T_step),
+        int(H),
+        int(HV),
+        use_silu,
+        use_replay_ssm_for_verify(ssm_states, inter_ssm, True, T_step),
+    )
+    return out
 
 
 def mamba_state_scatter_all(
@@ -998,5 +1183,125 @@ def mamba_state_scatter_all(
         track_step_or_pre,
         int(mamba_track_interval),
         bool(from_commit_lens),
+    )
+    return True
+
+
+def mamba_state_replay_commit_all(
+    ssm_dst: torch.Tensor,
+    ssm_src: torch.Tensor,
+    conv_dst: torch.Tensor,
+    conv_src: torch.Tensor,
+    state_indices: torch.Tensor,
+    step_or_commit: torch.Tensor,
+    track_indices: Optional[torch.Tensor] = None,
+    track_step_or_pre: Optional[torch.Tensor] = None,
+    mamba_track_interval: int = 0,
+    from_commit_lens: bool = False,
+) -> bool:
+    if (
+        not replay_ssm_enabled()
+        or not ssm_dst.is_cuda
+        or not ssm_src.is_cuda
+        or not conv_dst.is_cuda
+        or not conv_src.is_cuda
+        or not ssm_dst.is_contiguous()
+        or not ssm_src.is_contiguous()
+        or not conv_dst.is_contiguous()
+        or not conv_src.is_contiguous()
+        or ssm_dst.dtype != torch.float16
+        or ssm_src.dtype != torch.float16
+        or ssm_dst.ndim != 5
+        or ssm_src.ndim != 6
+        or not (1 <= ssm_src.shape[2] <= 4)
+        or ssm_dst.shape[-2:] != (128, 128)
+        or ssm_src.shape[-2:] != (128, 128)
+        or ssm_dst.shape[2] != ssm_src.shape[3]
+        or (ssm_dst.data_ptr() % 16) != 0
+        or (ssm_src.data_ptr() % 16) != 0
+        or (conv_dst.data_ptr() % 16) != 0
+        or (conv_src.data_ptr() % 16) != 0
+        or state_indices.dtype not in (torch.int32, torch.int64)
+        or step_or_commit.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    num_layers, dst_req = ssm_dst.shape[0], ssm_dst.shape[1]
+    if num_layers == 0 or dst_req == 0 or step_or_commit.numel() == 0:
+        return True
+    if conv_dst.shape[0] != num_layers or conv_dst.shape[1] != dst_req:
+        return False
+    conv_row_bytes = (conv_dst.numel() // (num_layers * dst_req)) * conv_dst.element_size()
+    if (conv_row_bytes % 16) != 0:
+        return False
+    if track_indices is not None and track_step_or_pre is not None:
+        if track_indices.dtype not in (torch.int32, torch.int64) or track_step_or_pre.dtype not in (torch.int32, torch.int64):
+            return False
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "mamba_state_replay_commit_all"):
+        return False
+    ext.mamba_state_replay_commit_all(
+        ssm_dst,
+        ssm_src,
+        conv_dst,
+        conv_src,
+        state_indices,
+        step_or_commit,
+        track_indices,
+        track_step_or_pre,
+        int(mamba_track_interval),
+        bool(from_commit_lens),
+    )
+    return True
+
+
+def mamba_replay_metadata(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    req_to_mamba_map: torch.Tensor,
+    state_indices_out: torch.Tensor,
+    qsl_out: torch.Tensor,
+    fill_val: int,
+    bs: int,
+    stride: int,
+    pad_slot_id: int = -1,
+) -> bool:
+    if (
+        not enabled()
+        or bs <= 0
+        or bs > 1024
+        or not seq_lens.is_cuda
+        or not req_pool_indices.is_cuda
+        or not req_to_mamba_map.is_cuda
+        or not state_indices_out.is_cuda
+        or not qsl_out.is_cuda
+        or not seq_lens.is_contiguous()
+        or not req_pool_indices.is_contiguous()
+        or not req_to_mamba_map.is_contiguous()
+        or not state_indices_out.is_contiguous()
+        or not qsl_out.is_contiguous()
+        or seq_lens.dtype not in (torch.int32, torch.int64)
+        or req_pool_indices.dtype not in (torch.int32, torch.int64)
+        or req_to_mamba_map.dtype not in (torch.int32, torch.int64)
+        or state_indices_out.dtype != torch.int32
+        or qsl_out.dtype != torch.int32
+        or seq_lens.numel() < bs
+        or req_pool_indices.numel() < bs
+        or state_indices_out.numel() < bs
+        or qsl_out.numel() < bs + 1
+    ):
+        return False
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "mamba_replay_metadata"):
+        return False
+    ext.mamba_replay_metadata(
+        seq_lens,
+        req_pool_indices,
+        req_to_mamba_map,
+        state_indices_out,
+        qsl_out,
+        int(fill_val),
+        int(bs),
+        int(stride),
+        int(pad_slot_id),
     )
     return True
