@@ -561,7 +561,11 @@ class EAGLEDraftExtendCudaGraphRunner:
             encoder_lens=None,
             forward_mode=self.forward_mode,
             spec_info=forward_batch.spec_info,
-            seq_lens_cpu=buffers.seq_lens_cpu,
+            seq_lens_cpu=(
+                buffers.seq_lens_cpu[:bs]
+                if forward_batch.seq_lens_cpu is not None
+                else None
+            ),
         )
 
         # Replay

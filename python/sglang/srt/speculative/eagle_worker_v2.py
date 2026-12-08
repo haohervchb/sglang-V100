@@ -1350,6 +1350,63 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 verify_input.retrieve_next_token.shape
             ).cpu()
 
+        # Tier A: when topk == 1 and all requests have 1 <= top_k <= 128 with no
+        # full-vocab logit adjustments/logprobs/grammar, defer full-vocab AllGather
+        # in CUDA-graph replay and run lossless distributed sparse top-k + sparse
+        # target-only speculative sampling directly over NVLink P2P.
+        sampling_info = batch.sampling_info
+        lm_head = getattr(self.target_worker.model_runner.model, "lm_head", None)
+        lm_shard = getattr(lm_head, "shard_indices", None)
+        penalizer = (
+            getattr(sampling_info, "penalizer_orchestrator", None)
+            if sampling_info is not None
+            else None
+        )
+        reqs_for_topk = getattr(batch, "reqs", None) or []
+        top_ks_cpu = (
+            [int(r.sampling_params.top_k) for r in reqs_for_topk]
+            if reqs_for_topk
+            else []
+        )
+        max_top_k = max(top_ks_cpu) if top_ks_cpu else 0
+        min_top_k = min(top_ks_cpu) if top_ks_cpu else 0
+        uniform_top_k_value = (
+            top_ks_cpu[0] if (top_ks_cpu and min_top_k == max_top_k) else None
+        )
+        can_use_sparse_tp_verify = (
+            not batch.forward_mode.is_idle()
+            and can_run_cuda_graph
+            and self.topk == 1
+            and not batch.return_logprob
+            and not batch.has_grammar
+            and sampling_info is not None
+            and not sampling_info.is_all_greedy
+            and bool(getattr(sampling_info, "need_top_k_sampling", False))
+            and 1 <= min_top_k
+            and 1 <= max_top_k <= 128
+            and lm_shard is not None
+            and int(lm_shard.num_org_elements) >= max_top_k
+            and not getattr(sampling_info, "has_custom_logit_processor", False)
+            and getattr(sampling_info, "acc_additive_penalties", None) is None
+            and getattr(sampling_info, "acc_scaling_penalties", None) is None
+            and (penalizer is None or not penalizer.is_required)
+            and getattr(sampling_info, "vocab_mask", None) is None
+            and getattr(sampling_info, "apply_mask_func", None) is None
+            and getattr(sampling_info, "logit_bias", None) is None
+            and self.server_args.speculative_accept_threshold_single == 1.0
+            and self.server_args.speculative_accept_threshold_acc == 1.0
+            and int(os.environ.get('SGLANG_SIMULATE_ACC_LEN', '0')) <= 0
+        )
+        if can_use_sparse_tp_verify:
+            from sglang.srt.speculative.dflash_utils import (
+                is_dflash_sampling_verify_available,
+            )
+
+            if is_dflash_sampling_verify_available():
+                verify_forward_batch.defer_full_logits_for_sparse_topk = True
+            else:
+                can_use_sparse_tp_verify = False
+
         # Run target verify batch in the main compute stream (GPU compute).
         # Only skip metadata init when cuda-graph already ran replay_prepare;
         # the non-cuda-graph path needs forward_extend's init (post-pad).
@@ -1382,13 +1439,107 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.sampling_info.vocab_mask = None
 
         # Sample
-        maybe_detect_nan(logits_output.next_token_logits, "verify: target model logits")
-        maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
-        (
-            predict,
-            accept_lens,
-            accept_index,
-        ) = verify_input.sample(batch, logits_output, vocab_mask)
+        if (
+            can_use_sparse_tp_verify
+            and logits_output.local_logits is not None
+            and logits_output.next_token_logits is None
+        ):
+            from sglang.srt.distributed import get_tp_group
+            from sglang.srt.layers.dp_attention import (
+                get_attention_tp_group,
+                is_dp_attention_enabled,
+            )
+            from sglang.srt.speculative.dflash_utils import (
+                compute_dflash_sparse_tp_sampling_correct_drafts_and_bonus,
+                synchronize_dflash_sampling_results,
+            )
+
+            k_draft = int(self.speculative_num_draft_tokens)
+            candidates = verify_input.draft_token.reshape(bs, k_draft)
+            # One-hot target-only draft support: q(c)=1.0, q(x!=c)=0.0 -> exact target-only rejection sampling.
+            q_cache = getattr(self, "_sparse_q_ones_cache", None)
+            if q_cache is None:
+                q_cache = {}
+                self._sparse_q_ones_cache = q_cache
+            q_key = (bs, k_draft)
+            q_ones = q_cache.get(q_key)
+            if q_ones is None:
+                q_ones = torch.ones(
+                    (bs, k_draft - 1, 1), dtype=torch.float32, device=self.device
+                )
+                q_cache[q_key] = q_ones
+            tp_group = (
+                get_attention_tp_group()
+                if is_dp_attention_enabled()
+                else get_tp_group()
+            )
+            correct_len, bonus = (
+                compute_dflash_sparse_tp_sampling_correct_drafts_and_bonus(
+                    candidates=candidates,
+                    local_logits=logits_output.local_logits,
+                    valid_vocab_cols=int(lm_shard.num_org_elements),
+                    shard_vocab_start=int(lm_shard.org_vocab_start_index),
+                    sampling_info=sampling_info,
+                    max_top_k=max_top_k,
+                    uniform_top_k_value=uniform_top_k_value,
+                    sampling_positions=(
+                        verify_input.positions.reshape(bs, k_draft)[:, 0]
+                        if verify_input.positions is not None
+                        else batch.seq_lens
+                    ),
+                    selector_candidate_ids=candidates[:, 1:].unsqueeze(-1),
+                    selector_q_rows=q_ones,
+                    tp_group=tp_group,
+                )
+            )
+            correct_len, bonus = synchronize_dflash_sampling_results(
+                correct_len=correct_len,
+                bonus=bonus,
+                tp_group=tp_group,
+            )
+            accept_lens = correct_len.to(torch.int32) + 1
+            idx_cache = getattr(self, "_sparse_chain_idx_cache", None)
+            if idx_cache is None:
+                idx_cache = {}
+                self._sparse_chain_idx_cache = idx_cache
+            rc = idx_cache.get(q_key)
+            if rc is None:
+                rows_off = (
+                    torch.arange(bs, dtype=torch.int32, device=self.device)[:, None]
+                    * k_draft
+                )
+                cols_off = torch.arange(k_draft, dtype=torch.int32, device=self.device)[
+                    None, :
+                ]
+                lin_idx = rows_off + cols_off
+                rc = (cols_off, lin_idx)
+                idx_cache[q_key] = rc
+            cols_off, lin_idx = rc
+            cl_col = correct_len.to(torch.int32)[:, None]
+            accept_index = torch.where(cols_off <= cl_col, lin_idx, -1)
+            predict_2d = torch.zeros(
+                (bs, k_draft), dtype=torch.int32, device=self.device
+            )
+            if k_draft > 1:
+                predict_2d[:, : k_draft - 1].copy_(candidates[:, 1:].to(torch.int32))
+            predict_2d.scatter_(
+                1, correct_len.to(torch.int64)[:, None], bonus.to(torch.int32)[:, None]
+            )
+            predict_2d.masked_fill_(cols_off > cl_col, 0)
+            predict = predict_2d.reshape(-1)
+        else:
+            if logits_output.next_token_logits is not None:
+                maybe_detect_nan(
+                    logits_output.next_token_logits, "verify: target model logits"
+                )
+                maybe_detect_inf(
+                    logits_output.next_token_logits, "verify: target model logits"
+                )
+            (
+                predict,
+                accept_lens,
+                accept_index,
+            ) = verify_input.sample(batch, logits_output, vocab_mask)
         new_seq_lens = batch.seq_lens + accept_lens
 
         # Update mamba state for hybrid GDN models after verification
@@ -1454,6 +1605,22 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if not batch.forward_mode.is_idle() and accept_index.numel() > 0:
             if verify_input.topk != 1:
                 raise ValueError("Spec v2 currently only supports topk = 1.")
+
+            attn_backend = self.target_worker.model_runner.attn_backend
+            if (
+                hasattr(attn_backend, "update_mamba_state_after_mtp_verify_fused")
+                and attn_backend.update_mamba_state_after_mtp_verify_fused(
+                    commit_lens=accept_lens,
+                    mamba_track_indices=batch.mamba_track_indices,
+                    seq_lens_pre_verify=batch.seq_lens,
+                    mamba_track_interval=(
+                        self.server_args.mamba_track_interval
+                        if batch.mamba_track_indices is not None
+                        else 0
+                    ),
+                )
+            ):
+                return
 
             accepted_indices_offset = torch.arange(
                 0,

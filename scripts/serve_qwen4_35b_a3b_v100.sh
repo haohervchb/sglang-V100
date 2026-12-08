@@ -6,7 +6,7 @@
 #     * Full 300 GB/s NV2 P2P + Branch-HC + SP-HC + fused MoE RS + custom allreduce on NVLink
 #     * Automatically disables NV2 P2P & custom allreduce on PCIe cards so PCIe never breaks
 #   - Variant:  fp8 (Qwen/Qwen4-35B-A3B-FP8; set --variant bf16 or QWEN4_VARIANT=bf16 for BF16->FP16)
-#   - Spec:     dflash2 (RadixArk/Qwen4-35B-A3B-Dflash2 block-4 (DFLASH_BLOCK_SIZE=8 for pure math); set --spec none|mtp to override)
+#   - Spec:     mtp (built-in Qwen4 MTP-3/4, zero extra draft repo; set --spec dflash2|none to override)
 #   - Context:  1,048,576 (1M native context) + HiCache pinned Host RAM KV/Mamba/PLE/DFlash2 offload ON
 #   - Parsers:  --reasoning-parser qwen4, --tool-call-parser qwen4, --enable-multimodal DEFAULT ON
 #   - Startup:  .v100w instant pre-packed rank weight loader DEFAULT ON (~4s warm weight load)
@@ -14,7 +14,7 @@
 #
 # Usage:
 #   serve-qwen4 [--port PORT | -p PORT | PORT] [--profile auto|4x32|4x16|2x32|nvlink-*|pcie-*]
-#               [--variant fp8|bf16] [--spec dflash2|mtp|none] [--model PATH_OR_REPO] [extra sglang flags...]
+#               [--variant fp8|bf16] [--spec mtp|dflash2|none] [--model PATH_OR_REPO] [extra sglang flags...]
 set -euo pipefail
 
 q4_profile_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -44,7 +44,7 @@ elif [[ "${MTP:-}" == "1" ]]; then
 elif [[ "${MTP:-}" == "0" ]]; then
   q4_spec="none"
 else
-  q4_spec="dflash2"
+  q4_spec="mtp"
 fi
 
 # Parse CLI flags cleanly (supports --port 8085, -p 8085, positional 8085, --profile, --variant, --spec, --model)
@@ -111,11 +111,11 @@ while (( $# )); do
     -h|--help)
       cat <<'USAGE'
 Usage: serve-qwen4 [PORT] [--port PORT | -p PORT] [--profile auto|4x32|4x16|2x32|nvlink-*|pcie-*]
-                   [--variant fp8|bf16] [--spec dflash2|mtp|none] [--model PATH_OR_REPO] [extra sglang flags...]
+                   [--variant fp8|bf16] [--spec mtp|dflash2|none] [--model PATH_OR_REPO] [extra sglang flags...]
 
 Defaults:
   PORT=8082, QWEN4_PROFILE=auto (auto-detects 4x32/4x16/2x32 + NVLink vs PCIe),
-  QWEN4_VARIANT=fp8, QWEN4_SPEC=dflash2 (block-4; DFLASH_BLOCK_SIZE=8 optional), CONTEXT_LENGTH=1048576 (1M),
+  QWEN4_VARIANT=fp8, QWEN4_SPEC=mtp (MTP-3/4 built-in; --spec dflash2|none optional), CONTEXT_LENGTH=1048576 (1M),
   HICACHE=1 (pinned Host RAM KV+Mamba+PLE+DFlash2 offload ON),
   REASONING_PARSER=qwen4, TOOL_CALL_PARSER=qwen4, MULTIMODAL=1,
   SGLANG_SM70_FAST_PACK=1 (.v100w instant warm startup ON),
@@ -401,7 +401,11 @@ PYHK
     export SGLANG_SM70_JIT_HEADROOM_GB=${SGLANG_SM70_JIT_HEADROOM_GB:-3.0}
     ;;
   2x32)
-    q4_mem_fraction=${MEM_FRACTION:-0.86}
+    if [[ "$q4_spec" == "mtp" || "$q4_spec" == "eagle" ]]; then
+      q4_mem_fraction=${MEM_FRACTION:-0.80}
+    else
+      q4_mem_fraction=${MEM_FRACTION:-0.86}
+    fi
     q4_context_len=${CONTEXT_LENGTH:-1048576}
     q4_max_reqs=${MAX_RUNNING_REQUESTS:-12}
     q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-64}
@@ -809,6 +813,7 @@ except Exception:
 #    each TP worker + CUDA/PyTorch host backing uses ~6.0 GiB (TP4) / ~7.5 GiB (TP2),
 #    plus ~3.0 GiB for parent HTTP/tokenizer/detokenizer processes and OS/page-cache headroom.
 has_dflash = spec in ("dflash2", "dflash")
+has_mtp = spec in ("mtp", "eagle")
 ple_total_gib = 38.0 if variant == "bf16" else 19.5
 ple_per_rank_gib = ple_total_gib / max(tp, 1)
 worker_rss_per_rank_gib = 7.5 if tp <= 2 else 6.0
@@ -834,7 +839,7 @@ else:
 
 mamba_per_slot_gib = 0.008 if tp >= 4 else 0.0165
 mamba_main_gib = max_mamba * mamba_per_slot_gib
-mamba_inter_gib = (0.50 if has_dflash else 0.0) * (1.0 if tp >= 4 else 1.6)
+mamba_inter_gib = (0.50 if (has_dflash or has_mtp) else 0.0) * (1.0 if tp >= 4 else 1.6)
 
 usable_vram_gib = min(vram_gib * mem_frac, max(0.0, vram_gib - 4.5)) if vram_gib >= 24.0 else (vram_gib * mem_frac)
 est_kv_total_gib = max(1.4, usable_vram_gib - w_gib - mamba_main_gib - mamba_inter_gib - 1.5)
@@ -843,7 +848,7 @@ qsa_host_frac = 0.125 if kv_dtype.startswith("fp8") else 0.0625
 gpu_mirrored_gib_per_rank = est_kv_total_gib * (1.0 + qsa_host_frac) + mamba_main_gib
 
 tok_per_gib = 195312.0 if kv_dtype.startswith("fp8") else 97656.0
-target_kv_frac = 0.80 if has_dflash else 1.0
+target_kv_frac = 0.80 if has_dflash else (0.90 if has_mtp else 1.0)
 est_gpu_kv_tokens = est_kv_total_gib * target_kv_frac * tok_per_gib
 
 # Cap target host KV around ~3.2M tokens so huge-RAM servers do not needlessly pin hundreds of GiB

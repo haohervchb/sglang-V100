@@ -19,7 +19,7 @@ docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v6 /usr/local/bin/q
 bash qwen4_35b.sh --port 8082
 ```
 
-Follow startup progress with `bash qwen4_35b.sh logs` (first boot downloads ~61 GB of weights and compiles one-time JIT caches in ~10–12 min; subsequent starts take ~1.5 min). Once ready, point any OpenAI-compatible client (or `curl`) at `http://127.0.0.1:8082/v1` — with **Qwen4-35B-A3B-FP8**, **DFlash2-4**, **FP8 E5M2 KV**, **1M context + HiCache**, **multimodal vision**, **reasoning**, and **tool calling** ready out of the box. (See [Docker](#docker) below for Inkling-2-Mini and Qwen3.8 Flash Next launchers.)
+Follow startup progress with `bash qwen4_35b.sh logs` (first boot downloads ~59 GB of weights and compiles one-time JIT caches in ~10–12 min; subsequent starts take ~1.3 min). Once ready, point any OpenAI-compatible client (or `curl`) at `http://127.0.0.1:8082/v1` — with **Qwen4-35B-A3B-FP8**, **built-in MTP-3/4** (zero external draft repo; `--spec dflash2` optional), **FP8 E5M2 KV (`2.52M` GPU KV)**, **1M context + HiCache**, **multimodal vision**, **reasoning**, and **tool calling** ready out of the box. (See [Docker](#docker) below for Inkling-2-Mini and Qwen3.8 Flash Next launchers.)
 
 ## Current V100 performance
 
@@ -30,7 +30,8 @@ archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
 | Model checkpoint | Mode (`v6`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
 | --- | --- | ---: | ---: | --- | --- |
-| **`Qwen/Qwen4-35B-A3B-FP8`** | **DFlash2-4, FP8 E5M2 KV** *(default)* | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **249–314 tok/s** (`8.18/8.29 ms` step; `9.21/9.27 ms` @ 446K) | **1.91M GPU KV** (+2.87M HiCache, 1M ctx); **C4 706 / C8 1,183 / C16 1,776–1,804 tok/s** (`10.8 / 12.6 / 16.8 ms` step); **`4×16` 1M Active Host-KV** (`15.2 GiB`, C6 `972 tok/s`) · **`2×32`** (`10.4K` prefill, C12 `880 tok/s`) + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
+| **`Qwen/Qwen4-35B-A3B-FP8`** | **MTP-3/4, FP8 E5M2 KV** *(default)* | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **247–349 tok/s** greedy · **227–322 tok/s** sampled (`9.4–9.9 ms` step; **2.83s / 3.13s** 26K 5-turn agent) | **2.52M GPU KV (+32%)** (+3.78M HiCache, 1M ctx, zero external draft repo); **C4 624 / C8 1,005 / C16 1,538–1,546 tok/s** greedy (**C8 944–964 / C16 1,399–1,465 tok/s** sampled); **`4×16` 1M Active Host-KV** · **`2×32`** + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
+| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-4 (`--spec dflash2`), FP8 E5M2 KV | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **250–318 tok/s** greedy · **228–310 tok/s** sampled (`8.18 ms` step) | **1.91M GPU KV** (+2.87M HiCache); **C4 577 / C8 913 / C16 1,348 tok/s** greedy (**C8 798 / C16 1,254 tok/s** sampled) on identical B2B suite | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `Qwen/Qwen4-35B-A3B-FP8` | Target only (`--spec none`) | **15.0K tok/s** (`14.0K` @ 153K) | **155 tok/s** *(150 non-greedy)* | `9.57 GB/GPU`; **145 tok/s** @ 52.5K; **C4 503 / C8 790 / C16 1,132 tok/s** | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
 | **`thinkingmachines/Inkling-2-Mini`** | **DSPARK-7**, FP16 KV | 10.5K tok/s (8K/25K) | **233.6 tok/s** (Math) | **C8 472 / C16 768 tok/s**; 7 V100 profiles (`4×32` down to `1×32` & `2×16`) | [Guide](docs/v100/models/inkling-2-mini.md) · [Docker](#serve-inkling-2-mini-from-docker) |
 | `thinkingmachines/Inkling-2-Mini` | Target only, FP16 KV | **10.7K tok/s** (8K/25K) | **130–140 tok/s** | **C4 429 / C8 640 / C16 1,133 tok/s** steady; `4×16`: 1,121 tok/s | [Guide](docs/v100/models/inkling-2-mini.md) |
@@ -101,9 +102,9 @@ The 3 latest models on `main` are **Qwen4-35B-A3B (FP8 & BF16)**,
 launch examples are below. Run one server at a time on the GPUs and activate
 `sglang-v100` for host commands.
 
-### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, DFlash2-4, Multimodal)
+### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, MTP-3/4 & DFlash2-4, Multimodal)
 
-`Qwen/Qwen4-35B-A3B-FP8` (**default**, `10.48–10.84 GB/GPU` on TP4) and
+`Qwen/Qwen4-35B-A3B-FP8` (**default**, `9.82 GB/GPU` on TP4 with built-in MTP-3/4; `10.48 GB/GPU` with `--spec dflash2`) and
 `Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in **`v6`** with **100% lossless Volta SM70
 silicon-wall prefill (`21.7K tok/s` peak 8K chunks, `19.6K tok/s` E2E at 446K NIAH)
 and fused decode (`8.18 / 8.29 ms` BS=1 @ 1K, `9.21 / 9.27 ms` @ 446K, `10.80 ms` BS=4,
@@ -115,9 +116,9 @@ fused DFlash2 `conv+Laguna RMSNorm` & `output_scale`, zero-sync small prefill (`
 `158 ms` @ 1K tok), `.v100w` instant warm startup (`3.97 s` target + `0.73 s` draft), and
 **zero-config hardware auto-detection** across `4×32`, `4×16`, and `2×32` on both
 **SXM2 NVLink** (300 GB/s NV2 P2P) and **PCIe** (NCCL fallback). By default, **FP8 E5M2 KV
-(`1.91M` GPU KV on `4×32`, `752K` on `2×32`, and auto-ON `1.06M` Active QSA Host-KV with
+(`2.52M` GPU KV on `4×32` with MTP-3/4 / `1.91M` with `--spec dflash2`, `752K+` on `2×32`, and auto-ON `1.06M` Active QSA Host-KV with
 8-way `160 MiB` GPU tee-cache inside `15.21 GiB` peak VRAM on `4×16`) + 1M native context +
-smart RAM/cgroup/memlock-aware HiCache, DFlash2-4, `qwen4` reasoning/tool parsers, multimodal
+smart RAM/cgroup/memlock-aware HiCache, built-in lossless MTP-3/4 (zero external draft repo; `--spec dflash2` optional), `qwen4` reasoning/tool parsers, multimodal
 vision (`fa2_v100`), `.v100w` fast-pack, and automatic HuggingFace Hub downloads are all ON**.
 
 #### Serve Qwen4-35B-A3B from Docker
@@ -137,9 +138,10 @@ Auto-detects `4×32`, `4×16`, or `2×32` and NVLink vs PCIe automatically, down
 # Custom port (positional or --port / -p):
 bash qwen4_35b.sh 8085
 
-# Full BF16->FP16 checkpoint, block-8 pure-math DFlash2, or FP8 target-only (1.62M GPU KV):
+# Optional external DFlash2-4/8 drafter, BF16->FP16 checkpoint, or FP8 target-only:
+bash qwen4_35b.sh recreate --port 8082 --spec dflash2
+DFLASH_BLOCK_SIZE=8 bash qwen4_35b.sh recreate --port 8082 --spec dflash2
 bash qwen4_35b.sh recreate --port 8082 --variant bf16
-DFLASH_BLOCK_SIZE=8 bash qwen4_35b.sh recreate --port 8082
 bash qwen4_35b.sh recreate --port 8082 --spec none
 
 # Force a specific topology profile or bind-mount local checkpoints:

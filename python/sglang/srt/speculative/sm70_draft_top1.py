@@ -49,11 +49,17 @@ def configure_draft_top1(runner, topk, hot_token_id):
     # This processor belongs only to the draft runner; target verification and
     # its full-vocabulary sampling/logprob path remain unchanged.
     processor.do_tensor_parallel_all_gather = False
+    processor._sm70_keep_fp16_local_logits = True
     return True
 
 
 def exchange_top1(logits, shard_start, valid_columns, group):
     """Match argmax of concatenated TP shards, including the lowest-ID tie rule."""
+    if group.world_size == 4 and logits.dtype == torch.float16:
+        from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+        if _nv2.can_local_top1(logits, valid_columns):
+            return _nv2.local_top1_f16(logits, valid_columns, shard_start).unsqueeze(-1)
     values, indices = logits[:, :valid_columns].max(dim=-1)
     candidates = torch.stack((values.float(), (indices + shard_start).float()), dim=-1)
     gathered = group.all_gather(candidates, dim=-1).reshape(

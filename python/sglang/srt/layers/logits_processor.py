@@ -83,12 +83,18 @@ def _is_strict_greedy_batch_core(forward_batch: ForwardBatch) -> bool:
         return False
     mode = forward_batch.forward_mode
     spec_algorithm = forward_batch.spec_algorithm
-    is_dflash_verify = (
+    is_spec_verify = (
         mode.is_target_verify()
         and spec_algorithm is not None
-        and spec_algorithm.is_dflash()
+        and (
+            spec_algorithm.is_dflash()
+            or (
+                spec_algorithm.is_eagle()
+                and getattr(forward_batch.spec_info, "topk", 0) == 1
+            )
+        )
     )
-    if not is_dflash_verify:
+    if not is_spec_verify:
         if mode.is_target_verify() or not (mode.is_decode() or mode.is_extend()):
             return False
         if spec_algorithm is not None and not spec_algorithm.is_none():
@@ -1204,6 +1210,11 @@ class LogitsProcessor(nn.Module):
     def _copy_logits_to_buffer(
         self, logits: torch.Tensor, logits_metadata: LogitsMetadata
     ) -> torch.Tensor:
+        if (
+            getattr(self, "_sm70_keep_fp16_local_logits", False)
+            and logits.dtype == torch.float16
+        ):
+            return logits[:, : self.vocab_size]
         if logits_metadata.next_token_logits_buffer is not None:
             logits_buffer = logits_metadata.next_token_logits_buffer
             assert logits_buffer.dtype == torch.float

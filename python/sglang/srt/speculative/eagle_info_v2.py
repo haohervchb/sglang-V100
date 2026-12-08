@@ -366,38 +366,40 @@ class EagleVerifyInputV2Mixin:
         sampling_info = batch.sampling_info
         next_token_logits = logits_output.next_token_logits
 
-        # Apply penalty
+        # Apply penalty (only when full logits are materialized)
         # This is a relaxed version of penalties for speculative decoding.
-        if sampling_info.acc_additive_penalties is not None:
-            next_token_logits.add_(
-                torch.repeat_interleave(
-                    sampling_info.acc_additive_penalties, self.draft_token_num, dim=0
+        if next_token_logits is not None:
+            if sampling_info.acc_additive_penalties is not None:
+                next_token_logits.add_(
+                    torch.repeat_interleave(
+                        sampling_info.acc_additive_penalties, self.draft_token_num, dim=0
+                    )
                 )
-            )
-        if sampling_info.acc_scaling_penalties is not None:
-            apply_scaling_penalties(
-                next_token_logits,
-                torch.repeat_interleave(
-                    sampling_info.acc_scaling_penalties, self.draft_token_num, dim=0
-                ),
-            )
-        if sampling_info.logit_bias is not None:
-            next_token_logits.add_(
-                torch.repeat_interleave(
-                    sampling_info.logit_bias, self.draft_token_num, dim=0
+            if sampling_info.acc_scaling_penalties is not None:
+                apply_scaling_penalties(
+                    next_token_logits,
+                    torch.repeat_interleave(
+                        sampling_info.acc_scaling_penalties, self.draft_token_num, dim=0
+                    ),
                 )
-            )
+            if sampling_info.logit_bias is not None:
+                next_token_logits.add_(
+                    torch.repeat_interleave(
+                        sampling_info.logit_bias, self.draft_token_num, dim=0
+                    )
+                )
 
-        # Apply grammar mask if provided
-        if vocab_mask is not None:
-            assert self.grammar is not None
-            self.grammar.apply_vocab_mask(
-                logits=next_token_logits, vocab_mask=vocab_mask
-            )
+            # Apply grammar mask if provided
+            if vocab_mask is not None:
+                assert self.grammar is not None
+                self.grammar.apply_vocab_mask(
+                    logits=next_token_logits, vocab_mask=vocab_mask
+                )
 
         candidates = self.draft_token.reshape(bs, self.draft_token_num)
-        predict_shape = list(next_token_logits.shape)[:-1]
-        predict = torch.zeros(predict_shape, dtype=torch.int32, device=device).flatten()
+        predict = torch.zeros(
+            (bs * self.draft_token_num,), dtype=torch.int32, device=device
+        )
         accept_index = torch.full(
             (bs, self.spec_steps + 1), -1, dtype=torch.int32, device=device
         )
@@ -405,8 +407,16 @@ class EagleVerifyInputV2Mixin:
 
         # Sample tokens
         if sampling_info.is_all_greedy or _is_npu or _is_hip:
-            target_predict = torch.argmax(next_token_logits, dim=-1)
-            target_predict = target_predict.reshape(bs, self.draft_token_num)
+            if (
+                logits_output.greedy_token_ids is not None
+                and next_token_logits is None
+            ):
+                target_predict = logits_output.greedy_token_ids.reshape(
+                    bs, self.draft_token_num
+                )
+            else:
+                target_predict = torch.argmax(next_token_logits, dim=-1)
+                target_predict = target_predict.reshape(bs, self.draft_token_num)
             predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
                 predicts=predict,  # mutable
                 accept_index=accept_index,  # mutable

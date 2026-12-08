@@ -6,7 +6,7 @@
 #   - Auto-detects 4x32, 4x16, or 2x32 GPUs AND NVLink vs PCIe automatically
 #     (full 300 GB/s NV2 P2P + Branch-HC on NVLink; safe NCCL fallback on PCIe cards)
 #   - Variant: fp8 (Qwen/Qwen4-35B-A3B-FP8; set --variant bf16 or QWEN4_VARIANT=bf16 for full weights)
-#   - Spec:    dflash2 (RadixArk/Qwen4-35B-A3B-Dflash2 block-4; set DFLASH_BLOCK_SIZE=8 for pure math or --spec none|mtp)
+#   - Spec:    mtp (built-in Qwen4 MTP-3/4, zero extra draft repo; set --spec dflash2|none to override)
 #   - Context: 1,048,576 (1M native context) + HiCache pinned Host RAM KV/Mamba/PLE/DFlash2 offload ON
 #   - Parsers: --reasoning-parser qwen4, --tool-call-parser qwen4, --enable-multimodal DEFAULT ON
 #   - Startup: .v100w instant pre-packed rank weight loader DEFAULT ON (~4s warm load)
@@ -24,7 +24,7 @@ q4_jit_volume=${QWEN4_JIT_VOLUME:-qwen4-v100-jit}
 q4_port=${PORT:-8082}
 q4_variant=${QWEN4_VARIANT:-fp8}
 q4_profile=${QWEN4_PROFILE:-auto}
-q4_spec=${QWEN4_SPEC:-dflash2}
+q4_spec=${QWEN4_SPEC:-mtp}
 q4_label=org.sglang.qwen4.managed
 
 usage() {
@@ -48,12 +48,12 @@ Common Flags:
   --port PORT, -p PORT, or positional PORT   HTTP API port (default: 8082)
   --profile PROFILE                          auto (default) | 4x32 | 4x16 | 2x32 | nvlink-* | pcie-*
   --variant VARIANT                          fp8 (default) | bf16
-  --spec SPEC                                dflash2 (default, block-4; DFLASH_BLOCK_SIZE=8 optional) | none | mtp
+  --spec SPEC                                mtp (default, built-in MTP-3/4) | dflash2 (block-4/8) | none
 
 Zero-config defaults:
   - Auto-detects 4x32, 4x16, or 2x32 GPUs AND NVLink vs PCIe automatically
   - 1M context (1,048,576) + HiCache pinned Host RAM KV/Mamba/PLE/DFlash2 offload ON
-  - Reasoning parser (qwen4), tool-call parser (qwen4), multimodal vision, DFlash2-4 ON
+  - Reasoning parser (qwen4), tool-call parser (qwen4), multimodal vision, built-in MTP-3/4 ON
   - .v100w instant warm startup ON (saved to $HF_HOME/v100w-packs)
   - Auto-downloads missing weights from HuggingFace Hub into $HF_HOME/hub
   - Set MODELS_DIR=/path/to/models to bind-mount pre-downloaded checkpoints at /models:ro
