@@ -320,7 +320,11 @@ echo "[qwen4] Hardware: ${q4_tp}x ${q4_gpu_name} (${q4_min_vram_mb} MiB/GPU, lin
 # ---------------------------------------------------------------------------
 case "$q4_base_profile" in
   4x32)
-    q4_mem_fraction=${MEM_FRACTION:-0.86}
+    if [[ "$q4_spec" == "mtp" || "$q4_spec" == "eagle" ]]; then
+      q4_mem_fraction=${MEM_FRACTION:-0.80}
+    else
+      q4_mem_fraction=${MEM_FRACTION:-0.86}
+    fi
     q4_context_len=${CONTEXT_LENGTH:-1048576}
     q4_max_reqs=${MAX_RUNNING_REQUESTS:-16}
     q4_max_mamba=${MAX_MAMBA_CACHE_SIZE:-96}

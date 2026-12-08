@@ -862,6 +862,18 @@ class HybridLinearAttnBackend(AttentionBackend):
         # Dispatcher aliases the full-attn backend's pool refs.
         self.token_to_kv_pool = full_attn_backend.token_to_kv_pool
         self.req_to_token_pool = full_attn_backend.req_to_token_pool
+        if hasattr(full_attn_backend, "max_context_len"):
+            self.max_context_len = full_attn_backend.max_context_len
+
+    def get_verify_buffers_to_fill_after_draft(self):
+        return self.full_attn_backend.get_verify_buffers_to_fill_after_draft()
+
+    def update_verify_buffers_to_fill_after_draft(
+        self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
+    ):
+        return self.full_attn_backend.update_verify_buffers_to_fill_after_draft(
+            spec_info, cuda_graph_bs
+        )
 
     def _is_full_attn(
         self, layer: Optional[RadixAttention], layer_id: Optional[int] = None
@@ -887,8 +899,8 @@ class HybridLinearAttnBackend(AttentionBackend):
         return layer_id in self.full_attn_layers
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_draft_extend_v2():
-            # DRAFT_EXTEND_V2 only runs full-attn layers in the draft model,
+        if forward_batch.forward_mode.is_draft_extend(include_v2=True):
+            # DRAFT_EXTEND / DRAFT_EXTEND_V2 only run full-attn layers in the draft model,
             # so skip linear/mamba backend metadata which requires query_start_loc.
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
@@ -913,7 +925,12 @@ class HybridLinearAttnBackend(AttentionBackend):
         forward_mode: ForwardMode,
         spec_info: Optional[SpecInput],
     ):
-        for attn_backend in self.attn_backend_list:
+        backends = (
+            [self.full_attn_backend]
+            if forward_mode.is_draft_extend(include_v2=True)
+            else self.attn_backend_list
+        )
+        for attn_backend in backends:
             attn_backend.init_forward_metadata_capture_cuda_graph(
                 bs,
                 num_tokens,
@@ -956,7 +973,12 @@ class HybridLinearAttnBackend(AttentionBackend):
         spec_info: Optional[SpecInput],
         seq_lens_cpu: Optional[torch.Tensor],
     ):
-        for attn_backend in self.attn_backend_list:
+        backends = (
+            [self.full_attn_backend]
+            if forward_mode.is_draft_extend(include_v2=True)
+            else self.attn_backend_list
+        )
+        for attn_backend in backends:
             attn_backend.init_forward_metadata_replay_cuda_graph(
                 bs,
                 req_pool_indices,

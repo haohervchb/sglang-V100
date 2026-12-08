@@ -215,7 +215,13 @@ class EagleDraftWorker(BaseDraftWorker):
         if (c := self.draft_runner.canary_manager) is not None:
             c.mark_init_finished()
 
-        self.tree_mask_mode = TreeMaskMode.FULL_MASK
+        _tgt_be = self.target_worker.model_runner.attn_backend
+        _full_be = getattr(_tgt_be, "full_attn_backend", _tgt_be)
+        self.tree_mask_mode = (
+            TreeMaskMode.QLEN_ONLY
+            if _full_be.__class__.__name__ == "QwenSparseAttnBackend"
+            else TreeMaskMode.FULL_MASK
+        )
 
         self.plan_stream, self.plan_stream_ctx = _get_plan_stream(self.device)
 
@@ -312,7 +318,13 @@ class EagleDraftWorker(BaseDraftWorker):
         )
 
         self.draft_runner.draft_attn_backend = self.draft_attn_backend
-        self.tree_mask_mode = TreeMaskMode.FULL_MASK
+        _tgt_be = self.target_worker.model_runner.attn_backend
+        _full_be = getattr(_tgt_be, "full_attn_backend", _tgt_be)
+        self.tree_mask_mode = (
+            TreeMaskMode.QLEN_ONLY
+            if _full_be.__class__.__name__ == "QwenSparseAttnBackend"
+            else TreeMaskMode.FULL_MASK
+        )
 
     def init_cuda_graphs(self):
         """Capture cuda graphs."""
@@ -500,13 +512,15 @@ class EagleDraftWorker(BaseDraftWorker):
         # tree mask; over-size is safe. Skip per-iter .sum().item() D2H via UB.
         seq_lens_sum = batch.seq_lens_sum
         if seq_lens_sum is None:
-            if tree_mask_buf is None:
-                max_context_len = (
-                    self.target_worker.model_runner.attn_backend.max_context_len
+            if tree_mask_buf is None and self.tree_mask_mode == TreeMaskMode.FULL_MASK:
+                max_context_len = getattr(
+                    self.target_worker.model_runner.attn_backend,
+                    "max_context_len",
+                    self.target_worker.model_runner.model_config.context_len,
                 )
                 seq_lens_sum = batch.seq_lens.shape[0] * max_context_len
             else:
-                # tree_mask_buf preallocated -> kernel ignores seq_lens_sum.
+                # QLEN_ONLY or preallocated tree_mask_buf -> kernel ignores seq_lens_sum.
                 seq_lens_sum = 0
 
         (
@@ -827,6 +841,10 @@ class EagleDraftWorker(BaseDraftWorker):
         )
 
         # Prepare for draft extend in a separate stream
+        if self.plan_stream:
+            self.plan_stream.wait_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
         with self.plan_stream_ctx:
             forward_batch = draft_input.prepare_for_extend_to_fill_draft_kvcache(
                 batch,
@@ -1281,6 +1299,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         # Batch 1: Target verify
         # Prepare for target verify in a separate stream
+        if self.plan_stream:
+            self.plan_stream.wait_stream(fwd_stream)
         with self.plan_stream_ctx:
             verify_forward_batch, can_run_cuda_graph = (
                 verify_input.prepare_for_v2_verify(
@@ -1299,8 +1319,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self.plan_stream
             )
             if (
-                _is_npu
-                and self._target_worker.model_runner.model_is_mrope
+                self._target_worker.model_runner.model_is_mrope
                 and batch.spec_info is not None
                 and getattr(batch.spec_info, "positions", None) is not None
                 and not batch.forward_mode.is_idle()

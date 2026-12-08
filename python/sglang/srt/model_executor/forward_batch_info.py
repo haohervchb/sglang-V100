@@ -924,6 +924,34 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return mrope_positions
 
     def _compute_mrope_positions(self, model_runner: ModelRunner, batch: ScheduleBatch):
+        if self.seq_lens_cpu is None:
+            # SpecV2 gpu_only path (e.g. DRAFT_EXTEND_V2 / DECODE): positions are already on GPU.
+            batch_size = self.seq_lens.shape[0]
+            device = model_runner.device
+            mm_inputs = batch.multimodal_inputs
+            seq_positions = self.positions.to(dtype=torch.int64).view(batch_size, -1)
+            if (
+                all(mm_input is None for mm_input in mm_inputs)
+                or get_global_server_args().rl_on_policy_target is not None
+            ):
+                self.mrope_positions = seq_positions.flatten().unsqueeze(0).repeat(3, 1)
+            else:
+                mrope_deltas = [
+                    (
+                        torch.zeros(1, dtype=torch.int64)
+                        if mm_inputs[i] is None
+                        else mm_inputs[i].mrope_position_delta.squeeze(0)
+                    )
+                    for i in range(batch_size)
+                ]
+                mrope_delta_tensor = torch.stack(mrope_deltas, dim=0).to(device=device)
+                self.mrope_positions = (
+                    (seq_positions + mrope_delta_tensor)
+                    .flatten()
+                    .unsqueeze(0)
+                    .repeat(3, 1)
+                )
+            return
         # batch_size * [3 * seq_len]
         batch_size = self.seq_lens_cpu.shape[0]
         mrope_positions_list = [[]] * batch_size
