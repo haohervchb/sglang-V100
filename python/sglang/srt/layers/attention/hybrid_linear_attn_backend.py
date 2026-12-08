@@ -1084,6 +1084,121 @@ class HybridLinearAttnBackend(AttentionBackend):
                 **kwargs,
             )
 
+    def _commit_ple_states_after_verify(
+        self,
+        state_indices_tensor: torch.Tensor,
+        step_or_commit: torch.Tensor,
+        mamba_track_indices: Optional[torch.Tensor],
+        track_step_or_pre: Optional[torch.Tensor],
+        mamba_track_interval: int,
+        from_commit_lens: bool,
+    ) -> None:
+        """Commit Qwen4 PLE side states (short_conv + ngram context) after speculative verify.
+
+        During TARGET_VERIFY, Qwen4Exp writes per-verify-step states into
+        `short_conv_pool.intermediate_conv_state` and `ngram_pool.intermediate_context`.
+        Both pools share the exact same slot indices and prefix-cache track slots as
+        `mamba_pool`, so they must be scattered in lockstep with SSM/conv states.
+        """
+        pool = self.linear_attn_backend.req_to_token_pool
+        sc = getattr(pool, "short_conv_pool", None)
+        ng = getattr(pool, "ngram_pool", None)
+        has_sc = (
+            sc is not None
+            and sc.conv_state is not None
+            and sc.intermediate_conv_state is not None
+        )
+        has_ng = (
+            ng is not None
+            and ng.context is not None
+            and ng.intermediate_context is not None
+        )
+        if not has_sc and not has_ng:
+            return
+
+        if (
+            has_sc
+            and has_ng
+            and sc.conv_state.shape[0] == 1
+            and sc.conv_state.shape[1] == ng.context.shape[0]
+            and sc.intermediate_conv_state.shape[1] == ng.intermediate_context.shape[0]
+            and sc.intermediate_conv_state.shape[2] == ng.intermediate_context.shape[1]
+        ):
+            from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
+
+            if _sm70_gdn.mamba_state_scatter_all(
+                sc.conv_state,
+                sc.intermediate_conv_state,
+                ng.context.unsqueeze(0),
+                ng.intermediate_context.unsqueeze(0),
+                state_indices_tensor,
+                step_or_commit,
+                mamba_track_indices,
+                track_step_or_pre,
+                int(mamba_track_interval),
+                bool(from_commit_lens),
+            ):
+                return
+
+        if from_commit_lens:
+            last_correct_step_indices = step_or_commit.to(torch.int64) - 1
+            mamba_steps_to_track = None
+            if (
+                mamba_track_indices is not None
+                and track_step_or_pre is not None
+                and mamba_track_interval > 0
+            ):
+                interval = int(mamba_track_interval)
+                pre = track_step_or_pre.to(torch.int64)
+                cl = step_or_commit.to(torch.int64)
+                post = pre + cl
+                q_pre = torch.div(pre, interval, rounding_mode="floor")
+                q_post = torch.div(post, interval, rounding_mode="floor")
+                to_track_mask = q_pre != q_post
+                tracking_point = q_post * interval
+                to_track_ith = torch.clamp(tracking_point - pre - 1, min=0)
+                can_track_mask = to_track_mask & (to_track_ith < cl)
+                mamba_steps_to_track = torch.where(
+                    can_track_mask,
+                    to_track_ith,
+                    torch.full_like(to_track_ith, -1),
+                )
+        else:
+            last_correct_step_indices = step_or_commit
+            mamba_steps_to_track = track_step_or_pre
+
+        if has_sc:
+            fused_mamba_state_scatter_with_mask(
+                sc.conv_state,
+                sc.intermediate_conv_state,
+                state_indices_tensor,
+                last_correct_step_indices,
+            )
+            if mamba_track_indices is not None and mamba_steps_to_track is not None:
+                fused_mamba_state_scatter_with_mask(
+                    sc.conv_state,
+                    sc.intermediate_conv_state,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                )
+
+        if has_ng:
+            ng_dst = ng.context.unsqueeze(0)
+            ng_src = ng.intermediate_context.unsqueeze(0)
+            fused_mamba_state_scatter_with_mask(
+                ng_dst,
+                ng_src,
+                state_indices_tensor,
+                last_correct_step_indices,
+            )
+            if mamba_track_indices is not None and mamba_steps_to_track is not None:
+                fused_mamba_state_scatter_with_mask(
+                    ng_dst,
+                    ng_src,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                )
+
     def update_mamba_state_after_mtp_verify(
         self,
         last_correct_step_indices: torch.Tensor,
@@ -1131,6 +1246,14 @@ class HybridLinearAttnBackend(AttentionBackend):
             0,
             False,
         ):
+            self._commit_ple_states_after_verify(
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                0,
+                False,
+            )
             return
 
         # Use fully fused kernel that handles masking internally
@@ -1165,6 +1288,15 @@ class HybridLinearAttnBackend(AttentionBackend):
                 mamba_steps_to_track,
             )
 
+        self._commit_ple_states_after_verify(
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            0,
+            False,
+        )
+
     def update_mamba_state_after_mtp_verify_fused(
         self,
         commit_lens: torch.Tensor,
@@ -1183,7 +1315,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         )
         from sglang.jit_kernel import sm70_gdn_decode as _sm70_gdn
 
-        return _sm70_gdn.mamba_state_scatter_all(
+        if not _sm70_gdn.mamba_state_scatter_all(
             mamba_caches.temporal,
             mamba_caches.intermediate_ssm,
             mamba_caches.conv[0],
@@ -1194,4 +1326,15 @@ class HybridLinearAttnBackend(AttentionBackend):
             seq_lens_pre_verify,
             int(mamba_track_interval),
             True,
+        ):
+            return False
+
+        self._commit_ple_states_after_verify(
+            state_indices_tensor,
+            commit_lens,
+            mamba_track_indices,
+            seq_lens_pre_verify,
+            int(mamba_track_interval),
+            True,
         )
+        return True
