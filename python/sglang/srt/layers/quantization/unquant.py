@@ -151,8 +151,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
             _amx_process_weight_after_loading(layer, ["weight"])
             return
         from sglang.jit_kernel.sm70_w8a16_dense import (
+            pack_w8a16_weight,
             preinit_w8a16_runtime,
             quantize_w8a16_weight,
+            should_pack_w8a16,
             should_quantize_linear,
         )
 
@@ -160,8 +162,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
             old_weight = layer.weight
             preinit_w8a16_runtime(old_weight.device)
             w_u8, scales = quantize_w8a16_weight(old_weight.data)
+            packed = False
+            if should_pack_w8a16(w_u8):
+                w_packed = pack_w8a16_weight(w_u8)
+                if w_packed.data_ptr() != w_u8.data_ptr():
+                    w_u8 = w_packed
+                    packed = True
             layer.weight = Parameter(w_u8, requires_grad=False)
             layer.register_buffer("w8a16_scale", scales)
+            layer._w8a16_packed = packed
             old_weight.data = torch.empty(0, device="cpu")
 
     def apply(
@@ -173,7 +182,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if layer.weight.dtype == torch.uint8 and hasattr(layer, "w8a16_scale"):
             from sglang.jit_kernel.sm70_w8a16_dense import w8a16_linear
 
-            return w8a16_linear(x, layer.weight, layer.w8a16_scale, bias)
+            return w8a16_linear(
+                x,
+                layer.weight,
+                layer.w8a16_scale,
+                bias,
+                packed=getattr(layer, "_w8a16_packed", False),
+            )
 
         if use_intel_amx_backend(layer):
             x_shapes = x.shape

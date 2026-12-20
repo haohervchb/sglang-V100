@@ -107,3 +107,14 @@ def router_gemv_topk10_f32w(
     ext = load_mxfp4_moe_ext()
     assert ext is not None, "sm70_mxfp4_moe_ext unavailable"
     return ext.router_gemv_topk10_f32w(x_f16, w_f32, bias, float(routed_scale), bool(bias_on_logits))
+
+
+def router_topk10_sigmoid_f16_fast(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    routed_scale: float = 3.16,
+    bias_on_logits: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    ext = load_mxfp4_moe_ext()
+    assert ext is not None, "sm70_mxfp4_moe_ext unavailable"
+    return ext.router_topk10_sigmoid_f16_fast(logits, bias, float(routed_scale), bool(bias_on_logits))

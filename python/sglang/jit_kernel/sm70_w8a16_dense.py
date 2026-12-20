@@ -97,6 +97,22 @@ def quantize_w8a16_weight(w_f16: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return w_u8, scales
 
 
+def should_pack_w8a16(w_u8: torch.Tensor) -> bool:
+    if os.environ.get("SGLANG_SM70_W8A16_PACKED", "1") != "1":
+        return False
+    if not w_u8.is_cuda or w_u8.ndim != 2 or w_u8.dtype != torch.uint8:
+        return False
+    n, k = int(w_u8.shape[0]), int(w_u8.shape[1])
+    return (n % 32 == 0) and (k % 64 == 0) and (n <= 16384)
+
+
+def pack_w8a16_weight(w_u8: torch.Tensor) -> torch.Tensor:
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "pack_w8_mma"):
+        return w_u8
+    return ext.pack_w8_mma(w_u8)
+
+
 def _load_ext():
     global _EXT, _EXT_FAILED
     if _EXT is not None:
@@ -190,6 +206,7 @@ def w8a16_linear(
     w_u8: torch.Tensor,
     scales: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
+    packed: bool = False,
 ) -> torch.Tensor:
     ext = _load_ext()
     if ext is None:
@@ -203,6 +220,14 @@ def w8a16_linear(
         return out.view(*orig_shape[:-1], n)
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
+    if packed:
+        if m <= 64 and x_2d.data_ptr() % 16 == 0 and w_u8.data_ptr() % 16 == 0:
+            partials, counters = _get_workspace(x_2d.device)
+            out = ext.w8a16_hmma_packed(x_2d, w_u8, scales, bias, partials, counters)
+        else:
+            w_f16 = ext.dequant_packed_u8(w_u8, scales)
+            out = F.linear(x_2d, w_f16, bias)
+        return out.view(*orig_shape[:-1], n)
     if m <= 4 or (m == 5 and n >= 8192):
         out = ext.w8a16_gemv(x_2d, w_u8, scales, bias)
     elif m <= 64 and x_2d.data_ptr() % 16 == 0 and w_u8.data_ptr() % 16 == 0:

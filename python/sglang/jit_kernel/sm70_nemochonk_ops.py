@@ -228,3 +228,61 @@ def indexer_relu_weighted_sum_4h(dots: torch.Tensor, w: torch.Tensor) -> torch.T
     ext = load_nemochonk_ops_ext()
     assert ext is not None, "sm70_nemochonk_ops_ext unavailable"
     return ext.indexer_relu_weighted_sum_4h(dots, w)
+
+
+def sm70_chunk_kkt_solve_k128(
+    k: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+) -> torch.Tensor:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    return ext.sm70_chunk_kkt_solve_k128(k, g, beta, cu_seqlens, chunk_indices)
+
+
+def sm70_chunk_delta_h_k128_v64(
+    k: torch.Tensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    g: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_offsets: torch.Tensor,
+    nt_total: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    return ext.sm70_chunk_delta_h_k128_v64(
+        k, w, u, g, initial_state, initial_state_indices, cu_seqlens, chunk_offsets, int(nt_total)
+    )
+
+
+def sm70_chunk_fwd_o_hh3_k128_v64(
+    q_tok: torch.Tensor,
+    k_exp: torch.Tensor,
+    v_exp: torch.Tensor,
+    h: torch.Tensor,
+    g_exp: torch.Tensor,
+    cu_seqlens_exp: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    return ext.sm70_chunk_fwd_o_hh3_k128_v64(
+        q_tok, k_exp, v_exp, h, g_exp, cu_seqlens_exp, chunk_indices, float(scale)
+    )
+
+
+def indexer_logits_4h128_hmma(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w: torch.Tensor,
+    row_ends: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    return ext.indexer_logits_4h128_hmma(q, k, w, row_ends)

@@ -768,27 +768,93 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 g = g.clamp_min(float(lb))
             beta = b.float().view(T, layer.num_v_heads, hh).sigmoid()
 
-            eq = q.new_zeros(T, hh, layer.num_q_heads, layer.head_q_dim)
-            eq[:, -1] = q
             eg = g.new_zeros(T, hh, layer.num_v_heads)
             eg[:, 0] = g
-            eq = eq.flatten(0, 1).unsqueeze(0)
             ek = k.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
             ev = v.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
             eg = eg.flatten(0, 1).unsqueeze(0)
             eb = beta.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
 
-            core_exp, last_recurrent_state, h_exp = self.kernel_dispatcher.extend(
-                q=eq,
-                k=ek,
-                v=ev,
-                g=eg,
-                beta=eb,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
-                query_start_loc=query_start_loc * hh,
+            _use_sm70_gdp_hmma = (
+                hh == 3
+                and layer.head_k_dim == 128
+                and layer.head_q_dim == 128
+                and layer.head_v_dim == 64
+                and q.is_cuda
+                and q.dtype == torch.float16
+                and not is_npu()
+                and not is_cpu()
+                and torch.cuda.get_device_capability(q.device) == (7, 0)
             )
-            core_attn_out = core_exp[0].unflatten(0, (T, hh))[:, -1].contiguous()
+            if _use_sm70_gdp_hmma:
+                from sglang.jit_kernel.sm70_nemochonk_ops import (
+                    sm70_chunk_delta_h_k128_v64,
+                    sm70_chunk_fwd_o_hh3_k128_v64,
+                    sm70_chunk_kkt_solve_k128,
+                )
+                from sglang.srt.layers.attention.fla.cumsum import chunk_local_cumsum
+                from sglang.srt.layers.attention.fla.index import (
+                    prepare_chunk_indices,
+                    prepare_chunk_offsets,
+                )
+                from sglang.srt.layers.attention.fla.l2norm import l2norm_fwd
+                from sglang.srt.layers.attention.fla.wy_fast import recompute_w_u_fwd
+
+                q_norm = l2norm_fwd(q.contiguous().unsqueeze(0))
+                ek_norm = l2norm_fwd(ek)
+                cu_exp = (query_start_loc * 3).to(torch.int64)
+                ci = prepare_chunk_indices(cu_exp, FLA_CHUNK_SIZE)
+                co = prepare_chunk_offsets(cu_exp, FLA_CHUNK_SIZE)
+                eg_cs = chunk_local_cumsum(
+                    eg, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_exp, chunk_indices=ci
+                )
+                A_inv = sm70_chunk_kkt_solve_k128(ek_norm, eg_cs, eb, cu_exp, ci)
+                w_wy, u_wy = recompute_w_u_fwd(
+                    k=ek_norm,
+                    v=ev,
+                    beta=eb,
+                    g_cumsum=eg_cs,
+                    A=A_inv,
+                    cu_seqlens=cu_exp,
+                    chunk_indices=ci,
+                )
+                h_exp, v_new = sm70_chunk_delta_h_k128_v64(
+                    ek_norm,
+                    w_wy,
+                    u_wy,
+                    eg_cs,
+                    ssm_states,
+                    cache_indices,
+                    cu_exp,
+                    co,
+                    int(ci.shape[0]),
+                )
+                core_attn_out = sm70_chunk_fwd_o_hh3_k128_v64(
+                    q_norm[0],
+                    ek_norm,
+                    v_new,
+                    h_exp,
+                    eg_cs,
+                    cu_exp,
+                    ci,
+                    layer.head_k_dim**-0.5,
+                )
+                last_recurrent_state = None
+            else:
+                eq = q.new_zeros(T, hh, layer.num_q_heads, layer.head_q_dim)
+                eq[:, -1] = q
+                eq = eq.flatten(0, 1).unsqueeze(0)
+                core_exp, last_recurrent_state, h_exp = self.kernel_dispatcher.extend(
+                    q=eq,
+                    k=ek,
+                    v=ev,
+                    g=eg,
+                    beta=eb,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc * hh,
+                )
+                core_attn_out = core_exp[0].unflatten(0, (T, hh))[:, -1].contiguous()
             if (is_npu() or is_cpu()) and last_recurrent_state is not None:
                 ssm_states[cache_indices] = last_recurrent_state.to(
                     ssm_states.dtype, copy=False

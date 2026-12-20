@@ -31,6 +31,7 @@ from sglang.jit_kernel.sm70_mxfp4_moe import (
     repack_mxfp4,
     router_gemv_topk10_f32w,
     router_topk10_sigmoid,
+    router_topk10_sigmoid_f16_fast,
 )
 from sglang.jit_kernel.sm70_nemochonk_ops import (
     clamped_relu2_f16,
@@ -39,6 +40,7 @@ from sglang.jit_kernel.sm70_nemochonk_ops import (
     indexer_paged_logits_4h128_graph,
     indexer_short_topk,
     rmsnorm_gated_mamba2_f16,
+    indexer_logits_4h128_hmma,
     indexer_relu_weighted_sum_4h,
     small_n_linear_f16,
     wide_residual_write_read_rmsnorm,
@@ -327,12 +329,12 @@ class MistralLatentMoE(nn.Module):
             else None
         )
 
-        # Router gate: FP32 compute (matches Mistral training!)
+        # Router gate: native model dtype (FP16 on SM70 -> fast cuBLAS + 64T topk10!)
         self.gate = ReplicatedLinear(
             self.hidden_size,
             config.n_routed_experts,
             bias=False,
-            params_dtype=torch.float32,
+            params_dtype=None,
             quant_config=None,
             prefix=add_prefix("gate", prefix),
         )
@@ -387,6 +389,19 @@ class MistralLatentMoE(nn.Module):
         if (
             shortcut_normed.is_cuda
             and shortcut_normed.dtype == torch.float16
+            and self.gate.weight.dtype == torch.float16
+        ):
+            router_logits_f16 = F.linear(shortcut_normed, self.gate.weight)
+            topk_weights, topk_ids = router_topk10_sigmoid_f16_fast(
+                router_logits_f16,
+                self.router_biases,
+                self.experts.routed_scale,
+                self.experts.bias_on_logits,
+            )
+        elif (
+            shortcut_normed.is_cuda
+            and shortcut_normed.dtype == torch.float16
+            and self.gate.weight.dtype == torch.float32
             and 1 <= m <= 64
             and shortcut_normed.shape[1] % 256 == 0
         ):
@@ -398,10 +413,7 @@ class MistralLatentMoE(nn.Module):
                 self.experts.bias_on_logits,
             )
         else:
-            if shortcut_normed.is_cuda and shortcut_normed.dtype == torch.float16:
-                router_logits = F.linear(shortcut_normed, self.gate.weight.half()).float()
-            else:
-                router_logits = F.linear(shortcut_normed.float(), self.gate.weight)
+            router_logits = F.linear(shortcut_normed.float(), self.gate.weight.float())
             topk_weights, topk_ids = router_topk10_sigmoid(
                 router_logits,
                 self.router_biases,
@@ -581,13 +593,27 @@ class MistralGDPAttention(nn.Module):
         reduce_out: bool = True,
     ) -> torch.Tensor:
         qkv_gate, _ = self.wqkv_gate(hidden_states)
-        mixed_qkv = qkv_gate[:, : self.local_qkv_dim].contiguous()
+        is_pure_extend = (
+            forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+        )
+        if (
+            is_pure_extend
+            and qkv_gate.is_cuda
+            and qkv_gate.dtype == torch.float16
+            and qkv_gate.stride(1) == 1
+            and (qkv_gate.stride(0) % 8) == 0
+        ):
+            mixed_qkv = qkv_gate[:, : self.local_qkv_dim]
+        else:
+            mixed_qkv = qkv_gate[:, : self.local_qkv_dim].contiguous()
         gate = qkv_gate[:, self.local_qkv_dim :]
 
         if (
             hidden_states.is_cuda
             and hidden_states.dtype == torch.float16
-            and 1 <= hidden_states.shape[0] <= 64
+            and 1 <= hidden_states.shape[0] <= 16
             and self.w_decay_beta.weight.dtype == torch.float16
         ):
             decay_beta = small_n_linear_f16(hidden_states, self.w_decay_beta.weight)
@@ -691,7 +717,7 @@ class MistralLarge5Indexer(nn.Module):
         if (
             hidden_states.is_cuda
             and hidden_states.dtype == torch.float16
-            and 1 <= num_tokens <= 64
+            and 1 <= num_tokens <= 8
             and self.wk_weights_proj.weight.dtype == torch.float16
         ):
             kw = small_n_linear_f16(hidden_states, self.wk_weights_proj.weight)
@@ -735,7 +761,7 @@ class MistralLarge5Indexer(nn.Module):
         if (
             q_in.is_cuda
             and q_in.dtype == torch.float16
-            and 1 <= q_in.shape[0] <= 16
+            and 1 <= q_in.shape[0] <= 8
             and self.wq_b.weight.dtype == torch.float16
         ):
             q = small_n_linear_f16(q_in, self.wq_b.weight)
@@ -888,22 +914,41 @@ class MistralLarge5Indexer(nn.Module):
                 output.index_copy_(0, row_indices, indexer_short_topk(r_ends, self.topk))
                 continue
             slots = table[sid, :slen].long()
-            k_seq = k_cache.index_select(0, slots).squeeze(1)  # [slen, 128]
-            k_seq_t = k_seq.transpose(0, 1).contiguous()  # [128, slen]
-            # Chunk query rows to cap temp FP16 dots buffer at ~64 MB (2x larger chunks, zero FP32 [4,C,S]!)
-            chunk_rows_max = max(1, (8 * 1024 * 1024) // max(slen, 1))
-            for s0 in range(0, row_indices.numel(), chunk_rows_max):
-                sub_idx = row_indices[s0 : s0 + chunk_rows_max]
-                q_sub = q.index_select(0, sub_idx)  # [C, 4, 128]
-                w_sub = (w.index_select(0, sub_idx).float() * self.weights_scale).contiguous()  # [C, 4]
-                # Fast FP16 Tensor Core matmul: [4, C, 128] @ [128, slen] -> [4, C, slen] FP16
-                dots_f16 = torch.matmul(q_sub.transpose(0, 1), k_seq_t)
-                logits = indexer_relu_weighted_sum_4h(dots_f16, w_sub)
-                sub_ends = r_ends[s0 : s0 + chunk_rows_max]
-                sel = qsa_fast_topk(
-                    logits, torch.zeros_like(sub_ends), sub_ends, topk=self.topk
-                )
-                output.index_copy_(0, sub_idx, sel)
+            k_seq = k_cache.index_select(0, slots).squeeze(1).contiguous()  # [slen, 128]
+            use_fused_hmma = (
+                q.is_cuda
+                and q.dtype == torch.float16
+                and k_seq.dtype == torch.float16
+                and self.n_heads == 4
+                and self.head_dim == 128
+            )
+            if use_fused_hmma:
+                # Zero [4, C, S] intermediate dots buffer -> 64M FP32 logits cap (~256 MB)
+                chunk_rows_max = max(64, (64 * 1024 * 1024) // max(slen, 1))
+                for s0 in range(0, row_indices.numel(), chunk_rows_max):
+                    sub_idx = row_indices[s0 : s0 + chunk_rows_max]
+                    q_sub = q.index_select(0, sub_idx).contiguous()  # [C, 4, 128]
+                    w_sub = (w.index_select(0, sub_idx).float() * self.weights_scale).contiguous()
+                    sub_ends = r_ends[s0 : s0 + chunk_rows_max].contiguous()
+                    logits = indexer_logits_4h128_hmma(q_sub, k_seq, w_sub, sub_ends)
+                    sel = qsa_fast_topk(
+                        logits, torch.zeros_like(sub_ends), sub_ends, topk=self.topk
+                    )
+                    output.index_copy_(0, sub_idx, sel)
+            else:
+                k_seq_t = k_seq.transpose(0, 1).contiguous()  # [128, slen]
+                chunk_rows_max = max(1, (8 * 1024 * 1024) // max(slen, 1))
+                for s0 in range(0, row_indices.numel(), chunk_rows_max):
+                    sub_idx = row_indices[s0 : s0 + chunk_rows_max]
+                    q_sub = q.index_select(0, sub_idx)  # [C, 4, 128]
+                    w_sub = (w.index_select(0, sub_idx).float() * self.weights_scale).contiguous()
+                    dots_f16 = torch.matmul(q_sub.transpose(0, 1), k_seq_t)
+                    logits = indexer_relu_weighted_sum_4h(dots_f16, w_sub)
+                    sub_ends = r_ends[s0 : s0 + chunk_rows_max]
+                    sel = qsa_fast_topk(
+                        logits, torch.zeros_like(sub_ends), sub_ends, topk=self.topk
+                    )
+                    output.index_copy_(0, sub_idx, sel)
         return output
 
 
