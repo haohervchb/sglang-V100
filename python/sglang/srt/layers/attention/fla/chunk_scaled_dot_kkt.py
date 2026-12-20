@@ -138,10 +138,10 @@ def chunk_scaled_dot_kkt_fwd(
         Hg=Hg,
         K=K,
         BT=BT,
-        BK=64,
+        BK=32,
         IS_VARLEN=cu_seqlens is not None,
         USE_G=g_cumsum is not None,
         num_warps=8,
-        num_stages=3,
+        num_stages=1,
     )
     return A

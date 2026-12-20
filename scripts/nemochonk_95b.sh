@@ -19,10 +19,17 @@ nc_port=${PORT:-8080}
 nc_model=${NEMOCHONK_MODEL:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
 nc_served_name=${NEMOCHONK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
 nc_spec=${NEMOCHONK_SPEC:-mtp}
-nc_ctx=${NEMOCHONK_CONTEXT_LENGTH:-131072}
+nc_ctx=${NEMOCHONK_CONTEXT_LENGTH:-1048576}
 nc_mem_frac=${NEMOCHONK_MEM_FRACTION:-0.78}
 nc_cg_bs=${NEMOCHONK_CUDA_GRAPH_BS:-"1 2 4 8 16"}
 nc_max_reqs=${NEMOCHONK_MAX_RUNNING_REQUESTS:-32}
+nc_max_mamba=${NEMOCHONK_MAX_MAMBA_CACHE_SIZE:-160}
+nc_chunk_prefill=${NEMOCHONK_CHUNKED_PREFILL_SIZE:-6144}
+nc_host_kv=${NEMOCHONK_HOST_KV:-1}
+nc_host_kv_max_tok=${NEMOCHONK_HOST_KV_MAX_TOKENS:-1064960}
+nc_gpu_cache_tok=${NEMOCHONK_GPU_CACHE_TOKENS:-32768}
+nc_spec_max_bs=${NEMOCHONK_SPEC_MAX_BS:-1}
+nc_spec_min_acc=${NEMOCHONK_SPEC_MIN_ACC:-1.45}
 nc_w8a16=${NEMOCHONK_W8A16_DENSE:-1}
 nc_draft_w8_head=${NEMOCHONK_DRAFT_W8A16_LM_HEAD:-$nc_w8a16}
 nc_nv2=${NEMOCHONK_NV2_P2P:-1}
@@ -49,7 +56,11 @@ Environment overrides:
   NEMOCHONK_MODEL              HF repo ID or local snapshot path
   NEMOCHONK_SERVED_NAME        OpenAI model name (default: mistralai/NemoChonk-Nano-95B-A7B-Preview)
   NEMOCHONK_SPEC               mtp (default, built-in MTP-3) | none
-  NEMOCHONK_CONTEXT_LENGTH     Max context length (default: 131072, up to 1048576)
+  NEMOCHONK_CONTEXT_LENGTH     Max context length (default: 1048576 via Host-RAM KV offload)
+  NEMOCHONK_HOST_KV            1 (default, pinned Host-RAM KV + 32K GPU HBM2 hot cache) | 0 (GPU KV)
+  NEMOCHONK_SPEC_MAX_BS        Max batch size for MTP-3 before zero-overhead MTP-0 (default: 1)
+  NEMOCHONK_SPEC_MIN_ACC       Min C=1 EMA acceptance before auto-MTP-0 fallback (default: 1.45)
+  NEMOCHONK_CHUNKED_PREFILL_SIZE Chunked prefill token size (default: 6144)
   NEMOCHONK_MEM_FRACTION       Static GPU memory fraction (default: 0.78)
   NEMOCHONK_CUDA_GRAPH_BS      Space-separated CUDA graph batch sizes (default: "1 2 4 8 16")
   NEMOCHONK_MAX_RUNNING_REQUESTS Max concurrent requests (default: 32)
@@ -97,6 +108,8 @@ build_sglang_args() {
         --context-length "$nc_ctx"
         --mem-fraction-static "$nc_mem_frac"
         --max-running-requests "$nc_max_reqs"
+        --max-mamba-cache-size "$nc_max_mamba"
+        --chunked-prefill-size "$nc_chunk_prefill"
         --reasoning-parser mistral
         --tool-call-parser mistral
         --cuda-graph-bs
@@ -119,7 +132,7 @@ build_sglang_args() {
 case "$nc_action" in
     help|-h|--help) usage; exit 0 ;;
     host)
-        mkdir -p "$nc_jit_dir"/{sm70_nv2_p2p,sm70_nemochonk_ops,sm70_mxfp4_moe,sm70_gdn_decode,sm70_longctx_decode,triton,inductor}
+        mkdir -p "$nc_jit_dir"/{sm70_nv2_p2p,sm70_nemochonk_ops,sm70_mxfp4_moe,sm70_gdn_decode,sm70_longctx_decode,sm70_qsa_host_kv,triton,inductor}
         export PYTHONPATH="${nc_extra_py}:${nc_repo_dir}/python${PYTHONPATH:+:$PYTHONPATH}"
         export SGLANG_JIT_CACHE_DIR="$nc_jit_dir"
         export SGLANG_SM70_NV2_BUILD_DIR="$nc_jit_dir/sm70_nv2_p2p"
@@ -127,6 +140,12 @@ case "$nc_action" in
         export SGLANG_SM70_MXFP4_MOE_BUILD_DIR="$nc_jit_dir/sm70_mxfp4_moe"
         export SGLANG_SM70_GDN_BUILD_DIR="$nc_jit_dir/sm70_gdn_decode"
         export SGLANG_V100_DECODE_CUDA_BUILD_DIR="$nc_jit_dir/sm70_longctx_decode"
+        export SGLANG_SM70_QSA_HOST_KV_BUILD_DIR="$nc_jit_dir/sm70_qsa_host_kv"
+        export SGLANG_SM70_QSA_HOST_KV="$nc_host_kv"
+        export SGLANG_SM70_QSA_HOST_KV_MAX_TOKENS="$nc_host_kv_max_tok"
+        export SGLANG_SM70_QSA_GPU_CACHE_TOKENS="$nc_gpu_cache_tok"
+        export SGLANG_SM70_SPEC_MAX_BS="$nc_spec_max_bs"
+        export SGLANG_SM70_SPEC_MIN_ACC="$nc_spec_min_acc"
         export TRITON_CACHE_DIR="$nc_jit_dir/triton"
         export TORCHINDUCTOR_CACHE_DIR="$nc_jit_dir/inductor"
         export SGLANG_SM70_NV2_P2P="$nc_nv2"
@@ -192,7 +211,7 @@ case "$nc_action" in
             docker start "$nc_container"
             exit 0
         fi
-        mkdir -p "$nc_jit_dir"/{sm70_nv2_p2p,sm70_nemochonk_ops,sm70_mxfp4_moe,sm70_gdn_decode,sm70_longctx_decode,flashinfer,tvm-ffi,triton,inductor}
+        mkdir -p "$nc_jit_dir"/{sm70_nv2_p2p,sm70_nemochonk_ops,sm70_mxfp4_moe,sm70_gdn_decode,sm70_longctx_decode,sm70_qsa_host_kv,flashinfer,tvm-ffi,triton,inductor}
         resolved=$(resolve_model_path "$nc_model" "$nc_hf_home" "/root/.cache/huggingface")
         build_sglang_args "$resolved"
 
@@ -230,6 +249,12 @@ case "$nc_action" in
             -e "SGLANG_SM70_MXFP4_MOE_BUILD_DIR=/root/.cache/sglang-v100/sm70_mxfp4_moe" \
             -e "SGLANG_SM70_GDN_BUILD_DIR=/root/.cache/sglang-v100/sm70_gdn_decode" \
             -e "SGLANG_V100_DECODE_CUDA_BUILD_DIR=/root/.cache/sglang-v100/sm70_longctx_decode" \
+            -e "SGLANG_SM70_QSA_HOST_KV_BUILD_DIR=/root/.cache/sglang-v100/sm70_qsa_host_kv" \
+            -e "SGLANG_SM70_QSA_HOST_KV=${nc_host_kv}" \
+            -e "SGLANG_SM70_QSA_HOST_KV_MAX_TOKENS=${nc_host_kv_max_tok}" \
+            -e "SGLANG_SM70_QSA_GPU_CACHE_TOKENS=${nc_gpu_cache_tok}" \
+            -e "SGLANG_SM70_SPEC_MAX_BS=${nc_spec_max_bs}" \
+            -e "SGLANG_SM70_SPEC_MIN_ACC=${nc_spec_min_acc}" \
             -e "TRITON_CACHE_DIR=/root/.cache/sglang-v100/triton" \
             -e "TORCHINDUCTOR_CACHE_DIR=/root/.cache/sglang-v100/inductor" \
             -e "SGLANG_SM70_NV2_P2P=${nc_nv2}" \

@@ -175,6 +175,28 @@ def sm70_cuda_decode_partial(
     return partial_o, partial_lse
 
 
+_HOST_KV_STAGING_POOL = {}
+
+
+def _get_host_kv_prefill_staging(device, slen: int, dtype: torch.dtype, head_dim: int):
+    # Cache reusable staging buffer up to 65536 tokens (~32 MiB E5M2) to avoid
+    # per-layer allocations; use transient buffers for huge >64K contexts so
+    # peak VRAM is released immediately after the layer finishes.
+    if slen > 65536:
+        sk = torch.empty((slen, 1, head_dim), dtype=dtype, device=device)
+        sv = torch.empty((slen, 1, head_dim), dtype=dtype, device=device)
+        return sk, sv
+    key = (device.index, dtype, head_dim)
+    cap_slen = max(4096, ((slen + 4095) // 4096) * 4096)
+    entry = _HOST_KV_STAGING_POOL.get(key)
+    if entry is None or entry[0].shape[0] < cap_slen:
+        sk = torch.empty((cap_slen, 1, head_dim), dtype=dtype, device=device)
+        sv = torch.empty((cap_slen, 1, head_dim), dtype=dtype, device=device)
+        entry = (sk, sv)
+        _HOST_KV_STAGING_POOL[key] = entry
+    return entry[0][:slen], entry[1][:slen]
+
+
 def sm70_cuda_qsa_prefill(
     q,
     k_cache,
@@ -222,8 +244,34 @@ def sm70_cuda_qsa_prefill(
     ri_i32 = req_indices.to(dtype=torch.int32).contiguous()
     idx_i32 = indices.to(dtype=torch.int32).contiguous()
     sl_i32 = seq_lens.to(dtype=torch.int32).contiguous()
-    # Note: for rare non-g12 fallback prefill with pinned Host-KV, sm70_qsa_prefill
-    # reads pinned host K/V directly over CUDA UVA with zero extra staging overhead.
+    if (
+        not k_cache.is_cuda
+        and rtt_i32.numel() > 0
+        and hasattr(ext, "sm70_host_kv_gather_seq")
+    ):
+        # Stage the active sequence [slen, 1, 256] ONCE from pinned Host RAM to GPU HBM2
+        # at full 12 GB/s coalesced PCIe DMA, then run HMMA sparse prefill at 900 GB/s HBM2!
+        slen = int(sl_i32[0].item())
+        if slen > 0:
+            staged_k, staged_v = _get_host_kv_prefill_staging(
+                q.device, slen, k_view.dtype, k_view.shape[2]
+            )
+            ext.sm70_host_kv_gather_seq(
+                k_view, v_view, rtt_i32, ri_i32, slen, staged_k, staged_v
+            )
+            empty_i32 = rtt_i32.new_empty((0,), dtype=torch.int32)
+            ext.sm70_qsa_prefill(
+                q.contiguous(),
+                staged_k,
+                staged_v,
+                empty_i32,
+                empty_i32,
+                idx_i32,
+                sl_i32,
+                float(softmax_scale),
+                output,
+            )
+            return output
     ext.sm70_qsa_prefill(
         q.contiguous(),
         k_view,

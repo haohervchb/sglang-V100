@@ -170,15 +170,15 @@ class SM70HostKVDeviceCache:
         # Lightweight miss-tracking workspace for fused direct-UVA-on-miss kernels (~64 KB total!)
         self.max_batch_rows = int(max_batch_rows)
         self.max_topk = int(max_topk)
-        self.miss_pages = torch.empty((1024,), dtype=torch.int32, device=self.device)
+        self.miss_pages = torch.empty((4096,), dtype=torch.int32, device=self.device)
         self.miss_k_buf = torch.empty(
             (4096, head_num, head_dim), dtype=store_dtype, device=self.device
         )
         self.miss_v_buf = torch.empty(
             (4096, head_num, head_dim), dtype=store_dtype, device=self.device
         )
-        self.fetch_page_ids = torch.empty((1024,), dtype=torch.int32, device=self.device)
-        self.fetch_dst_pages = torch.empty((1024,), dtype=torch.int32, device=self.device)
+        self.fetch_page_ids = torch.empty((4096,), dtype=torch.int32, device=self.device)
+        self.fetch_dst_pages = torch.empty((4096,), dtype=torch.int32, device=self.device)
         self.counters = torch.zeros((4,), dtype=torch.int32, device=self.device)
         # Legacy resolve workspace allocated lazily only if resolve_qsa/resolve_window called
         self._legacy_ws: Optional[Dict[str, torch.Tensor]] = None

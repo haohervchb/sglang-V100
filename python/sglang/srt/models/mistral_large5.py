@@ -39,6 +39,7 @@ from sglang.jit_kernel.sm70_nemochonk_ops import (
     indexer_paged_logits_4h128_graph,
     indexer_short_topk,
     rmsnorm_gated_mamba2_f16,
+    indexer_relu_weighted_sum_4h,
     small_n_linear_f16,
     wide_residual_write_read_rmsnorm,
 )
@@ -397,7 +398,10 @@ class MistralLatentMoE(nn.Module):
                 self.experts.bias_on_logits,
             )
         else:
-            router_logits = F.linear(shortcut_normed.float(), self.gate.weight)
+            if shortcut_normed.is_cuda and shortcut_normed.dtype == torch.float16:
+                router_logits = F.linear(shortcut_normed, self.gate.weight.half()).float()
+            else:
+                router_logits = F.linear(shortcut_normed.float(), self.gate.weight)
             topk_weights, topk_ids = router_topk10_sigmoid(
                 router_logits,
                 self.router_biases,
@@ -624,7 +628,7 @@ def _get_ml5_graph_indexer_workspace(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     entry = _ML5_GRAPH_LOGITS_POOL.get(dev_idx)
     if entry is None or entry[0].shape[0] < rows or entry[0].shape[1] < max_ctx:
-        cap_rows = max(64, rows)
+        cap_rows = max(16, rows)
         cap_ctx = max(32768, max_ctx)
         logits_buf = torch.empty((cap_rows, cap_ctx), dtype=torch.float32, device=device)
         zeros_buf = torch.zeros((cap_rows,), dtype=torch.int32, device=device)
@@ -886,16 +890,15 @@ class MistralLarge5Indexer(nn.Module):
             slots = table[sid, :slen].long()
             k_seq = k_cache.index_select(0, slots).squeeze(1)  # [slen, 128]
             k_seq_t = k_seq.transpose(0, 1).contiguous()  # [128, slen]
-            # Chunk query rows to cap temp logit buffer at ~64 MB
-            chunk_rows_max = max(1, (16 * 1024 * 1024) // max(slen, 1))
+            # Chunk query rows to cap temp FP16 dots buffer at ~64 MB (2x larger chunks, zero FP32 [4,C,S]!)
+            chunk_rows_max = max(1, (8 * 1024 * 1024) // max(slen, 1))
             for s0 in range(0, row_indices.numel(), chunk_rows_max):
                 sub_idx = row_indices[s0 : s0 + chunk_rows_max]
                 q_sub = q.index_select(0, sub_idx)  # [C, 4, 128]
-                w_sub = w.index_select(0, sub_idx).float() * self.weights_scale  # [C, 4]
-                # Fast FP16 Tensor Core matmul: [4, C, 128] @ [128, slen] -> [4, C, slen]
-                dots = torch.matmul(q_sub.transpose(0, 1), k_seq_t).float()
-                dots.relu_()
-                logits = (dots * w_sub.transpose(0, 1).unsqueeze(-1)).sum(dim=0)
+                w_sub = (w.index_select(0, sub_idx).float() * self.weights_scale).contiguous()  # [C, 4]
+                # Fast FP16 Tensor Core matmul: [4, C, 128] @ [128, slen] -> [4, C, slen] FP16
+                dots_f16 = torch.matmul(q_sub.transpose(0, 1), k_seq_t)
+                logits = indexer_relu_weighted_sum_4h(dots_f16, w_sub)
                 sub_ends = r_ends[s0 : s0 + chunk_rows_max]
                 sel = qsa_fast_topk(
                     logits, torch.zeros_like(sub_ends), sub_ends, topk=self.topk

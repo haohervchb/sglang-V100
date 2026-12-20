@@ -437,6 +437,34 @@ class EagleDraftWorker(BaseDraftWorker):
             )
 
     def draft(self, batch: ScheduleBatch):
+        if self.speculative_num_steps == 0:
+            if batch.forward_mode.is_idle():
+                return EagleVerifyInput.create_idle_input(self.topk, 0, 1)
+            bs = len(batch.seq_lens)
+            draft_input: EagleDraftInput = batch.spec_info
+            cache = getattr(self, "_nospec_draft_bufs", None)
+            if cache is None or cache[0].shape[0] < bs:
+                cap = max(bs, 64)
+                cache = (
+                    torch.arange(cap, dtype=torch.int64, device=self.device).unsqueeze(1),
+                    torch.full((cap, 1), -1, dtype=torch.int64, device=self.device),
+                )
+                self._nospec_draft_bufs = cache
+            return EagleVerifyInput(
+                draft_token=draft_input.bonus_tokens.to(torch.int32),
+                custom_mask=None,
+                positions=batch.seq_lens.to(torch.int32),
+                retrieve_index=cache[0][:bs],
+                retrieve_next_token=cache[1][:bs],
+                retrieve_next_sibling=cache[1][:bs],
+                retrieve_cum_len=None,
+                spec_steps=0,
+                topk=self.topk,
+                draft_token_num=1,
+                capture_hidden_mode=None,
+                seq_lens_sum=None,
+                seq_lens_cpu=None,
+            )
         draft_input: EagleDraftInput = batch.spec_info
         forward_batch, can_cuda_graph = draft_input.prepare_for_v2_draft(
             self.req_to_token_pool,
@@ -1052,6 +1080,69 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 )
                 self.adaptive_controller.init_states()
 
+        # SM70 batch-size & acceptance-adaptive speculation: run full MTP for clean
+        # bs <= max_bs batches with good acceptance, and zero-overhead MTP-0 target
+        # decode (no draft_extend, in-place GDP decode) for bs > max_bs or low-acc Prose/Math.
+        from collections import deque
+        self._sm70_spec_max_bs = int(os.environ.get("SGLANG_SM70_SPEC_MAX_BS", "0"))
+        self._sm70_spec_min_acc = float(os.environ.get("SGLANG_SM70_SPEC_MIN_ACC", "1.45"))
+        self._sm70_spec_history = deque()
+        self._bs_spec_state: Optional[SpecRuntimeState] = None
+        self._bs_nospec_state: Optional[SpecRuntimeState] = None
+        self._nospec_dummy_topk_p: Optional[torch.Tensor] = None
+        self._nospec_dummy_topk_index: Optional[torch.Tensor] = None
+        self._nospec_dummy_hidden: Optional[torch.Tensor] = None
+        if (
+            self._sm70_spec_max_bs > 0
+            and self.adaptive_controller is None
+            and self.topk == 1
+            and self.speculative_num_steps >= 1
+        ):
+            with (
+                self._draft_worker.draft_tp_context(
+                    self._draft_worker.draft_runner.tp_group
+                ),
+                speculative_moe_backend_context(),
+                speculative_moe_a2a_backend_context(),
+            ):
+                self._bs_spec_state = SpecRuntimeState(
+                    speculative_num_steps=self.speculative_num_steps,
+                    speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+                    draft_attn_backend=self._draft_worker.draft_attn_backend,
+                    cuda_graph_runner=self._draft_worker.cuda_graph_runner,
+                    target_attn_backend=self._target_worker.model_runner.attn_backend,
+                    target_graph_runner=self._target_worker.model_runner.graph_runner,
+                    draft_extend_attn_backend=self._draft_worker.draft_extend_attn_backend,
+                    cuda_graph_runner_for_draft_extend=self._draft_worker.cuda_graph_runner_for_draft_extend,
+                )
+                self._bs_nospec_state = self.build_adaptive_runtime_state(
+                    speculative_num_steps=0,
+                    speculative_num_draft_tokens=1,
+                )
+                max_dummy_bs = max(
+                    int(self.server_args.max_running_requests or 64),
+                    max(self.server_args.cuda_graph_bs or [16]),
+                    64,
+                )
+                self._nospec_dummy_topk_p = torch.ones(
+                    (max_dummy_bs, self.topk), dtype=torch.float32, device=self.device
+                )
+                self._nospec_dummy_topk_index = torch.zeros(
+                    (max_dummy_bs, self.topk), dtype=torch.int64, device=self.device
+                )
+                if not self.speculative_algorithm.is_standalone():
+                    self._nospec_dummy_hidden = torch.zeros(
+                        (max_dummy_bs, EagleDraftInput.hidden_size_for(self._draft_worker)),
+                        dtype=EagleDraftInput.dtype_for(self._draft_worker),
+                        device=self.device,
+                    )
+                log_info_on_rank0(
+                    logger,
+                    f"SM70 batch-adaptive spec enabled: MTP-{self._bs_spec_state.speculative_num_steps} "
+                    f"for bs <= {self._sm70_spec_max_bs} (min_acc={self._sm70_spec_min_acc:.2f}), "
+                    f"zero-overhead MTP-0 (in-place decode, no draft_extend) otherwise.",
+                )
+
     @property
     def spec_v2_attn_backends(self) -> tuple:
         # Every attn backend a spec_v2 forward touches; consumed by
@@ -1075,6 +1166,32 @@ class EAGLEWorkerV2(BaseSpecWorker):
         pass
 
     def forward_batch_generation(self, batch: ScheduleBatch, on_publish=None):
+        if self._bs_nospec_state is not None:
+            if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+                self.apply_runtime_state(self._bs_spec_state, quiet=True)
+                for _r in (batch.reqs or ()):
+                    _r._sm70_draft_kv_dirty = False
+                    _r._sm70_acc_ema = 2.4
+                    _r._sm70_spec_iters = 0
+            else:
+                is_idle = batch.forward_mode.is_idle()
+                bs = 0 if is_idle else len(batch.seq_lens)
+                reqs_cur = () if is_idle else (batch.reqs or ())
+                any_dirty = any(
+                    getattr(_r, "_sm70_draft_kv_dirty", False) for _r in reqs_cur
+                )
+                use_nospec = (not is_idle) and (
+                    bs > self._sm70_spec_max_bs or any_dirty
+                )
+                target_state = (
+                    self._bs_nospec_state if use_nospec else self._bs_spec_state
+                )
+                self.apply_runtime_state(target_state, quiet=True)
+                if use_nospec:
+                    for _r in reqs_cur:
+                        _r._sm70_draft_kv_dirty = True
+                if not is_idle:
+                    self._sm70_spec_history.append((not use_nospec, list(reqs_cur)))
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             # Target prefill
             target_capture_mode = (
@@ -1137,20 +1254,47 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
-            with (
-                self.draft_worker.draft_tp_context(
-                    self.draft_worker.draft_runner.tp_group
-                ),
-                speculative_moe_backend_context(),
-                speculative_moe_a2a_backend_context(),
-            ):
-                self.draft_worker._draft_extend_for_decode(batch, batch_output)
+            if self.speculative_num_steps == 0 and self._nospec_dummy_topk_p is not None:
+                bs_cur = 0 if batch.forward_mode.is_idle() else len(batch.seq_lens)
+                ndi = batch_output.next_draft_input
+                ndi.topk_p = self._nospec_dummy_topk_p[:bs_cur]
+                ndi.topk_index = self._nospec_dummy_topk_index[:bs_cur]
+                ndi.hidden_states = (
+                    self._nospec_dummy_hidden[:bs_cur]
+                    if self._nospec_dummy_hidden is not None
+                    else None
+                )
+            else:
+                with (
+                    self.draft_worker.draft_tp_context(
+                        self.draft_worker.draft_runner.tp_group
+                    ),
+                    speculative_moe_backend_context(),
+                    speculative_moe_a2a_backend_context(),
+                ):
+                    self.draft_worker._draft_extend_for_decode(batch, batch_output)
 
             return batch_output
 
     def on_verify_complete_cpu(self, num_correct_drafts_per_req: list[int]) -> None:
         if self.adaptive_controller is not None:
             self.adaptive_controller.on_verify_complete(num_correct_drafts_per_req)
+        if self._bs_nospec_state is not None and num_correct_drafts_per_req:
+            if self._sm70_spec_history:
+                was_spec, reqs = self._sm70_spec_history.popleft()
+                if (
+                    was_spec
+                    and self._sm70_spec_min_acc > 0.0
+                    and len(reqs) == len(num_correct_drafts_per_req)
+                ):
+                    for _r, _nc in zip(reqs, num_correct_drafts_per_req):
+                        _acc = 1.0 + float(_nc)
+                        _ema = 0.75 * getattr(_r, "_sm70_acc_ema", 2.4) + 0.25 * _acc
+                        _iters = getattr(_r, "_sm70_spec_iters", 0) + 1
+                        _r._sm70_acc_ema = _ema
+                        _r._sm70_spec_iters = _iters
+                        if _iters >= 12 and _ema < self._sm70_spec_min_acc:
+                            _r._sm70_draft_kv_dirty = True
 
     # -- Adaptive speculative decoding protocol --
 
@@ -1164,8 +1308,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
         with self._override_worker_state(
             speculative_num_steps, speculative_num_draft_tokens
         ):
-            self._draft_worker.init_attention_backend()
-            self._draft_worker.init_cuda_graphs()
+            if speculative_num_steps == 0:
+                self._draft_worker.draft_attn_backend = None
+                self._draft_worker.draft_runner.draft_attn_backend = None
+                self._draft_worker.draft_extend_attn_backend = None
+                self._draft_worker.cuda_graph_runner = None
+                self._draft_worker.cuda_graph_runner_for_draft_extend = None
+            else:
+                self._draft_worker.init_attention_backend()
+                self._draft_worker.init_cuda_graphs()
 
             # Build target attention backend and CUDA graph runner
             target_model_runner = self._target_worker.model_runner
@@ -1207,18 +1358,19 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         return state
 
-    def apply_runtime_state(self, state: SpecRuntimeState) -> None:
+    def apply_runtime_state(self, state: SpecRuntimeState, quiet: bool = False) -> None:
         """Apply a pre-built runtime state to this worker."""
         if self.speculative_num_steps == state.speculative_num_steps:
             return
 
-        log_info_on_rank0(
-            logger,
-            "Switch adaptive runtime state: "
-            f"steps {self.speculative_num_steps} -> {state.speculative_num_steps}, "
-            f"draft_tokens {self.speculative_num_draft_tokens} -> "
-            f"{state.speculative_num_draft_tokens}",
-        )
+        if not quiet:
+            log_info_on_rank0(
+                logger,
+                "Switch adaptive runtime state: "
+                f"steps {self.speculative_num_steps} -> {state.speculative_num_steps}, "
+                f"draft_tokens {self.speculative_num_draft_tokens} -> "
+                f"{state.speculative_num_draft_tokens}",
+            )
 
         # Top-level
         self.speculative_num_steps = state.speculative_num_steps
@@ -1375,6 +1527,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         )
         can_use_sparse_tp_verify = (
             not batch.forward_mode.is_idle()
+            and self.speculative_num_steps >= 1
             and can_run_cuda_graph
             and self.topk == 1
             and not batch.return_logprob
@@ -1527,6 +1680,37 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
             predict_2d.masked_fill_(cols_off > cl_col, 0)
             predict = predict_2d.reshape(-1)
+        elif self.speculative_num_steps == 0:
+            if batch.forward_mode.is_idle():
+                predict = torch.empty((0,), dtype=torch.int32, device=self.device)
+                accept_lens = torch.empty((0,), dtype=torch.int32, device=self.device)
+                accept_index = torch.empty((0, 1), dtype=torch.int32, device=self.device)
+            else:
+                if logits_output.next_token_logits is not None:
+                    maybe_detect_nan(
+                        logits_output.next_token_logits, "verify(MTP-0): target model logits"
+                    )
+                    maybe_detect_inf(
+                        logits_output.next_token_logits, "verify(MTP-0): target model logits"
+                    )
+                    if vocab_mask is not None:
+                        from sglang.srt.constrained.base_grammar_backend import (
+                            apply_vocab_mask,
+                        )
+                        apply_vocab_mask(logits_output.next_token_logits, vocab_mask)
+                predict = self.target_worker.model_runner.sample(
+                    logits_output, verify_forward_batch
+                ).to(torch.int32)
+                ac = getattr(self, "_nospec_verify_bufs", None)
+                if ac is None or ac[0].shape[0] < bs:
+                    cap = max(bs, 64)
+                    ac = (
+                        torch.ones((cap,), dtype=torch.int32, device=self.device),
+                        torch.arange(cap, dtype=torch.int32, device=self.device).unsqueeze(1),
+                    )
+                    self._nospec_verify_bufs = ac
+                accept_lens = ac[0][:bs]
+                accept_index = ac[1][:bs]
         else:
             if logits_output.next_token_logits is not None:
                 maybe_detect_nan(
@@ -1543,7 +1727,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
         new_seq_lens = batch.seq_lens + accept_lens
 
         # Update mamba state for hybrid GDN models after verification
-        if (
+        # (for MTP-0 steps==0 on NemoChonk GDP, forward_extend already updated conv/SSM in-place!)
+        _ml5_inplace_nospec = (
+            self.speculative_num_steps == 0
+            and getattr(
+                self.target_worker.model_runner.model_config.hf_config,
+                "architectures",
+                None,
+            )
+            == ["MistralLarge5ForCausalLM"]
+        )
+        if not _ml5_inplace_nospec and (
             self.target_worker.model_runner.hybrid_gdn_config is not None
             or self.target_worker.model_runner.mamba2_config is not None
             or self.target_worker.model_runner.hybrid_lightning_config is not None
@@ -1558,13 +1752,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self.draft_worker.prompt_lookup.observe(
                     batch, accept_tokens, accept_lens
                 )
-            bonus_tokens = torch.empty_like(accept_lens, dtype=torch.int32)
-            fill_bonus_tokens[(bs,)](
-                accept_tokens,
-                accept_lens,
-                bonus_tokens,
-                self.speculative_num_draft_tokens,
-            )
+            if self.speculative_num_steps == 0:
+                bonus_tokens = predict
+            else:
+                bonus_tokens = torch.empty_like(accept_lens, dtype=torch.int32)
+                fill_bonus_tokens[(bs,)](
+                    accept_tokens,
+                    accept_lens,
+                    bonus_tokens,
+                    self.speculative_num_draft_tokens,
+                )
         else:
             bonus_tokens = torch.empty((0,), device=self.device, dtype=torch.int32)
 

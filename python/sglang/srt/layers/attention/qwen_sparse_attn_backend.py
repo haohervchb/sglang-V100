@@ -1804,7 +1804,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             layer_offset = pool.get_host_kv_layer_offset(layer.layer_id) if host_kv_cache is not None else 0
 
             def _run_qsa_prefill(q_in, req_idx, topk_in, seq_l):
-                if q_in.shape[1] in (4, 6):
+                if q_in.shape[1] in (4, 6, 8):
                     return sm70_cuda_qsa_prefill(
                         q_in.contiguous(),
                         k_buffer,

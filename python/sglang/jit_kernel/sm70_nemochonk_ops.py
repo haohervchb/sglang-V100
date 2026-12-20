@@ -222,3 +222,9 @@ def small_n_linear_f16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     ext = load_nemochonk_ops_ext()
     assert ext is not None
     return ext.small_n_linear_f16(x, w)
+
+
+def indexer_relu_weighted_sum_4h(dots: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None, "sm70_nemochonk_ops_ext unavailable"
+    return ext.indexer_relu_weighted_sum_4h(dots, w)

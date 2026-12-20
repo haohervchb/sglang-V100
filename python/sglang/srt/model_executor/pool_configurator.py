@@ -167,11 +167,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             return False
         from sglang.srt.layers.attention.qsa.config import (
             QSA_VARIANT_COMPRESSED,
+            QSA_VARIANT_TOKENWISE,
             parse_qsa_profile,
         )
 
         qsa_profile = parse_qsa_profile(mr.model_config.hf_config)
-        return qsa_profile is not None and qsa_profile.variant == QSA_VARIANT_COMPRESSED
+        return qsa_profile is not None and qsa_profile.variant in (
+            QSA_VARIANT_COMPRESSED,
+            QSA_VARIANT_TOKENWISE,
+        )
 
     def _compute_cell_size(self, mr: ModelRunner, num_layers: int) -> int:
         """Compute per-token KV cache cost in bytes. Subclasses can override."""
@@ -306,11 +310,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         else:
                             cell_size += qsa_idx_bytes
                     elif qsa_profile.variant == QSA_VARIANT_TOKENWISE:
-                        cell_size += QwenDSATokenToKVPool.qsa_bytes_per_token(
+                        qsa_idx_bytes = QwenDSATokenToKVPool.qsa_bytes_per_token(
                             kv_heads=qsa_profile.kv_heads,
                             head_dim=qsa_profile.head_dim,
                             num_layers=num_layers,
                         )
+                        mtp_extra_bytes = 0
                         if (
                             mr.server_args.speculative_algorithm is not None
                             and getattr(model_config.hf_config, "model_type", None) == "mistral_large5"
@@ -326,7 +331,48 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                                 head_dim=qsa_profile.head_dim,
                                 num_layers=1,
                             )
-                            cell_size += mtp_kv_bytes + mtp_idx_bytes
+                            mtp_extra_bytes = mtp_kv_bytes + mtp_idx_bytes
+                        if self._sm70_host_kv:
+                            import os
+
+                            target_gpu_toks = int(os.environ.get("SGLANG_SM70_QSA_GPU_CACHE_TOKENS", "32768"))
+                            target_gpu_bytes = target_gpu_toks * cell_size
+                            host_bytes_per_tok = cell_size
+                            self._gpu_bias_bytes = target_gpu_bytes + (16 << 20)
+                            env_cap = int(os.environ.get("SGLANG_SM70_QSA_HOST_KV_MAX_TOKENS", "1064960"))
+                            try:
+                                import psutil, resource
+                                avail_ram = int(psutil.virtual_memory().available)
+                                safe_host_budget = max(0, avail_ram - (16 << 30))
+                                soft_ml, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+                                if soft_ml != resource.RLIM_INFINITY and soft_ml > 0:
+                                    rank_budget = min(safe_host_budget // max(1, tp_size), int(soft_ml * 0.85))
+                                else:
+                                    rank_budget = safe_host_budget // max(1, tp_size)
+                                if host_bytes_per_tok > 0 and rank_budget > 0:
+                                    ram_cap = (rank_budget // host_bytes_per_tok) // 64 * 64
+                                    if ram_cap >= 65536 and ram_cap < env_cap:
+                                        logger.warning(
+                                            "SM70 QSA Host-KV (tokenwise): clamping max_tokens %d -> %d for Host RAM/memlock (%.1f GiB/rank).",
+                                            env_cap, ram_cap, rank_budget / (1 << 30),
+                                        )
+                                        env_cap = ram_cap
+                            except Exception:
+                                pass
+                            self._max_host_kv_tokens = env_cap
+                            gpu_cell = qsa_idx_bytes + mtp_extra_bytes
+                            logger.info(
+                                "SM70 QSA Host-KV (tokenwise) sizing: GPU cell=%d B/tok (idx=%d + mtp=%d), GPU cache bias=%.1f MiB, Host RAM=%d B/tok/rank, max_tokens_cap=%d.",
+                                gpu_cell,
+                                qsa_idx_bytes,
+                                mtp_extra_bytes,
+                                self._gpu_bias_bytes / (1024 * 1024),
+                                host_bytes_per_tok,
+                                env_cap,
+                            )
+                            cell_size = gpu_cell
+                        else:
+                            cell_size += qsa_idx_bytes + mtp_extra_bytes
 
         return cell_size
 

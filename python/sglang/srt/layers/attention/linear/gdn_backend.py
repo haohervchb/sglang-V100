@@ -479,6 +479,32 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
+            if draft_token_num == 1 and getattr(layer, "num_householder", 1) > 1:
+                mixed_qkv = causal_conv1d_update(
+                    mixed_qkv,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                )
+                from sglang.jit_kernel.sm70_nemochonk_ops import gdp_decode_3hh
+
+                core_attn_out = gdp_decode_3hh(
+                    mixed_qkv=mixed_qkv,
+                    decay=a,
+                    beta=b,
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices[:batch_size],
+                    scale=layer.head_k_dim**-0.5,
+                    lower_bound=getattr(layer, "decay_lower_bound", None),
+                )
+                self._track_mamba_state_decode(
+                    forward_batch, conv_states, ssm_states, cache_indices[:batch_size]
+                )
+                return core_attn_out
             if (
                 retrieve_parent_token is None
                 and retrieve_next_token is None

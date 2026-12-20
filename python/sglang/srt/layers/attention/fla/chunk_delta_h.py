@@ -22,26 +22,9 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
 
 
-@triton.autotune(
-    # Single hardcoded config. The kernel writes ht (final state) back into
-    # initial_state in-place; with multiple configs, triton's autotune benchmark
-    # phase invokes the kernel many times for timing and corrupts the cache pool,
-    # producing silently wrong output on the first user request. Restoring via
-    # `restore_value=["initial_state"]` works for unit tests but OOMs on
-    # production-scale models (e.g. Kimi-Linear-48B at default mem_fraction)
-    # because cloning the cache pool for each benchmark exceeds available memory.
-    # NT_BUCKET is kept in the autotune key for forward-compatibility (allows
-    # future per-bucket configs once the kernel is refactored to write final
-    # state to a separate output buffer).
-    # (Hand-tuned for V100 via standalone sweep /tmp/opencode/sweep_fwd_h.py on
-    # Qwen3.6-27B GDN shapes H=12,Hg=4,K=128,V=128. BV=16/num_warps=8 is 12.6x
-    # faster than the previous BV=32/num_warps=4 — which was an H100-style
-    # default that left V100 deeply under-occupied. Single config stays safe:
-    # no autotune benchmark phase, so no in-place initial_state corruption.)
-    configs=[triton.Config({"BV": 16}, num_warps=8, num_stages=2)],
-    key=["H", "K", "V", "BT", "USE_GK", "NT_BUCKET"],
-    **autotune_cache_kwargs,
-)
+# Hand-tuned for V100 SM70 without @triton.autotune (in-place initial_state update):
+#   V<=64 (e.g. NemoChonk H=6, V=64): BV=8, num_warps=8, num_stages=2 (48 CTAs, -28% latency)
+#   V>64  (e.g. Qwen4 H=12, V=128):   BV=16, num_warps=8, num_stages=2 (96 CTAs)
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -319,8 +302,8 @@ def chunk_gated_delta_rule_fwd_h(
 
     v_new = torch.empty_like(u) if save_new_value else None
 
-    def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+    BV = 8 if V <= 64 else 16
+    grid = (triton.cdiv(V, BV), N * H)
 
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
@@ -340,6 +323,7 @@ def chunk_gated_delta_rule_fwd_h(
         K=K,
         V=V,
         BT=BT,
+        BV=BV,
         USE_G=g is not None,
         USE_GK=gk is not None,
         USE_INITIAL_STATE=initial_state is not None,
@@ -347,5 +331,7 @@ def chunk_gated_delta_rule_fwd_h(
         SAVE_NEW_VALUE=v_new is not None,
         IS_VARLEN=cu_seqlens is not None,
         NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
+        num_warps=8,
+        num_stages=2,
     )
     return h, v_new

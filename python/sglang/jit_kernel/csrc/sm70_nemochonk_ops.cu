@@ -66,7 +66,56 @@ template <typename T> __device__ __forceinline__ T from_f32(float x);
 template <> __device__ __forceinline__ __half from_f32<__half>(float x) { return __float2half_rn(x); }
 template <> __device__ __forceinline__ float from_f32<float>(float x) { return x; }
 
-// Clean re-definition using to_f32 / from_f32
+__device__ __forceinline__ void load4_half_to_f32(const __half* p, float out[4]) {
+  const uint2 v = *reinterpret_cast<const uint2*>(p);
+  const __half2 h0 = *reinterpret_cast<const __half2*>(&v.x);
+  const __half2 h1 = *reinterpret_cast<const __half2*>(&v.y);
+  out[0] = __low2float(h0);
+  out[1] = __high2float(h0);
+  out[2] = __low2float(h1);
+  out[3] = __high2float(h1);
+}
+
+__device__ __forceinline__ void store4_f32_to_half(__half* p, const float in[4]) {
+  const __half2 h0 = __halves2half2(__float2half_rn(in[0]), __float2half_rn(in[1]));
+  const __half2 h1 = __halves2half2(__float2half_rn(in[2]), __float2half_rn(in[3]));
+  *reinterpret_cast<uint2*>(p) = make_uint2(
+      *reinterpret_cast<const uint32_t*>(&h0),
+      *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+template <typename StreamT>
+__device__ __forceinline__ void load4_stream(const StreamT* p, float out[4]);
+template <>
+__device__ __forceinline__ void load4_stream<__half>(const __half* p, float out[4]) {
+  load4_half_to_f32(p, out);
+}
+template <>
+__device__ __forceinline__ void load4_stream<float>(const float* p, float out[4]) {
+  const float4 v = *reinterpret_cast<const float4*>(p);
+  out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+}
+
+template <typename StreamT>
+__device__ __forceinline__ void store4_stream_round(StreamT* p, float v[4]);
+template <>
+__device__ __forceinline__ void store4_stream_round<__half>(__half* p, float v[4]) {
+  const __half2 h0 = __halves2half2(__float2half_rn(v[0]), __float2half_rn(v[1]));
+  const __half2 h1 = __halves2half2(__float2half_rn(v[2]), __float2half_rn(v[3]));
+  *reinterpret_cast<uint2*>(p) = make_uint2(
+      *reinterpret_cast<const uint32_t*>(&h0),
+      *reinterpret_cast<const uint32_t*>(&h1));
+  v[0] = __low2float(h0);
+  v[1] = __high2float(h0);
+  v[2] = __low2float(h1);
+  v[3] = __high2float(h1);
+}
+template <>
+__device__ __forceinline__ void store4_stream_round<float>(float* p, float v[4]) {
+  *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
+}
+
+// Vectorized 4-elem/iter (uint2 for FP16, float4 for FP32) fused wide residual + RMSNorm
 template <typename StreamT, bool DO_WRITE, bool HAS_EXTRA, bool DO_READ2>
 __global__ void __launch_bounds__(256) wide_res_kernel(
     StreamT* __restrict__ streams,
@@ -107,46 +156,60 @@ __global__ void __launch_bounds__(256) wide_res_kernel(
   }
   __syncthreads();
 
+  const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2];
+  const float ret0 = s_ret[0], ret1 = s_ret[1], ret2 = s_ret[2];
+  const float r1_0 = s_r1[0], r1_1 = s_r1[1], r1_2 = s_r1[2];
+  const float r2_0 = s_r2[0], r2_1 = s_r2[1], r2_2 = s_r2[2];
+
   StreamT* st_row = streams + static_cast<int64_t>(tok) * (3 * H);
   const __half* u_row = DO_WRITE ? (update + static_cast<int64_t>(tok) * H) : nullptr;
   const __half* eu_row = (DO_WRITE && HAS_EXTRA) ? (extra_update + static_cast<int64_t>(tok) * H) : nullptr;
 
-  constexpr int kMaxPerThr = 24;
-  float reg_m1[kMaxPerThr];
-  float reg_m2[kMaxPerThr];
+  constexpr int kMaxVecIters = 6;  // 6 * 256 * 4 = 6144 >= 5632
+  float reg_m1[kMaxVecIters][4];
+  float reg_m2[kMaxVecIters][4];
 
+  const int H4 = H >> 2;
   float sq1 = 0.0f;
   float sq2 = 0.0f;
   int idx = 0;
-  for (int c = tid; c < H; c += 256, ++idx) {
-    float u = 0.0f;
+  for (int c4 = tid; c4 < H4; c4 += 256, ++idx) {
+    const int c = c4 << 2;
+    float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (DO_WRITE) {
-      u = __half2float(u_row[c]);
+      load4_half_to_f32(u_row + c, u);
       if constexpr (HAS_EXTRA) {
-        u += __half2float(eu_row[c]);
+        float eu[4];
+        load4_half_to_f32(eu_row + c, eu);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) u[j] += eu[j];
       }
     }
-    float x0 = to_f32(st_row[0 * H + c]);
-    float x1 = to_f32(st_row[1 * H + c]);
-    float x2 = to_f32(st_row[2 * H + c]);
+    float x0[4], x1[4], x2[4];
+    load4_stream<StreamT>(st_row + 0 * H + c, x0);
+    load4_stream<StreamT>(st_row + 1 * H + c, x1);
+    load4_stream<StreamT>(st_row + 2 * H + c, x2);
     if constexpr (DO_WRITE) {
-      const StreamT nx0 = from_f32<StreamT>(x0 * s_ret[0] + u * s_w[0]);
-      const StreamT nx1 = from_f32<StreamT>(x1 * s_ret[1] + u * s_w[1]);
-      const StreamT nx2 = from_f32<StreamT>(x2 * s_ret[2] + u * s_w[2]);
-      st_row[0 * H + c] = nx0;
-      st_row[1 * H + c] = nx1;
-      st_row[2 * H + c] = nx2;
-      x0 = to_f32(nx0);
-      x1 = to_f32(nx1);
-      x2 = to_f32(nx2);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        x0[j] = x0[j] * ret0 + u[j] * w0;
+        x1[j] = x1[j] * ret1 + u[j] * w1;
+        x2[j] = x2[j] * ret2 + u[j] * w2;
+      }
+      store4_stream_round<StreamT>(st_row + 0 * H + c, x0);
+      store4_stream_round<StreamT>(st_row + 1 * H + c, x1);
+      store4_stream_round<StreamT>(st_row + 2 * H + c, x2);
     }
-    const float m1 = x0 * s_r1[0] + x1 * s_r1[1] + x2 * s_r1[2];
-    reg_m1[idx] = m1;
-    sq1 += m1 * m1;
-    if constexpr (DO_READ2) {
-      const float m2 = x0 * s_r2[0] + x1 * s_r2[1] + x2 * s_r2[2];
-      reg_m2[idx] = m2;
-      sq2 += m2 * m2;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float m1 = x0[j] * r1_0 + x1[j] * r1_1 + x2[j] * r1_2;
+      reg_m1[idx][j] = m1;
+      sq1 += m1 * m1;
+      if constexpr (DO_READ2) {
+        const float m2 = x0[j] * r2_0 + x1[j] * r2_1 + x2[j] * r2_2;
+        reg_m2[idx][j] = m2;
+        sq2 += m2 * m2;
+      }
     }
   }
 
@@ -162,10 +225,19 @@ __global__ void __launch_bounds__(256) wide_res_kernel(
   __half* o1_row = out1 + static_cast<int64_t>(tok) * H;
   __half* o2_row = DO_READ2 ? (out2 + static_cast<int64_t>(tok) * H) : nullptr;
   idx = 0;
-  for (int c = tid; c < H; c += 256, ++idx) {
-    o1_row[c] = __float2half_rn(reg_m1[idx] * inv_rms1 * __half2float(norm_w1[c]));
+  for (int c4 = tid; c4 < H4; c4 += 256, ++idx) {
+    const int c = c4 << 2;
+    float nw1[4], y1[4];
+    load4_half_to_f32(norm_w1 + c, nw1);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) y1[j] = reg_m1[idx][j] * inv_rms1 * nw1[j];
+    store4_f32_to_half(o1_row + c, y1);
     if constexpr (DO_READ2) {
-      o2_row[c] = __float2half_rn(reg_m2[idx] * inv_rms2 * __half2float(norm_w2[c]));
+      float nw2[4], y2[4];
+      load4_half_to_f32(norm_w2 + c, nw2);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) y2[j] = reg_m2[idx][j] * inv_rms2 * nw2[j];
+      store4_f32_to_half(o2_row + c, y2);
     }
   }
 }
@@ -562,7 +634,7 @@ std::tuple<torch::Tensor, torch::Tensor> wide_residual_write_read_rmsnorm(
   TORCH_CHECK(streams.is_cuda());
   const int M = static_cast<int>(streams.size(0));
   const int H = static_cast<int>(norm_w1.size(0));
-  TORCH_CHECK(streams.size(1) == 3 * H && H <= 256 * 24);
+  TORCH_CHECK(streams.size(1) == 3 * H && H <= 256 * 24 && (H % 4) == 0);
   const bool do_write = update_opt.has_value();
   const bool has_extra = extra_update_opt.has_value();
   const bool do_read2 = read_logit2_opt.has_value();
@@ -1070,6 +1142,55 @@ torch::Tensor small_n_linear_f16(torch::Tensor x, torch::Tensor w) {
 
 }  // namespace sm70_nemochonk
 
+
+// ============================================================================
+// 8. Fused 4-Head FP16 ReLU + Weighted Sum -> FP32 Logits (DSA Prefill Indexer)
+//    dots: [4, C, S] FP16 contiguous, w: [C, 4] FP32 contiguous -> out: [C, S] FP32
+//    Eliminates 3 full [4, C, S] FP32 temporary passes (6x less HBM traffic!)
+// ============================================================================
+__global__ void __launch_bounds__(256) indexer_relu_weighted_sum_4h_kernel(
+    const __half* __restrict__ dots,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int C,
+    int S) {
+  const int c = blockIdx.y;
+  const int s = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C || s >= S) return;
+  const int64_t cs = static_cast<int64_t>(C) * S;
+  const int64_t off = static_cast<int64_t>(c) * S + s;
+  const float* wc = w + static_cast<int64_t>(c) * 4;
+  float acc = 0.0f;
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    const float d = __half2float(dots[h * cs + off]);
+    if (d > 0.0f) acc = fmaf(d, wc[h], acc);
+  }
+  out[off] = acc;
+}
+
+torch::Tensor indexer_relu_weighted_sum_4h(torch::Tensor dots, torch::Tensor w) {
+  TORCH_CHECK(dots.is_cuda() && w.is_cuda());
+  TORCH_CHECK(dots.dtype() == torch::kHalf && w.dtype() == torch::kFloat32);
+  TORCH_CHECK(dots.dim() == 3 && dots.size(0) == 4 && w.dim() == 2 && w.size(1) == 4);
+  dots = dots.contiguous();
+  w = w.contiguous();
+  const int C = static_cast<int>(dots.size(1));
+  const int S = static_cast<int>(dots.size(2));
+  TORCH_CHECK(w.size(0) == C);
+  c10::cuda::CUDAGuard guard(dots.device());
+  auto out = torch::empty({C, S}, w.options());
+  if (C == 0 || S == 0) return out;
+  dim3 grid((S + 255) / 256, C);
+  indexer_relu_weighted_sum_4h_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(dots.data_ptr<at::Half>()),
+      w.data_ptr<float>(),
+      out.data_ptr<float>(),
+      C, S);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("wide_residual_write_read_rmsnorm", &sm70_nemochonk::wide_residual_write_read_rmsnorm);
   m.def("clamped_relu2_f16", &sm70_nemochonk::clamped_relu2_f16);
@@ -1081,4 +1202,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("indexer_short_topk", &sm70_nemochonk::indexer_short_topk);
   m.def("indexer_paged_logits_4h128_graph", &sm70_nemochonk::indexer_paged_logits_4h128_graph);
   m.def("small_n_linear_f16", &sm70_nemochonk::small_n_linear_f16);
+  m.def("indexer_relu_weighted_sum_4h", &indexer_relu_weighted_sum_4h);
 }
