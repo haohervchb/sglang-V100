@@ -347,6 +347,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             rows = int(getattr(spec_info, "num_tokens_per_req", 0) or 0)
         else:
             return
+        if self.compress_ratio <= 1:
+            if rows <= 0:
+                raise NotImplementedError(
+                    f"Tokenwise QSA {forward_mode.name} requires positive rows, got {rows}"
+                )
+            return
         ring_size = self.token_to_kv_pool.qsa_ring_size
         required = self.compress_ratio + rows - 1
         if rows <= 0 or required > ring_size:
@@ -1002,7 +1008,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         max_blocks = math.ceil(self.max_context_len / self.compress_ratio)
         max_pages = max(
             1,
-            math.ceil(max_blocks / self.token_to_kv_pool.qsa_compressed_page_size),
+            math.ceil(max_blocks / getattr(self.token_to_kv_pool, "qsa_compressed_page_size", 1)),
         )
         self._graph_seq_lens = torch.zeros(
             max_num_tokens, dtype=torch.int32, device=self.device
@@ -1062,11 +1068,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             torch.zeros(max_bs, dtype=torch.int32, pin_memory=True) for _ in range(2)
         ]
         self._extend_lens_pin_idx = 0
+        if self.compress_ratio <= 1:
+            req_pool = getattr(self.runner, "req_to_token_pool", None)
+            rtt = self.req_to_token if self.req_to_token is not None else getattr(req_pool, "req_to_token", None)
+            if rtt is not None:
+                try:
+                    from sglang.srt.models.mistral_large5 import _get_ml5_graph_indexer_workspace
+                    _get_ml5_graph_indexer_workspace(
+                        torch.device(self.device), max_num_tokens, int(rtt.shape[1])
+                    )
+                except Exception:
+                    pass
 
     def _require_compressed_cuda_graph_support(self) -> None:
         if (
             self.qsa_profile is not None
             and self.qsa_profile.variant != QSA_VARIANT_COMPRESSED
+            and not self.qsa_profile.draft_extend_cuda_graph
         ):
             raise NotImplementedError(
                 "QSA tokenwise CUDA-graph execution requires graph-stable "
@@ -1329,6 +1347,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         lengths = metadata.sequence_lengths.long()
         req_indices = req_pool_indices.long()
         ratio = metadata.compress_ratio
+        if ratio <= 1:
+            current_positions = (lengths - 1).clamp_min(0)
+            metadata.decode_logical_positions.copy_(current_positions.to(torch.int32))
+            return
         full_page = pool.qsa_compressed_page_size * ratio
 
         current_positions = (lengths - 1).clamp_min(0)
@@ -1636,18 +1658,46 @@ class QwenSparseAttnBackend(AttentionBackend):
             bs = q_sel.shape[0]
             host_kv_cache = pool.get_host_kv_cache() if hasattr(pool, "get_host_kv_cache") else None
             layer_offset = pool.get_host_kv_layer_offset(layer.layer_id) if host_kv_cache is not None else 0
-            output = sm70_cuda_qsa_decode(
-                q_sel.contiguous(),
-                k_buffer,
-                v_buffer,
-                self.req_to_token_pool.req_to_token,
-                forward_batch.req_pool_indices[:bs],
-                topk_indices.to(torch.int32).contiguous(),
-                forward_batch.seq_lens[:bs],
-                layer.scaling,
-                host_kv_cache=host_kv_cache,
-                layer_offset=layer_offset,
-            )
+            if q_sel.shape[1] in (4, 6, 8):
+                output = sm70_cuda_qsa_decode(
+                    q_sel.contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token_pool.req_to_token,
+                    forward_batch.req_pool_indices[:bs],
+                    topk_indices.to(torch.int32).contiguous(),
+                    forward_batch.seq_lens[:bs],
+                    layer.scaling,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
+                )
+            else:
+                half = q_sel.shape[1] // 2
+                o0 = sm70_cuda_qsa_decode(
+                    q_sel[:, :half, :].contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token_pool.req_to_token,
+                    forward_batch.req_pool_indices[:bs],
+                    topk_indices.to(torch.int32).contiguous(),
+                    forward_batch.seq_lens[:bs],
+                    layer.scaling,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
+                )
+                o1 = sm70_cuda_qsa_decode(
+                    q_sel[:, half:, :].contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token_pool.req_to_token,
+                    forward_batch.req_pool_indices[:bs],
+                    topk_indices.to(torch.int32).contiguous(),
+                    forward_batch.seq_lens[:bs],
+                    layer.scaling,
+                    host_kv_cache=host_kv_cache,
+                    layer_offset=layer_offset,
+                )
+                output = torch.cat((o0, o1), dim=1)
             return output.reshape(bs, -1)
         num_output_rows = q.shape[0]
         num_valid_rows = topk_indices.shape[0]
@@ -2144,7 +2194,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 self._sm70_sparse_decode_logged = True
             host_kv_cache = pool.get_host_kv_cache() if hasattr(pool, "get_host_kv_cache") else None
             layer_offset = pool.get_host_kv_layer_offset(layer.layer_id) if host_kv_cache is not None else 0
-            if q.shape[1] in (4, 6):
+            if q.shape[1] in (4, 6, 8):
                 output = sm70_cuda_qsa_decode(
                     q,
                     k_buffer,

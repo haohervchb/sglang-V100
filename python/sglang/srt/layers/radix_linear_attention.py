@@ -55,6 +55,8 @@ class RadixLinearAttention(nn.Module):
         activation: str = "silu",
         A_log: Optional[torch.Tensor] = None,
         dt_bias: Optional[torch.Tensor] = None,
+        num_householder: int = 1,
+        decay_lower_bound: Optional[float] = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -64,9 +66,11 @@ class RadixLinearAttention(nn.Module):
         self.head_q_dim = head_q_dim
         self.head_k_dim = head_k_dim
         self.head_v_dim = head_v_dim
+        self.num_householder = int(num_householder)
+        self.decay_lower_bound = decay_lower_bound
         self.q_dim = num_q_heads * head_q_dim
-        self.k_dim = num_k_heads * head_k_dim
-        self.v_dim = num_v_heads * head_v_dim
+        self.k_dim = num_k_heads * self.num_householder * head_k_dim
+        self.v_dim = num_v_heads * self.num_householder * head_v_dim
 
         self.conv_weights = conv_weights
         self.bias = bias

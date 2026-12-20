@@ -37,6 +37,15 @@ _ALLOW_SUFFIXES = (
     ".o_proj",
     ".shared_expert.gate_up_proj",
     ".shared_expert.down_proj",
+    # Mistral 5 / NemoChonk dense projections
+    ".wqkv_gate",
+    ".shared_experts.w1",
+    ".shared_experts.w2",
+    ".mlp.w1",
+    ".mlp.w2",
+    ".routed_expert_down_proj",
+    ".routed_expert_up_proj",
+    ".eagle_linear",
 )
 _DENY_SUBSTRINGS = (
     "visual",

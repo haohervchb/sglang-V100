@@ -14,6 +14,7 @@
 """Tokenizer loading utilities."""
 
 import json
+import os
 import logging
 import warnings
 from pathlib import Path
@@ -520,6 +521,30 @@ def get_tokenizer(
             kwargs["use_fast"] = True
 
     tokenizer_name = _resolve_tokenizer_name(tokenizer_name, kwargs)
+
+    # Native Mistral Tekken checkpoints (e.g., Mistral 5 / NemoChonk with tekken.json
+    # and no tokenizer_config.json) should load via MistralCommonBackend directly so
+    # chat templates, reasoning_effort, and tool formatting work natively.
+    _is_native_tekken = (
+        tokenizer_mode == "mistral"
+        or (
+            os.path.isdir(tokenizer_name)
+            and os.path.isfile(os.path.join(tokenizer_name, "tekken.json"))
+            and not os.path.isfile(os.path.join(tokenizer_name, "tokenizer_config.json"))
+        )
+    )
+    if _is_native_tekken:
+        try:
+            from transformers.tokenization_mistral_common import MistralCommonBackend
+
+            tokenizer = MistralCommonBackend.from_pretrained(tokenizer_name)
+            return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
+        except Exception as _mc_exc:
+            logger.warning(
+                "MistralCommonBackend failed for %s (%s); falling back to AutoTokenizer",
+                tokenizer_name,
+                _mc_exc,
+            )
 
     common_kwargs = dict(
         trust_remote_code=trust_remote_code,

@@ -112,7 +112,8 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
         and os.environ.get("SGLANG_SM70_FORCE_FP16", "1") != "0"
     ):
         conv_dtype = torch.float16
-        ssm_dtype = torch.float16
+        if not (config is not None and getattr(config, "force_fp32_ssm_state", False)):
+            ssm_dtype = torch.float16
 
     logger.debug(f"Mamba2 state dtype: conv_dtype={conv_dtype}, ssm_dtype={ssm_dtype}")
 

@@ -20,6 +20,17 @@ def adapt_config_dict(
     config_dict.update(kwargs)
     config_dict = _remap_general_mistral_args(config_dict)
 
+    is_mistral_large_5 = bool(config_dict.get("hybrid_layer_pattern")) and bool(
+        config_dict.get("gdp")
+    )
+    if is_mistral_large_5:
+        config_dict = _remap_mistral_large5_args(config_dict)
+        from sglang.srt.configs.mistral_large5 import MistralLarge5Config
+
+        config = MistralLarge5Config.from_dict(config_dict)
+        logger.debug("Initialized MistralLarge5Config %s", config)
+        return config_dict, config
+
     if bool(config_dict.get("quantization")):
         config_dict = _remap_mistral_quantization_args(config_dict)
 
@@ -264,6 +275,145 @@ def _remap_mistral_audio_args(config: dict) -> dict:
     return config
 
 
+def _expand_ml5_pattern(values: list[str], target_len: int) -> list[str]:
+    if len(values) == target_len:
+        return list(values)
+    if len(values) == 1:
+        return values * target_len
+    if target_len % len(values) == 0:
+        return values * (target_len // len(values))
+    raise ValueError(f"Cannot expand pattern of length {len(values)} to {target_len}")
+
+
+def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
+    """Map Mistral 5 / NemoChonk params.json fields into MistralLarge5Config fields."""
+    from sglang.srt.configs.mistral_large5 import parse_hybrid_layer_pattern
+
+    config["max_position_embeddings"] = max(
+        int(config.get("max_position_embeddings") or 0),
+        int(config.get("max_seq_len") or 128_000),
+    )
+    config["max_seq_len"] = config["max_position_embeddings"]
+
+    # Preserve raw quantization metadata without tripping SGLang Hopper FP8 quantizers.
+    raw_quant = config.pop("quantization", None)
+    converted = config.pop("converted", None) or {}
+    config["ml5_quantization"] = raw_quant
+    config["packed_mxfp4_routed_experts"] = bool(
+        converted.get("PackMxfp4RoutedExperts", False)
+    )
+    # Preserve vision encoder config passively for text-only serving on V100.
+    raw_vision = config.pop("vision_encoder", None)
+    if raw_vision is not None:
+        config["ml5_vision_encoder"] = raw_vision
+    config.pop("multimodal", None)
+
+    gdp = config.pop("gdp")
+    wide_residual = config.pop("residual")["wide_residual"]
+    moe = config.pop("moe")
+
+    pattern = config["hybrid_layer_pattern"]
+    layer_types, ffn_layer_types = parse_hybrid_layer_pattern(pattern)
+    if len(pattern) != int(config["num_hidden_layers"]):
+        raise ValueError(
+            f"hybrid_layer_pattern len={len(pattern)} != n_layers={config['num_hidden_layers']}"
+        )
+    config["num_hidden_layers"] = len(layer_types)
+    config["layer_types"] = layer_types
+    config["ffn_layer_types"] = ffn_layer_types
+
+    config["hidden_act"] = "clamped_relu2"
+    config["activation_tanh_clamp_scale"] = float(
+        config.pop("squared_relu_tanh_clamp_scale", 16.0)
+    )
+    config.pop("layer_naming_convention", None)
+    config.pop("ffn_type", None)
+
+    # GDP linear attention
+    decay = gdp.get("decay") or {
+        "activation": "softplus",
+        "lower_bound": gdp.get("decay_lower_bound"),
+    }
+    config["linear_attention_type"] = "gdp"
+    config["linear_num_key_heads"] = int(gdp["n_qk_heads"])
+    config["linear_num_value_heads"] = int(gdp["n_v_heads"])
+    config["linear_key_head_dim"] = int(gdp["qk_head_dim"])
+    config["linear_value_head_dim"] = int(gdp["v_head_dim"])
+    config["linear_conv_kernel_dim"] = int(gdp["conv_kernel_size"])
+    config["linear_num_householder"] = int(gdp["num_householder"])
+    config["linear_decay_lower_bound"] = decay.get("lower_bound")
+
+    # Wide residual
+    config["num_residual_streams"] = int(wide_residual["num_residuals"])
+    config["wide_residual_max_forget"] = float(wide_residual["retention"]["max_forget"])
+
+    # Latent shortcut MoE
+    config["n_routed_experts"] = int(moe["num_experts"])
+    config["num_experts"] = int(moe["num_experts"])
+    config["num_experts_per_tok"] = int(moe["num_experts_per_tok"])
+    config["moe_intermediate_size"] = int(moe["expert_hidden_dim"])
+    config["moe_latent_size"] = int(moe["expert_latent_dim"])
+    config["n_shared_experts"] = int(moe.get("num_shared_experts", 1))
+    config["routed_scaling_factor"] = float(moe.get("routed_scale", 1.0))
+    config["n_group"] = int(moe.get("num_expert_groups", 1))
+    config["topk_group"] = int(moe.get("num_expert_groups_per_tok", 1))
+    config["use_load_balancing_bias"] = bool(moe.get("use_load_balancing_bias", True))
+    config["router_bias_space"] = str(moe.get("router_bias_space", "score"))
+    renorm = str(moe.get("renorm_strategy", "NORMALIZED_SIGMOID"))
+    config["scoring_func"] = "sigmoid" if "SIGMOID" in renorm.upper() else "softmax"
+    config["norm_topk_prob"] = True
+    config["latent_moe_shortcut"] = bool(moe.get("shortcut_moe_pos1", True))
+
+    # DSA sparse attention
+    dsa = config.pop("dsa", None)
+    if isinstance(dsa, dict) and dsa:
+        config["index_topk"] = int(dsa["topk"])
+        config["index_n_heads"] = int(dsa["n_heads"])
+        config["index_kv_heads"] = 1
+        config["index_head_dim"] = int(dsa["head_dim"])
+        config["indexer_norm_eps"] = float(dsa.get("norm_eps", 1e-6))
+        config["dsa_fp8_indexer"] = bool(dsa.get("fp8_indexer", True))
+        config["dsa_fp8_kv_cache"] = bool(dsa.get("fp8_kv_cache", True))
+        config["dsa_fp8_indexer_q_amax_floor"] = float(
+            dsa.get("fp8_indexer_q_amax_floor") or 1e-10
+        )
+        config["dsa_fp8_indexer_k_amax_floor"] = float(
+            dsa.get("fp8_indexer_k_amax_floor") or 1e-10
+        )
+        sharing_str = dsa.get("sharing")
+        if sharing_str is not None:
+            sublayer_sharing = _expand_ml5_pattern(sharing_str.split(","), len(pattern))
+            block_sharing = [
+                mode for mode, ch in zip(sublayer_sharing, pattern) if ch in "M*"
+            ]
+            config["index_topk_pattern"] = [
+                {"full": "F", "shared": "S", "off": "D"}[m] for m in block_sharing
+            ]
+        else:
+            config["index_topk_pattern"] = [
+                "F" if lt == "full_attention" else "D" for lt in layer_types
+            ]
+
+    # Remove None-valued MLA fields that shadow defaults in ModelConfig
+    for mla_key in (
+        "q_lora_rank",
+        "qk_rope_head_dim",
+        "qk_nope_head_dim",
+        "kv_lora_rank",
+        "v_head_dim",
+    ):
+        if config.get(mla_key) is None:
+            config.pop(mla_key, None)
+
+    mtp = config.pop("mtp", None)
+    if isinstance(mtp, dict) and mtp:
+        config["mtp_config"] = mtp
+
+    config["model_type"] = "mistral_large5"
+    config["architectures"] = ["MistralLarge5ForCausalLM"]
+    return config
+
+
 def _remap_moe_args(config: dict) -> dict:
     moe_config_map = {
         "route_every_n": "moe_layer_freq",
@@ -348,7 +498,17 @@ class MistralConfigParser:
 def is_mistral_model(name) -> bool:
     """Return True if *name* refers to a Mistral model needing the custom parser."""
     lower = str(name).lower()
-    if "mistral-large-3" in lower or "mistral-small-4" in lower or "leanstral" in lower:
+    if (
+        "mistral-large-3" in lower
+        or "mistral-small-4" in lower
+        or "leanstral" in lower
+        or "nemochonk" in lower
+        or "mistral-5" in lower
+        or "mistral5" in lower
+    ):
+        return True
+    p = Path(str(name))
+    if p.is_dir() and (p / "params.json").is_file() and not (p / "config.json").is_file():
         return True
     # EAGLE drafts for Mistral targets ship native-format only (params.json +
     # consolidated.safetensors, no config.json), so route them through the
@@ -371,7 +531,10 @@ def load_mistral_config(
     """
     local_path = download_from_hf(model_path)
     parser = MistralConfigParser()
-    config_dict, _ = parser.parse(local_path)
+    config_dict, parsed_config = parser.parse(local_path)
+    if config_dict.get("model_type") == "mistral_large5":
+        parsed_config._name_or_path = str(local_path)
+        return parsed_config
 
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".json") as f:
         json.dump(config_dict, f)
@@ -513,6 +676,28 @@ def patch_mistral_common_tokenizer(tokenizer):
                 cleaned.append(msg)
             else:
                 cleaned.append(msg)
-        return tokenizer._orig_apply_chat_template(cleaned, **kwargs)
+        want_text = not kwargs.get("tokenize", True)
+        if want_text:
+            # mistral-common 2.0rc1 Tokenized objects omit `.text`; tokenize and
+            # decode with special tokens preserved so tokenize=False works cleanly.
+            tkw = dict(kwargs)
+            tkw["tokenize"] = True
+            tkw.pop("return_dict", None)
+            out = tokenizer._orig_apply_chat_template(cleaned, **tkw)
+            ids = out["input_ids"] if (hasattr(out, "get") and "input_ids" in out) else out
+            if ids and isinstance(ids[0], list):
+                return [tokenizer.decode(seq, skip_special_tokens=False) for seq in ids]
+            return tokenizer.decode(ids, skip_special_tokens=False)
+        out = tokenizer._orig_apply_chat_template(cleaned, **kwargs)
+        # transformers v5 MistralCommonBackend returns BatchEncoding({"input_ids": ...})
+        # when tokenize=True; SGLang callers expect list[int] when return_dict is not requested.
+        if (
+            not kwargs.get("return_dict", False)
+            and not isinstance(out, (list, str))
+            and hasattr(out, "get")
+            and "input_ids" in out
+        ):
+            return out["input_ids"]
+        return out
 
     tokenizer.apply_chat_template = _safe_apply_chat_template

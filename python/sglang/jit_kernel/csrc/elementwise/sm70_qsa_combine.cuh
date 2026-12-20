@@ -86,7 +86,7 @@ inline void combine(tvm::ffi::TensorView partial, tvm::ffi::TensorView lse,
       .with_device(device)
       .verify(out);
   const int h = int(heads.unwrap());
-  RuntimeCheck((h == 4 || h == 6) && batch.unwrap() >= 1 &&
+  RuntimeCheck((h == 4 || h == 6 || h == 8) && batch.unwrap() >= 1 &&
                    batch.unwrap() <= 256 && splits.unwrap() >= 1 &&
                    splits.unwrap() <= 160,
                "Unsupported QSA combine shape");
@@ -129,7 +129,7 @@ inline void combine_gated(tvm::ffi::TensorView partial, tvm::ffi::TensorView lse
       .with_device(device)
       .verify(out);
   const int h = int(heads.unwrap());
-  RuntimeCheck((h == 4 || h == 6) && batch.unwrap() >= 1 &&
+  RuntimeCheck((h == 4 || h == 6 || h == 8) && batch.unwrap() >= 1 &&
                    batch.unwrap() <= 256 && splits.unwrap() >= 1 &&
                    splits.unwrap() <= 160,
                "Unsupported QSA combine_gated shape");

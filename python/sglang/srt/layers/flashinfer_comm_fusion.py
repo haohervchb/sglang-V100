@@ -127,7 +127,7 @@ if is_flashinfer_available():
                 "flashinfer.comm unified allreduce_fusion API is not available, "
                 "falling back to standard implementation"
             )
-    except ImportError:
+    except (ImportError, AttributeError, OSError):
         _flashinfer_allreduce_unavailable = True
         logger.warning(
             "flashinfer.comm is not available, falling back to standard "

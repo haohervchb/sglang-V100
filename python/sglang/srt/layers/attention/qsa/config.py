@@ -79,7 +79,10 @@ def _text_config(config):
 
 def _is_qwen_family(config) -> bool:
     model_type = str(getattr(config, "model_type", "") or "")
-    return model_type.startswith("qwen")
+    return model_type.startswith("qwen") or model_type in (
+        "mistral_large5",
+        "mistral_large5_mtp",
+    )
 
 
 def _require_fields(config, fields) -> dict:
@@ -153,7 +156,10 @@ def _parse_tokenwise(text_config) -> QSAProfile:
         # This tree's BF16 reference indexer is not graph-stable yet, so the
         # flag stays off and draft-extend runs eagerly through the shared
         # backend.  Flip it only together with a graph-ready tokenwise path.
-        draft_extend_cuda_graph=False,
+        draft_extend_cuda_graph=(
+            str(getattr(text_config, "model_type", "") or "")
+            in ("mistral_large5", "mistral_large5_mtp")
+        ),
     )
 
 

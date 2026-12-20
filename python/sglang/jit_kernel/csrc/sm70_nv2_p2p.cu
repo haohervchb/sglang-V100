@@ -3678,6 +3678,440 @@ void nv2_all_reduce_2shot_f16(torch::Tensor out, torch::Tensor inp) {
       make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, total_u4);
 }
 
+
+// ============================================================================
+// 6b. FUSED Lamport 1-Shot Push AR (+ optional partial2) + 3-Stream WideResidual
+//     Write + 1 or 2 Reads + RMSNorm (NemoChonk / Mistral 5, H=3072, 384 thr)
+// ============================================================================
+__device__ __forceinline__ float ml5_fast_sigmoid(float x) {
+  return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ uint4 hadd2_u4(uint4 a, uint4 b) {
+  return make_uint4(
+      h2_to_u32(__hadd2(u32_to_h2(a.x), u32_to_h2(b.x))),
+      h2_to_u32(__hadd2(u32_to_h2(a.y), u32_to_h2(b.y))),
+      h2_to_u32(__hadd2(u32_to_h2(a.z), u32_to_h2(b.z))),
+      h2_to_u32(__hadd2(u32_to_h2(a.w), u32_to_h2(b.w))));
+}
+
+__device__ __forceinline__ float2 ar4_h2_to_f2(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+  float2 fa = __half22float2(u32_to_h2(a));
+  float2 fb = __half22float2(u32_to_h2(b));
+  float2 fc = __half22float2(u32_to_h2(c));
+  float2 fd = __half22float2(u32_to_h2(d));
+  return make_float2(
+      __half2float(__float2half_rn(fa.x + fb.x + fc.x + fd.x)),
+      __half2float(__float2half_rn(fa.y + fb.y + fc.y + fd.y)));
+}
+
+__device__ __forceinline__ uint32_t norm_h2_plain(float c0, float c1, uint32_t gam, float inv_rms) {
+  float2 fg = __half22float2(u32_to_h2(gam));
+  return h2_to_u32(__floats2half2_rn(c0 * inv_rms * fg.x, c1 * inv_rms * fg.y));
+}
+
+template <int H, bool HAS_P2, bool DO_READ2>
+__global__ void __launch_bounds__(H / 8, 2)
+nv2_push_ar_wide_write_read_rmsnorm_kernel(
+    const __half* __restrict__ partial1,
+    const __half* __restrict__ partial2,
+    __half* __restrict__ streams,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    const float* __restrict__ read_logit1,
+    const __half* __restrict__ norm_w1,
+    __half* __restrict__ out1,
+    const float* __restrict__ read_logit2,
+    const __half* __restrict__ norm_w2,
+    __half* __restrict__ out2,
+    PeerPushPtrs ptrs,
+    uint32_t* __restrict__ d_epoch,
+    int M,
+    float eps1,
+    float eps2,
+    float max_forget) {
+  constexpr int kHU4 = H >> 3;
+  constexpr int kWarps = kHU4 >> 5;
+  const uint32_t epoch = d_epoch[blockIdx.x];
+  const int tid = threadIdx.x;
+  if ((int)blockIdx.x >= M) {
+    if (tid == 0) {
+      d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+    }
+    return;
+  }
+
+  __shared__ float s_w[3];
+  __shared__ float s_ret[3];
+  __shared__ float s_r1[3];
+  __shared__ float s_r2[3];
+  __shared__ float s_warp1[kWarps];
+  __shared__ float s_warp2[kWarps];
+  __shared__ float s_inv_rms1;
+  __shared__ float s_inv_rms2;
+
+  if (tid < 3) {
+    s_w[tid] = 2.0f * ml5_fast_sigmoid(write_logit[tid]);
+    s_ret[tid] = 1.0f - max_forget * ml5_fast_sigmoid(-retention_logit[tid]);
+    s_r1[tid] = ml5_fast_sigmoid(read_logit1[tid]);
+    if constexpr (DO_READ2) {
+      s_r2[tid] = ml5_fast_sigmoid(read_logit2[tid]);
+    }
+  }
+  __syncthreads();
+
+  const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2];
+  const float ret0 = s_ret[0], ret1 = s_ret[1], ret2 = s_ret[2];
+  const float r1_0 = s_r1[0], r1_1 = s_r1[1], r1_2 = s_r1[2];
+  const float r2_0 = DO_READ2 ? s_r2[0] : 0.0f;
+  const float r2_1 = DO_READ2 ? s_r2[1] : 0.0f;
+  const float r2_2 = DO_READ2 ? s_r2[2] : 0.0f;
+
+  const size_t epoch_off = (size_t)epoch * kNumGPU * kPushRankBytes;
+  uint4* push1 = reinterpret_cast<uint4*>(ptrs.push1 + epoch_off);
+  uint4* push2 = reinterpret_cast<uint4*>(ptrs.push2 + epoch_off);
+  uint4* push3 = reinterpret_cast<uint4*>(ptrs.push3 + epoch_off);
+  uint4* poll1 = reinterpret_cast<uint4*>(ptrs.poll1 + epoch_off);
+  uint4* poll2 = reinterpret_cast<uint4*>(ptrs.poll2 + epoch_off);
+  uint4* poll3 = reinterpret_cast<uint4*>(ptrs.poll3 + epoch_off);
+
+  const uint4* p1_u4 = reinterpret_cast<const uint4*>(partial1);
+  const uint4* p2_u4 = HAS_P2 ? reinterpret_cast<const uint4*>(partial2) : nullptr;
+  uint4* st_u4 = reinterpret_cast<uint4*>(streams);
+  uint4* o1_u4 = reinterpret_cast<uint4*>(out1);
+  uint4* o2_u4 = DO_READ2 ? reinterpret_cast<uint4*>(out2) : nullptr;
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  uint4 first_my = z4;
+  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+    uint4 raw = p1_u4[offset];
+    if constexpr (HAS_P2) {
+      raw = hadd2_u4(raw, p2_u4[offset]);
+    }
+    if (m == (int)blockIdx.x) first_my = raw;
+    const uint4 my_in = clear_pos_zero_u4(raw);
+    st_vol_u4(push1 + offset, my_in);
+    st_vol_u4(push2 + offset, my_in);
+    st_vol_u4(push3 + offset, my_in);
+  }
+
+  const uint4 gam1_u4 = __ldg(reinterpret_cast<const uint4*>(norm_w1) + tid);
+  const uint4 gam2_u4 = DO_READ2 ? __ldg(reinterpret_cast<const uint4*>(norm_w2) + tid) : z4;
+
+  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+    uint4 v0;
+    if (m == (int)blockIdx.x) {
+      v0 = first_my;
+    } else {
+      v0 = p1_u4[offset];
+      if constexpr (HAS_P2) v0 = hadd2_u4(v0, p2_u4[offset]);
+    }
+
+    const size_t st_base = (size_t)m * (size_t)(3 * kHU4) + (size_t)tid;
+    const uint4 x0_u4 = __ldg(st_u4 + st_base + 0 * kHU4);
+    const uint4 x1_u4 = __ldg(st_u4 + st_base + 1 * kHU4);
+    const uint4 x2_u4 = __ldg(st_u4 + st_base + 2 * kHU4);
+
+    uint4 v1, v2, v3;
+    while (true) {
+      v1 = ld_vol_u4(poll1 + offset);
+      v2 = ld_vol_u4(poll2 + offset);
+      v3 = ld_vol_u4(poll3 + offset);
+      if (!has_pos_zero_u4(v1) && !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) break;
+    }
+    st_vol_u4(poll1 + offset, z4);
+    st_vol_u4(poll2 + offset, z4);
+    st_vol_u4(poll3 + offset, z4);
+
+    const uint32_t v0w[4] = {v0.x, v0.y, v0.z, v0.w};
+    const uint32_t v1w[4] = {v1.x, v1.y, v1.z, v1.w};
+    const uint32_t v2w[4] = {v2.x, v2.y, v2.z, v2.w};
+    const uint32_t v3w[4] = {v3.x, v3.y, v3.z, v3.w};
+    const uint32_t s0w[4] = {x0_u4.x, x0_u4.y, x0_u4.z, x0_u4.w};
+    const uint32_t s1w[4] = {x1_u4.x, x1_u4.y, x1_u4.z, x1_u4.w};
+    const uint32_t s2w[4] = {x2_u4.x, x2_u4.y, x2_u4.z, x2_u4.w};
+    uint32_t ns0w[4], ns1w[4], ns2w[4];
+
+    float m1_f[8];
+    float m2_f[8];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 u = ar4_h2_to_f2(v0w[j], v1w[j], v2w[j], v3w[j]);
+      const float2 sx0 = __half22float2(u32_to_h2(s0w[j]));
+      const float2 sx1 = __half22float2(u32_to_h2(s1w[j]));
+      const float2 sx2 = __half22float2(u32_to_h2(s2w[j]));
+
+      const __half2 hnx0 = __floats2half2_rn(sx0.x * ret0 + u.x * w0, sx0.y * ret0 + u.y * w0);
+      const __half2 hnx1 = __floats2half2_rn(sx1.x * ret1 + u.x * w1, sx1.y * ret1 + u.y * w1);
+      const __half2 hnx2 = __floats2half2_rn(sx2.x * ret2 + u.x * w2, sx2.y * ret2 + u.y * w2);
+      ns0w[j] = h2_to_u32(hnx0);
+      ns1w[j] = h2_to_u32(hnx1);
+      ns2w[j] = h2_to_u32(hnx2);
+
+      const float2 fx0 = __half22float2(hnx0);
+      const float2 fx1 = __half22float2(hnx1);
+      const float2 fx2 = __half22float2(hnx2);
+
+      const float a1 = fx0.x * r1_0 + fx1.x * r1_1 + fx2.x * r1_2;
+      const float b1 = fx0.y * r1_0 + fx1.y * r1_1 + fx2.y * r1_2;
+      m1_f[2 * j + 0] = a1;
+      m1_f[2 * j + 1] = b1;
+      sq1 += a1 * a1 + b1 * b1;
+
+      if constexpr (DO_READ2) {
+        const float a2 = fx0.x * r2_0 + fx1.x * r2_1 + fx2.x * r2_2;
+        const float b2 = fx0.y * r2_0 + fx1.y * r2_1 + fx2.y * r2_2;
+        m2_f[2 * j + 0] = a2;
+        m2_f[2 * j + 1] = b2;
+        sq2 += a2 * a2 + b2 * b2;
+      }
+    }
+
+    st_u4[st_base + 0 * kHU4] = make_uint4(ns0w[0], ns0w[1], ns0w[2], ns0w[3]);
+    st_u4[st_base + 1 * kHU4] = make_uint4(ns1w[0], ns1w[1], ns1w[2], ns1w[3]);
+    st_u4[st_base + 2 * kHU4] = make_uint4(ns2w[0], ns2w[1], ns2w[2], ns2w[3]);
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sq1 += __shfl_down_sync(0xffffffffu, sq1, off);
+      if constexpr (DO_READ2) sq2 += __shfl_down_sync(0xffffffffu, sq2, off);
+    }
+    if (lane == 0) {
+      s_warp1[warp] = sq1;
+      if constexpr (DO_READ2) s_warp2[warp] = sq2;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      float tot1 = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) tot1 += s_warp1[w];
+      s_inv_rms1 = rsqrtf(tot1 * (1.0f / (float)H) + eps1);
+      if constexpr (DO_READ2) {
+        float tot2 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) tot2 += s_warp2[w];
+        s_inv_rms2 = rsqrtf(tot2 * (1.0f / (float)H) + eps2);
+      }
+    }
+    __syncthreads();
+
+    const float ir1 = s_inv_rms1;
+    o1_u4[offset] = make_uint4(
+        norm_h2_plain(m1_f[0], m1_f[1], gam1_u4.x, ir1),
+        norm_h2_plain(m1_f[2], m1_f[3], gam1_u4.y, ir1),
+        norm_h2_plain(m1_f[4], m1_f[5], gam1_u4.z, ir1),
+        norm_h2_plain(m1_f[6], m1_f[7], gam1_u4.w, ir1));
+    if constexpr (DO_READ2) {
+      const float ir2 = s_inv_rms2;
+      o2_u4[offset] = make_uint4(
+          norm_h2_plain(m2_f[0], m2_f[1], gam2_u4.x, ir2),
+          norm_h2_plain(m2_f[2], m2_f[3], gam2_u4.y, ir2),
+          norm_h2_plain(m2_f[4], m2_f[5], gam2_u4.z, ir2),
+          norm_h2_plain(m2_f[6], m2_f[7], gam2_u4.w, ir2));
+    }
+    if (m + kPushCTAs < M) __syncthreads();
+  }
+
+  if (tid == 0) {
+    d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
+// ============================================================================
+// 6c. FUSED Lamport 1-Shot Push AR + RMSNorm + TP Slice (NemoChonk MoE H=768 -> 192)
+// ============================================================================
+template <int H>
+__global__ void __launch_bounds__(H / 8, 4)
+nv2_push_ar_rmsnorm_slice_kernel(
+    const __half* __restrict__ partial,
+    const __half* __restrict__ norm_w,
+    __half* __restrict__ out_slice,
+    PeerPushPtrs ptrs,
+    uint32_t* __restrict__ d_epoch,
+    int M,
+    int slice_start_u4,
+    int slice_len_u4,
+    float eps) {
+  constexpr int kHU4 = H >> 3;
+  constexpr int kWarps = kHU4 >> 5;
+  const uint32_t epoch = d_epoch[blockIdx.x];
+  const int tid = threadIdx.x;
+  if ((int)blockIdx.x >= M) {
+    if (tid == 0) {
+      d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+    }
+    return;
+  }
+
+  const size_t epoch_off = (size_t)epoch * kNumGPU * kPushRankBytes;
+  uint4* push1 = reinterpret_cast<uint4*>(ptrs.push1 + epoch_off);
+  uint4* push2 = reinterpret_cast<uint4*>(ptrs.push2 + epoch_off);
+  uint4* push3 = reinterpret_cast<uint4*>(ptrs.push3 + epoch_off);
+  uint4* poll1 = reinterpret_cast<uint4*>(ptrs.poll1 + epoch_off);
+  uint4* poll2 = reinterpret_cast<uint4*>(ptrs.poll2 + epoch_off);
+  uint4* poll3 = reinterpret_cast<uint4*>(ptrs.poll3 + epoch_off);
+
+  const uint4* p_u4 = reinterpret_cast<const uint4*>(partial);
+  uint4* o_u4 = reinterpret_cast<uint4*>(out_slice);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  const bool in_slice = (tid >= slice_start_u4 && tid < slice_start_u4 + slice_len_u4);
+
+  uint4 first_my = z4;
+  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+    const uint4 raw = p_u4[offset];
+    if (m == (int)blockIdx.x) first_my = raw;
+    const uint4 my_in = clear_pos_zero_u4(raw);
+    st_vol_u4(push1 + offset, my_in);
+    st_vol_u4(push2 + offset, my_in);
+    st_vol_u4(push3 + offset, my_in);
+  }
+
+  const uint4 gam_u4 = in_slice ? __ldg(reinterpret_cast<const uint4*>(norm_w) + tid) : z4;
+  __shared__ float s_warp[kWarps];
+  __shared__ float s_inv_rms;
+
+  for (int m = blockIdx.x; m < M; m += kPushCTAs) {
+    const uint32_t offset = (uint32_t)m * (uint32_t)kHU4 + (uint32_t)tid;
+    const uint4 v0 = (m == (int)blockIdx.x) ? first_my : p_u4[offset];
+
+    uint4 v1, v2, v3;
+    while (true) {
+      v1 = ld_vol_u4(poll1 + offset);
+      v2 = ld_vol_u4(poll2 + offset);
+      v3 = ld_vol_u4(poll3 + offset);
+      if (!has_pos_zero_u4(v1) && !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) break;
+    }
+    st_vol_u4(poll1 + offset, z4);
+    st_vol_u4(poll2 + offset, z4);
+    st_vol_u4(poll3 + offset, z4);
+
+    const float2 u0 = ar4_h2_to_f2(v0.x, v1.x, v2.x, v3.x);
+    const float2 u1 = ar4_h2_to_f2(v0.y, v1.y, v2.y, v3.y);
+    const float2 u2 = ar4_h2_to_f2(v0.z, v1.z, v2.z, v3.z);
+    const float2 u3 = ar4_h2_to_f2(v0.w, v1.w, v2.w, v3.w);
+    float sq = u0.x * u0.x + u0.y * u0.y + u1.x * u1.x + u1.y * u1.y
+             + u2.x * u2.x + u2.y * u2.y + u3.x * u3.x + u3.y * u3.y;
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sq += __shfl_down_sync(0xffffffffu, sq, off);
+    }
+    if (lane == 0) s_warp[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+      float tot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) tot += s_warp[w];
+      s_inv_rms = rsqrtf(tot * (1.0f / (float)H) + eps);
+    }
+    __syncthreads();
+
+    if (in_slice) {
+      const float ir = s_inv_rms;
+      o_u4[(size_t)m * (size_t)slice_len_u4 + (size_t)(tid - slice_start_u4)] = make_uint4(
+          norm_h2_plain(u0.x, u0.y, gam_u4.x, ir),
+          norm_h2_plain(u1.x, u1.y, gam_u4.y, ir),
+          norm_h2_plain(u2.x, u2.y, gam_u4.z, ir),
+          norm_h2_plain(u3.x, u3.y, gam_u4.w, ir));
+    }
+    if (m + kPushCTAs < M) __syncthreads();
+  }
+
+  if (tid == 0) {
+    d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
+void nv2_push_ar_wide_write_read_rmsnorm_f16(
+    torch::Tensor partial1,
+    c10::optional<torch::Tensor> partial2_opt,
+    torch::Tensor streams,
+    torch::Tensor write_logit,
+    torch::Tensor retention_logit,
+    torch::Tensor read_logit1,
+    torch::Tensor norm_w1,
+    torch::Tensor out1,
+    c10::optional<torch::Tensor> read_logit2_opt,
+    c10::optional<torch::Tensor> norm_w2_opt,
+    c10::optional<torch::Tensor> out2_opt,
+    double eps1,
+    double eps2,
+    double max_forget) {
+  c10::cuda::CUDAGuard guard(partial1.device());
+  const int M = static_cast<int>(partial1.size(0));
+  const int H = static_cast<int>(partial1.size(1));
+  TORCH_CHECK(H == 3072, "nv2_push_ar_wide_write_read_rmsnorm_f16 expects H=3072, got ", H);
+  TORCH_CHECK((size_t)M * (size_t)H * 2ull <= kPushRankBytes, "M exceeds NV2 push buffer");
+  if (M <= 0) return;
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  const bool has_p2 = partial2_opt.has_value();
+  const bool do_r2 = read_logit2_opt.has_value() && norm_w2_opt.has_value() && out2_opt.has_value();
+  const __half* p1 = reinterpret_cast<const __half*>(partial1.data_ptr());
+  const __half* p2 = has_p2 ? reinterpret_cast<const __half*>(partial2_opt->data_ptr()) : nullptr;
+  __half* st = reinterpret_cast<__half*>(streams.data_ptr());
+  const float* wl = write_logit.data_ptr<float>();
+  const float* rl = retention_logit.data_ptr<float>();
+  const float* r1 = read_logit1.data_ptr<float>();
+  const __half* nw1 = reinterpret_cast<const __half*>(norm_w1.data_ptr());
+  __half* o1 = reinterpret_cast<__half*>(out1.data_ptr());
+  const float* r2 = do_r2 ? read_logit2_opt->data_ptr<float>() : nullptr;
+  const __half* nw2 = do_r2 ? reinterpret_cast<const __half*>(norm_w2_opt->data_ptr()) : nullptr;
+  __half* o2 = do_r2 ? reinterpret_cast<__half*>(out2_opt->data_ptr()) : nullptr;
+  auto ptrs = make_peer_push_ptrs();
+  const float fe1 = static_cast<float>(eps1);
+  const float fe2 = static_cast<float>(eps2);
+  const float fmf = static_cast<float>(max_forget);
+  if (!has_p2 && !do_r2) {
+    nv2_push_ar_wide_write_read_rmsnorm_kernel<3072, false, false><<<kPushCTAs, 384, 0, stream>>>(
+        p1, p2, st, wl, rl, r1, nw1, o1, r2, nw2, o2, ptrs, g_ctx.d_push_epoch, M, fe1, fe2, fmf);
+  } else if (!has_p2 && do_r2) {
+    nv2_push_ar_wide_write_read_rmsnorm_kernel<3072, false, true><<<kPushCTAs, 384, 0, stream>>>(
+        p1, p2, st, wl, rl, r1, nw1, o1, r2, nw2, o2, ptrs, g_ctx.d_push_epoch, M, fe1, fe2, fmf);
+  } else if (has_p2 && !do_r2) {
+    nv2_push_ar_wide_write_read_rmsnorm_kernel<3072, true, false><<<kPushCTAs, 384, 0, stream>>>(
+        p1, p2, st, wl, rl, r1, nw1, o1, r2, nw2, o2, ptrs, g_ctx.d_push_epoch, M, fe1, fe2, fmf);
+  } else {
+    nv2_push_ar_wide_write_read_rmsnorm_kernel<3072, true, true><<<kPushCTAs, 384, 0, stream>>>(
+        p1, p2, st, wl, rl, r1, nw1, o1, r2, nw2, o2, ptrs, g_ctx.d_push_epoch, M, fe1, fe2, fmf);
+  }
+}
+
+void nv2_push_ar_rmsnorm_slice_f16(
+    torch::Tensor partial,
+    torch::Tensor norm_w,
+    torch::Tensor out_slice,
+    int64_t slice_start,
+    int64_t slice_len,
+    double eps) {
+  c10::cuda::CUDAGuard guard(partial.device());
+  const int M = static_cast<int>(partial.size(0));
+  const int H = static_cast<int>(partial.size(1));
+  TORCH_CHECK(H == 768, "nv2_push_ar_rmsnorm_slice_f16 expects H=768, got ", H);
+  TORCH_CHECK((slice_start % 8) == 0 && (slice_len % 8) == 0);
+  TORCH_CHECK((size_t)M * (size_t)H * 2ull <= kPushRankBytes, "M exceeds NV2 push buffer");
+  if (M <= 0) return;
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  nv2_push_ar_rmsnorm_slice_kernel<768><<<kPushCTAs, 96, 0, stream>>>(
+      reinterpret_cast<const __half*>(partial.data_ptr()),
+      reinterpret_cast<const __half*>(norm_w.data_ptr()),
+      reinterpret_cast<__half*>(out_slice.data_ptr()),
+      make_peer_push_ptrs(), g_ctx.d_push_epoch, M,
+      static_cast<int>(slice_start >> 3), static_cast<int>(slice_len >> 3),
+      static_cast<float>(eps));
+}
+
 void nv2_push_ar_f16(torch::Tensor out, torch::Tensor inp) {
   c10::cuda::CUDAGuard guard(inp.device());
   const uint32_t total_u4 = static_cast<uint32_t>(inp.numel() >> 3);
@@ -5370,6 +5804,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nv2_all_gather_f16", &sglang::sm70_nv2_p2p::nv2_all_gather_f16);
   m.def("nv2_all_reduce_2shot_f16", &sglang::sm70_nv2_p2p::nv2_all_reduce_2shot_f16);
   m.def("nv2_push_ar_f16", &sglang::sm70_nv2_p2p::nv2_push_ar_f16);
+  m.def("nv2_push_ar_wide_write_read_rmsnorm_f16", &sglang::sm70_nv2_p2p::nv2_push_ar_wide_write_read_rmsnorm_f16);
+  m.def("nv2_push_ar_rmsnorm_slice_f16", &sglang::sm70_nv2_p2p::nv2_push_ar_rmsnorm_slice_f16);
   m.def("nv2_push_ar_hc_down_gate_f16", &sglang::sm70_nv2_p2p::nv2_push_ar_hc_down_gate_f16);
   m.def("nv2_push_ar_branch_combine_norm_f16", &sglang::sm70_nv2_p2p::nv2_push_ar_branch_combine_norm_f16);
   m.def("nv2_branch_hc_enter_f16", &sglang::sm70_nv2_p2p::nv2_branch_hc_enter_f16);

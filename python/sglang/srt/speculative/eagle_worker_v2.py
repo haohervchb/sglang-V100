@@ -381,7 +381,7 @@ class EagleDraftWorker(BaseDraftWorker):
             and torch.cuda.get_device_capability() == (7, 0)
             and os.environ.get("SGLANG_SM70_QSA_DRAFT_EXTEND_GRAPH", "1") == "1"
             and self.draft_runner.model_config.hf_config.architectures
-            == ["Qwen4ExpForCausalLMMTP"]
+            in (["Qwen4ExpForCausalLMMTP"], ["MistralLarge5MTP"])
         ):
             qsa_graph_backend = qsa_draft_extend_graph_backend(
                 self.draft_extend_attn_backend, self.topk

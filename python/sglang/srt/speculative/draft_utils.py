@@ -19,7 +19,6 @@ def qsa_draft_extend_graph_backend(attn_backend, topk: int):
         topk == 1
         and isinstance(backend, QwenSparseAttnBackend)
         and backend.qsa_profile is not None
-        and backend.qsa_profile.variant == QSA_VARIANT_COMPRESSED
         and backend.qsa_profile.draft_extend_cuda_graph
     ):
         return backend
@@ -105,7 +104,7 @@ class DraftBackendFactory:
             profile = parse_qsa_profile(
                 self.draft_model_runner.model_config.hf_config
             )
-            if profile is not None and profile.variant != QSA_VARIANT_COMPRESSED:
+            if profile is not None and profile.variant != QSA_VARIANT_COMPRESSED and not profile.draft_extend_cuda_graph:
                 # Tokenwise QSA has no graph-stable indexer metadata; keep
                 # the intentional eager draft-extend path and never fall
                 # back to a dense backend.

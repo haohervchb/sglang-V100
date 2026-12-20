@@ -716,6 +716,7 @@ class ModelRunnerKVCacheMixin:
                 # pool with none of the qsa_* buffers.
                 from sglang.srt.layers.attention.qsa.config import (
                     QSA_VARIANT_COMPRESSED,
+                    QSA_VARIANT_TOKENWISE,
                     parse_qsa_profile,
                 )
 
@@ -758,6 +759,20 @@ class ModelRunnerKVCacheMixin:
                     ):
                         pool_kwargs["full_kv_pool_class"] = PinnedHostMHATokenToKVPool
                     self.token_to_kv_pool = QSATokenToKVPool(**pool_kwargs)
+                elif (
+                    qsa_profile is not None
+                    and qsa_profile.variant == QSA_VARIANT_TOKENWISE
+                ):
+                    from sglang.srt.mem_cache.qsa_kv_pool import QwenDSATokenToKVPool
+
+                    pool_kwargs = dict(base_pool_kwargs)
+                    pool_kwargs.update(
+                        qsa_index_kv_heads=qsa_profile.kv_heads,
+                        qsa_index_head_dim=qsa_profile.head_dim,
+                        qsa_token_budget=qsa_profile.budget,
+                        index_state_dtype=self.dtype,
+                    )
+                    self.token_to_kv_pool = QwenDSATokenToKVPool(**pool_kwargs)
                 else:
                     pool_kwargs = dict(base_pool_kwargs)
                     pool_kwargs.update(

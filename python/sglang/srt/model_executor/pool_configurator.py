@@ -311,6 +311,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                             head_dim=qsa_profile.head_dim,
                             num_layers=num_layers,
                         )
+                        if (
+                            mr.server_args.speculative_algorithm is not None
+                            and getattr(model_config.hf_config, "model_type", None) == "mistral_large5"
+                        ):
+                            # Built-in ML5 MTP-3 has 1 full-attention DSA layer (FP16 KV + FP16 index K)
+                            mtp_kv_bytes = (
+                                model_config.get_num_kv_heads(tp_size)
+                                * (model_config.head_dim + model_config.v_head_dim)
+                                * 2
+                            )
+                            mtp_idx_bytes = QwenDSATokenToKVPool.qsa_bytes_per_token(
+                                kv_heads=qsa_profile.kv_heads,
+                                head_dim=qsa_profile.head_dim,
+                                num_layers=1,
+                            )
+                            cell_size += mtp_kv_bytes + mtp_idx_bytes
 
         return cell_size
 

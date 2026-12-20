@@ -13,6 +13,7 @@ _BUILTIN_MTP_MODEL_ARCHS = {
     "DeepseekV32ForCausalLM",
     "DeepseekV3ForCausalLM",
     "DeepseekV4ForCausalLM",
+    "MistralLarge5ForCausalLM",
     "Glm4MoeForCausalLM",
     "Glm4MoeLiteForCausalLM",
     "GlmMoeDsaForCausalLM",

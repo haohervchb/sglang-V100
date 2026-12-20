@@ -535,8 +535,8 @@ qsa_decode_partial_kernel(
 // Splits D=256 into two 128-dim halves across warp pairs per head, cutting QK/PV
 // latency in half, eliminating the probs SMEM array & second barrier, and
 // doubling CTA occupancy on Volta 96 KB SMEM.
-template <typename KV>
-__global__ void __launch_bounds__(256, 2)
+template <typename KV, int kG = 4>
+__global__ void __launch_bounds__(kG * 64, 2)
 qsa_decode_partial_g4_kernel(
     const __half* __restrict__ q, const KV* __restrict__ k_cache,
     const KV* __restrict__ v_cache,
@@ -546,8 +546,7 @@ qsa_decode_partial_g4_kernel(
     const int max_splits, const int min_tokens_per_split,
     const float score_scale, __half* __restrict__ partial_o,
     float* __restrict__ partial_lse) {
-  constexpr int kG = 4;
-  constexpr int kG4Threads = 256;
+  constexpr int kG4Threads = kG * 64;
   const int split_id = blockIdx.y;
   const int seq_id = blockIdx.z;
   const int seq_len = seq_lens[seq_id];
@@ -2467,8 +2466,8 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   c10::cuda::CUDAGuard guard(q.device());
   const int heads = q.dim() == 3 ? static_cast<int>(q.size(1)) : 0;
   TORCH_CHECK(q.scalar_type() == torch::kHalf && q.dim() == 3 &&
-                  (heads == 4 || heads == 6) && q.size(2) == kDim,
-              "sm70_qsa_decode expects FP16 Q [batch,4|6,256]");
+                  (heads == 4 || heads == 6 || heads == 8) && q.size(2) == kDim,
+              "sm70_qsa_decode expects FP16 Q [batch,4|6|8,256]");
   const bool is_e5m2 = k_cache.scalar_type() == torch::kUInt8;
   const bool is_fp16 = k_cache.scalar_type() == torch::kHalf;
   TORCH_CHECK((is_e5m2 || is_fp16) &&
@@ -2532,29 +2531,29 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   };
   if (heads == 6) {
     launch(std::integral_constant<int, 6>{});
-  } else {
-    static bool g4_carveout_set[16] = {false};
+  } else if (heads == 8) {
+    static bool g8_carveout_set[16] = {false};
     const int dev = q.get_device();
-    if (dev >= 0 && dev < 16 && !g4_carveout_set[dev]) {
+    if (dev >= 0 && dev < 16 && !g8_carveout_set[dev]) {
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       cudaStreamIsCapturing(stream, &cap);
       if (cap == cudaStreamCaptureStatusNone) {
         cudaFuncSetAttribute(
-            qsa_decode_partial_g4_kernel<uint8_t>,
+            qsa_decode_partial_g4_kernel<uint8_t, 8>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100);
         cudaFuncSetAttribute(
-            qsa_decode_partial_g4_kernel<__half>,
+            qsa_decode_partial_g4_kernel<__half, 8>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100);
-        g4_carveout_set[dev] = true;
+        g8_carveout_set[dev] = true;
       }
     }
     const int* rtt_ptr = direct_slots ? nullptr : req_to_token.data_ptr<int>();
     const int* ri_ptr = direct_slots ? nullptr : req_indices.data_ptr<int>();
     const int r_stride = direct_slots ? 0 : (int)req_to_token.size(1);
     if (is_e5m2) {
-      qsa_decode_partial_g4_kernel<uint8_t><<<grid, 256, 0, stream>>>(
+      qsa_decode_partial_g4_kernel<uint8_t, 8><<<grid, 512, 0, stream>>>(
           reinterpret_cast<const __half*>(q.data_ptr()),
           k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
           rtt_ptr, ri_ptr,
@@ -2564,7 +2563,50 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
           reinterpret_cast<__half*>(partial_o.data_ptr()),
           partial_lse.data_ptr<float>());
     } else {
-      qsa_decode_partial_g4_kernel<__half><<<grid, 256, 0, stream>>>(
+      qsa_decode_partial_g4_kernel<__half, 8><<<grid, 512, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          reinterpret_cast<const __half*>(k_cache.data_ptr()),
+          reinterpret_cast<const __half*>(v_cache.data_ptr()),
+          rtt_ptr, ri_ptr,
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          r_stride, (int)indices.size(1), (int)max_splits,
+          (int)min_tokens_per_split, (float)softmax_scale,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    }
+  } else {
+    static bool g4_carveout_set[16] = {false};
+    const int dev = q.get_device();
+    if (dev >= 0 && dev < 16 && !g4_carveout_set[dev]) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      cudaStreamIsCapturing(stream, &cap);
+      if (cap == cudaStreamCaptureStatusNone) {
+        cudaFuncSetAttribute(
+            qsa_decode_partial_g4_kernel<uint8_t, 4>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100);
+        cudaFuncSetAttribute(
+            qsa_decode_partial_g4_kernel<__half, 4>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100);
+        g4_carveout_set[dev] = true;
+      }
+    }
+    const int* rtt_ptr = direct_slots ? nullptr : req_to_token.data_ptr<int>();
+    const int* ri_ptr = direct_slots ? nullptr : req_indices.data_ptr<int>();
+    const int r_stride = direct_slots ? 0 : (int)req_to_token.size(1);
+    if (is_e5m2) {
+      qsa_decode_partial_g4_kernel<uint8_t, 4><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(q.data_ptr()),
+          k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+          rtt_ptr, ri_ptr,
+          indices.data_ptr<int>(), seq_lens.data_ptr<int>(),
+          r_stride, (int)indices.size(1), (int)max_splits,
+          (int)min_tokens_per_split, (float)softmax_scale,
+          reinterpret_cast<__half*>(partial_o.data_ptr()),
+          partial_lse.data_ptr<float>());
+    } else {
+      qsa_decode_partial_g4_kernel<__half, 4><<<grid, 256, 0, stream>>>(
           reinterpret_cast<const __half*>(q.data_ptr()),
           reinterpret_cast<const __half*>(k_cache.data_ptr()),
           reinterpret_cast<const __half*>(v_cache.data_ptr()),

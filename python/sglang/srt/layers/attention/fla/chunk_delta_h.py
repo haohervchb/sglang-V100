@@ -196,7 +196,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 g + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
             )
             b_g = tl.load(p_g, boundary_check=(0,))
-            b_v = b_v * safe_exp(b_g_last - b_g)[:, None]
+            m_t = (i_t * BT + tl.arange(0, BT)) < T
+            b_v = tl.where(m_t[:, None], b_v * exp(tl.minimum(b_g_last - b_g, 0.0))[:, None], 0.0)
             b_g_last = exp(b_g_last)
             b_h1 = b_h1 * b_g_last
             if K > 64:
