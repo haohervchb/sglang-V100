@@ -209,6 +209,7 @@ def sm70_cuda_qsa_prefill(
     page_size=None,
     host_kv_cache=None,
     layer_offset: int = 0,
+    slen_cpu: int | None = None,
 ):
     """Run exact-shape QSA chunk-prefill directly from E5M2 or FP16 KV."""
     if os.environ.get("SGLANG_SM70_QSA_GROUPED_PREFILL", "0") == "1":
@@ -251,7 +252,7 @@ def sm70_cuda_qsa_prefill(
     ):
         # Stage the active sequence [slen, 1, 256] ONCE from pinned Host RAM to GPU HBM2
         # at full 12 GB/s coalesced PCIe DMA, then run HMMA sparse prefill at 900 GB/s HBM2!
-        slen = int(sl_i32[0].item())
+        slen = int(slen_cpu) if slen_cpu is not None else int(sl_i32[0].item())
         if slen > 0:
             staged_k, staged_v = _get_host_kv_prefill_staging(
                 q.device, slen, k_view.dtype, k_view.shape[2]

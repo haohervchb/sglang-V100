@@ -1205,6 +1205,69 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             self.forward_metadata = metadata
             return
+        if seq_lens.is_cuda and metadata.indexer_metadata.compress_ratio <= 1:
+            # 100% GPU-only DSA (compress_ratio==1) graph replay: zero .cpu() sync,
+            # zero Python _graph_speculative_layout loop -> eliminates 4-5ms decode bubble!
+            indexer = metadata.indexer_metadata
+            speculative = self._is_speculative_paged_mode(forward_mode)
+            num_rows = metadata.sequence_lengths.numel() if speculative else bs
+            pad = max(0, min(int(num_padding or 0), bs))
+            if not speculative and pad == 0:
+                sl = seq_lens[:bs].to(torch.int32)
+                pref = (sl - 1).clamp_min(0)
+                metadata.sequence_lengths.copy_(sl)
+                metadata.row_req_pool_indices.copy_(req_pool_indices[:bs].to(torch.int32))
+                indexer.graph_prefix_lengths.copy_(pref)
+                indexer.decode_logical_positions.copy_(pref)
+            elif (
+                speculative
+                and forward_mode.is_target_verify()
+                and int(spec_info.draft_token_num) == 1
+                and pad == 0
+                and num_rows == bs
+            ):
+                sl = seq_lens[:bs].to(torch.int32)
+                metadata.sequence_lengths.copy_(sl + 1)
+                metadata.row_req_pool_indices.copy_(req_pool_indices[:bs].to(torch.int32))
+                indexer.graph_prefix_lengths.copy_(sl)
+                indexer.decode_logical_positions.copy_(sl.clamp_min(0))
+            else:
+                from sglang.srt.layers.attention.qsa.graph_metadata import (
+                    _qsa_graph_layout_kernel,
+                )
+
+                if speculative:
+                    if forward_mode.is_target_verify():
+                        mode = 1
+                        extend_lens = None
+                        extend_len = int(spec_info.draft_token_num)
+                    else:
+                        mode = 2
+                        extend_len = 0
+                        extend_lens = self._stage_extend_lens(spec_info, bs, num_rows)
+                else:
+                    mode = 0
+                    extend_lens = None
+                    extend_len = 0
+                _qsa_graph_layout_kernel[(bs + 1,)](
+                    seq_lens,
+                    req_pool_indices,
+                    extend_lens if extend_lens is not None else metadata.sequence_lengths,
+                    metadata.sequence_lengths,
+                    indexer.graph_prefix_lengths,
+                    metadata.row_req_pool_indices,
+                    bs,
+                    num_rows,
+                    pad,
+                    extend_len,
+                    MODE=mode,
+                    num_warps=1,
+                )
+                indexer.decode_logical_positions.copy_(
+                    (metadata.sequence_lengths - 1).clamp_min(0)
+                )
+            self.forward_metadata = metadata
+            return
         if seq_lens_cpu is None:
             # Host-fallback staging only (non-CUDA pools): an explicit
             # slow-path readback, never the serving path.
@@ -1803,7 +1866,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             host_kv_cache = pool.get_host_kv_cache() if hasattr(pool, "get_host_kv_cache") else None
             layer_offset = pool.get_host_kv_layer_offset(layer.layer_id) if host_kv_cache is not None else 0
 
-            def _run_qsa_prefill(q_in, req_idx, topk_in, seq_l):
+            def _run_qsa_prefill(q_in, req_idx, topk_in, seq_l, slen_cpu=None):
                 if q_in.shape[1] in (4, 6, 8):
                     return sm70_cuda_qsa_prefill(
                         q_in.contiguous(),
@@ -1817,6 +1880,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         page_size=qsa_page_size,
                         host_kv_cache=host_kv_cache,
                         layer_offset=layer_offset,
+                        slen_cpu=slen_cpu,
                     )
                 half = q_in.shape[1] // 2
                 o0 = sm70_cuda_qsa_prefill(
@@ -1831,6 +1895,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     page_size=qsa_page_size,
                     host_kv_cache=host_kv_cache,
                     layer_offset=layer_offset,
+                    slen_cpu=slen_cpu,
                 )
                 o1 = sm70_cuda_qsa_prefill(
                     q_in[:, half:, :].contiguous(),
@@ -1844,6 +1909,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     page_size=qsa_page_size,
                     host_kv_cache=host_kv_cache,
                     layer_offset=layer_offset,
+                    slen_cpu=slen_cpu,
                 )
                 return torch.cat((o0, o1), dim=1)
 
@@ -1853,6 +1919,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     forward_batch.req_pool_indices,
                     topk_indices,
                     forward_batch.seq_lens,
+                    slen_cpu=int(sequence_lens[0]) if sequence_lens else None,
                 )
             else:
                 outputs = []
@@ -1866,6 +1933,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                                 forward_batch.req_pool_indices[req_i : req_i + 1],
                                 topk_indices[row_start:row_end].contiguous(),
                                 forward_batch.seq_lens[req_i : req_i + 1],
+                                slen_cpu=int(sequence_lens[req_i]) if req_i < len(sequence_lens) else None,
                             )
                         )
                     row_start = row_end

@@ -24,10 +24,10 @@ nc_mem_frac=${NEMOCHONK_MEM_FRACTION:-0.78}
 nc_cg_bs=${NEMOCHONK_CUDA_GRAPH_BS:-"1 2 4 8 16 24 32"}
 nc_max_reqs=${NEMOCHONK_MAX_RUNNING_REQUESTS:-64}
 nc_max_mamba=${NEMOCHONK_MAX_MAMBA_CACHE_SIZE:-200}
-nc_chunk_prefill=${NEMOCHONK_CHUNKED_PREFILL_SIZE:-8192}
+nc_chunk_prefill=${NEMOCHONK_CHUNKED_PREFILL_SIZE:-12288}
 nc_host_kv=${NEMOCHONK_HOST_KV:-1}
 nc_host_kv_max_tok=${NEMOCHONK_HOST_KV_MAX_TOKENS:-1064960}
-nc_gpu_cache_tok=${NEMOCHONK_GPU_CACHE_TOKENS:-65536}
+nc_gpu_cache_tok=${NEMOCHONK_GPU_CACHE_TOKENS:-131072}
 nc_spec_max_bs=${NEMOCHONK_SPEC_MAX_BS:-1}
 nc_spec_min_acc=${NEMOCHONK_SPEC_MIN_ACC:-1.45}
 nc_w8a16=${NEMOCHONK_W8A16_DENSE:-1}
@@ -57,10 +57,10 @@ Environment overrides:
   NEMOCHONK_SERVED_NAME        OpenAI model name (default: mistralai/NemoChonk-Nano-95B-A7B-Preview)
   NEMOCHONK_SPEC               mtp (default, built-in MTP-3) | none
   NEMOCHONK_CONTEXT_LENGTH     Max context length (default: 1048576 via Host-RAM KV offload)
-  NEMOCHONK_HOST_KV            1 (default, pinned Host-RAM KV + 64K GPU HBM2 hot cache) | 0 (GPU KV)
+  NEMOCHONK_HOST_KV            1 (default, pinned Host-RAM KV + 128K GPU HBM2 hot cache) | 0 (GPU KV)
   NEMOCHONK_SPEC_MAX_BS        Max batch size for MTP-3 before zero-overhead MTP-0 (default: 1)
   NEMOCHONK_SPEC_MIN_ACC       Min C=1 EMA acceptance before auto-MTP-0 fallback (default: 1.45)
-  NEMOCHONK_CHUNKED_PREFILL_SIZE Chunked prefill token size (default: 8192)
+  NEMOCHONK_CHUNKED_PREFILL_SIZE Chunked prefill token size (default: 12288)
   NEMOCHONK_MEM_FRACTION       Static GPU memory fraction (default: 0.78)
   NEMOCHONK_CUDA_GRAPH_BS      Space-separated CUDA graph batch sizes (default: "1 2 4 8 16 24 32")
   NEMOCHONK_MAX_RUNNING_REQUESTS Max concurrent requests (default: 64)
@@ -112,6 +112,7 @@ build_sglang_args() {
         --chunked-prefill-size "$nc_chunk_prefill"
         --reasoning-parser mistral
         --tool-call-parser mistral
+        --disable-piecewise-cuda-graph
         --cuda-graph-bs
     )
     read -r -a _bs_arr <<< "$nc_cg_bs"

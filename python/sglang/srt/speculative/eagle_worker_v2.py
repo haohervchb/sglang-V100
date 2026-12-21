@@ -1166,13 +1166,30 @@ class EAGLEWorkerV2(BaseSpecWorker):
         pass
 
     def forward_batch_generation(self, batch: ScheduleBatch, on_publish=None):
+        _skip_draft_prefill = False
         if self._bs_nospec_state is not None:
             if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
-                self.apply_runtime_state(self._bs_spec_state, quiet=True)
-                for _r in (batch.reqs or ()):
-                    _r._sm70_draft_kv_dirty = False
-                    _r._sm70_acc_ema = 2.4
-                    _r._sm70_spec_iters = 0
+                _pf_reqs = batch.reqs or ()
+                _pf_bs = len(_pf_reqs)
+                if (
+                    not batch.forward_mode.is_idle()
+                    and not batch.is_extend_in_batch
+                    and self._nospec_dummy_topk_p is not None
+                    and _pf_bs > self._sm70_spec_max_bs
+                    and _pf_bs <= self._nospec_dummy_topk_p.shape[0]
+                ):
+                    _skip_draft_prefill = True
+                    self.apply_runtime_state(self._bs_nospec_state, quiet=True)
+                    for _r in _pf_reqs:
+                        _r._sm70_draft_kv_dirty = True
+                        _r._sm70_acc_ema = 1.0
+                        _r._sm70_spec_iters = 0
+                else:
+                    self.apply_runtime_state(self._bs_spec_state, quiet=True)
+                    for _r in _pf_reqs:
+                        _r._sm70_draft_kv_dirty = False
+                        _r._sm70_acc_ema = 2.4
+                        _r._sm70_spec_iters = 0
             else:
                 is_idle = batch.forward_mode.is_idle()
                 bs = 0 if is_idle else len(batch.seq_lens)
@@ -1196,7 +1213,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Target prefill
             target_capture_mode = (
                 CaptureHiddenMode.NULL
-                if self.speculative_algorithm.is_standalone()
+                if (self.speculative_algorithm.is_standalone() or _skip_draft_prefill)
                 else CaptureHiddenMode.FULL
             )
             batch.capture_hidden_mode = target_capture_mode
@@ -1208,6 +1225,22 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Publish before draft_extend so the fence is at target-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
+
+            if _skip_draft_prefill:
+                bs_pf = len(batch.reqs)
+                batch_output.next_draft_input = EagleDraftInput(
+                    hidden_states=(
+                        self._nospec_dummy_hidden[:bs_pf]
+                        if self._nospec_dummy_hidden is not None
+                        else None
+                    ),
+                    bonus_tokens=batch_output.next_token_ids,
+                    topk_p=self._nospec_dummy_topk_p[:bs_pf],
+                    topk_index=self._nospec_dummy_topk_index[:bs_pf],
+                    num_tokens_per_req=1,
+                    num_tokens_for_logprob_per_req=1,
+                )
+                return batch_output
 
             # Draft prefill
             with (

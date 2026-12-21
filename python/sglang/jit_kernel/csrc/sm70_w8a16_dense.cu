@@ -1216,8 +1216,8 @@ dequant_packed_u8_to_f16_kernel(const uint8_t* __restrict__ W_pack,
   }
 }
 
-template <int MB, int WK, int SK>
-__global__ void __launch_bounds__(WK * 32, 4)
+template <int MB, int WK, int SK, int MIN_BLKS = 4>
+__global__ void __launch_bounds__(WK * 32, MIN_BLKS)
 w8_nobarrier_hmma_kernel(const __half* __restrict__ X,
                          const uint8_t* __restrict__ W_pack,
                          const __half* __restrict__ scales,
@@ -1225,7 +1225,8 @@ w8_nobarrier_hmma_kernel(const __half* __restrict__ X,
                          __half* __restrict__ Y,
                          float* __restrict__ partials,
                          int* __restrict__ counters,
-                         int M, int N, int K) {
+                         int M, int N, int K,
+                         float clamp_scale, float inv_clamp_scale) {
   constexpr int M_TILE = MB * 8;
   constexpr int N_TILE = 32;
   constexpr int NTHREADS = WK * 32;
@@ -1347,6 +1348,10 @@ w8_nobarrier_hmma_kernel(const __half* __restrict__ X,
         for (int w = 0; w < WK; ++w) sum += sRed[w][mr][nc];
         float val = sum * __half2float(__ldg(scales + gc));
         if (bias != nullptr) val += __half2float(__ldg(bias + gc));
+        if (clamp_scale > 0.0f) {
+          if (val > 0.0f) { const float cv = clamp_scale * tanhf(val * inv_clamp_scale); val = cv * cv; }
+          else { val = 0.0f; }
+        }
         Y[static_cast<size_t>(gr) * N + gc] = __float2half_rn(val);
       }
     }
@@ -1381,6 +1386,10 @@ w8_nobarrier_hmma_kernel(const __half* __restrict__ X,
           for (int s = 0; s < SK; ++s) sum += p_base[s * TILE_ELEMS + e];
           float val = sum * __half2float(__ldg(scales + gc));
           if (bias != nullptr) val += __half2float(__ldg(bias + gc));
+          if (clamp_scale > 0.0f) {
+            if (val > 0.0f) { const float cv = clamp_scale * tanhf(val * inv_clamp_scale); val = cv * cv; }
+            else { val = 0.0f; }
+          }
           Y[static_cast<size_t>(gr) * N + gc] = __float2half_rn(val);
         }
       }
@@ -1416,13 +1425,187 @@ torch::Tensor dequant_packed_u8(torch::Tensor w_pack, torch::Tensor scales) {
   return out;
 }
 
-template <int MB, int WK, int SK>
+template <int MB, int WK, int SK, int MIN_BLKS = 4>
 void launch_hmma_packed(const __half* x, const uint8_t* w, const __half* sc, const __half* b,
                         __half* y, float* partials, int* counters,
-                        int M, int N, int K, cudaStream_t stream) {
+                        int M, int N, int K, float cs, float inv_cs, cudaStream_t stream) {
   dim3 grid(N / 32, (M + MB * 8 - 1) / (MB * 8), SK);
-  w8_nobarrier_hmma_kernel<MB, WK, SK><<<grid, WK * 32, 0, stream>>>(
-      x, w, sc, b, y, partials, counters, M, N, K);
+  w8_nobarrier_hmma_kernel<MB, WK, SK, MIN_BLKS><<<grid, WK * 32, 0, stream>>>(
+      x, w, sc, b, y, partials, counters, M, N, K, cs, inv_cs);
+}
+
+
+// ============================================================================
+// 8. Single-kernel 2N-reuse W8A16 HMMA (BN=64, 2x X reuse in regs, ZERO SMEM
+//    in K-loop, contiguous K-slices, in-kernel L2-FP32 self-zeroing epilogue)
+// ============================================================================
+template <int MB, int WK, int SK, int MIN_BLKS = 4>
+__global__ void __launch_bounds__(WK * 32, MIN_BLKS)
+w8_nb_2n_fused_kernel(const __half* __restrict__ X,
+                      const uint8_t* __restrict__ W_pack,
+                      const __half* __restrict__ scales,
+                      const __half* __restrict__ bias,
+                      __half* __restrict__ Y,
+                      float* __restrict__ Y_f32,
+                      int* __restrict__ counters,
+                      int M, int N, int K,
+                      float clamp_scale, float inv_clamp_scale) {
+  constexpr int M_TILE = MB * 8;
+  constexpr int NTHREADS = WK * 32;
+  const int n_blk = blockIdx.x;
+  const int nt0 = n_blk * 2;
+  const int nt1 = nt0 + 1;
+  const int m_block = blockIdx.y;
+  const int sk_cta = (SK > 1) ? blockIdx.z : 0;
+  const int m_base = m_block * M_TILE;
+  const int tid = threadIdx.x;
+  const int wk = tid >> 5;
+  const int lane = tid & 31;
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const int num_k16 = K >> 4;
+  const int total_slices = SK * WK;
+  const int slice_id = sk_cta * WK + wk;
+  const int k16_0 = (num_k16 * slice_id) / total_slices;
+  const int k16_1 = (num_k16 * (slice_id + 1)) / total_slices;
+
+  const uint8_t* W0 = W_pack + static_cast<size_t>(nt0) * num_k16 * 512;
+  const uint8_t* W1 = W_pack + static_cast<size_t>(nt1) * num_k16 * 512;
+
+  const __half* x_ptrs[MB];
+  bool x_ok[MB];
+#pragma unroll
+  for (int mb = 0; mb < MB; ++mb) {
+    const int mr = m_base + mb * 8 + r;
+    x_ok[mb] = (mr < M);
+    x_ptrs[mb] = X + static_cast<size_t>(x_ok[mb] ? mr : 0) * K;
+  }
+
+  float c0[MB][8], c1[MB][8];
+#pragma unroll
+  for (int mb = 0; mb < MB; ++mb)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { c0[mb][i] = 0.0f; c1[mb][i] = 0.0f; }
+
+  if (k16_0 < k16_1) {
+    uint4 pw0 = __ldcs(reinterpret_cast<const uint4*>(W0 + static_cast<size_t>(k16_0) * 512) + lane);
+    uint4 pw1 = __ldcs(reinterpret_cast<const uint4*>(W1 + static_cast<size_t>(k16_0) * 512) + lane);
+    for (int k16 = k16_0; k16 < k16_1; ++k16) {
+      uint4 nw0, nw1;
+      if (k16 + 1 < k16_1) {
+        nw0 = __ldcs(reinterpret_cast<const uint4*>(W0 + static_cast<size_t>(k16 + 1) * 512) + lane);
+        nw1 = __ldcs(reinterpret_cast<const uint4*>(W1 + static_cast<size_t>(k16 + 1) * 512) + lane);
+      }
+      const int k_off = k16 << 4;
+      uint32_t b0[8], b1[8];
+      unpack_u8x4_mma(pw0.x, b0[0], b0[1]); unpack_u8x4_mma(pw0.y, b0[2], b0[3]);
+      unpack_u8x4_mma(pw0.z, b0[4], b0[5]); unpack_u8x4_mma(pw0.w, b0[6], b0[7]);
+      unpack_u8x4_mma(pw1.x, b1[0], b1[1]); unpack_u8x4_mma(pw1.y, b1[2], b1[3]);
+      unpack_u8x4_mma(pw1.z, b1[4], b1[5]); unpack_u8x4_mma(pw1.w, b1[6], b1[7]);
+#pragma unroll
+      for (int mb = 0; mb < MB; ++mb) {
+        const uint4 a01 = x_ok[mb] ? __ldg(reinterpret_cast<const uint4*>(x_ptrs[mb] + k_off)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 a23 = x_ok[mb] ? __ldg(reinterpret_cast<const uint4*>(x_ptrs[mb] + k_off + 8)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint32_t* A0 = reinterpret_cast<const uint32_t*>(&a01);
+        const uint32_t* A1 = reinterpret_cast<const uint32_t*>(&a23);
+        W8_HMMA_RC(c0[mb], A0[0], A0[1], b0[0], b0[1]); W8_HMMA_RC(c1[mb], A0[0], A0[1], b1[0], b1[1]);
+        W8_HMMA_RC(c0[mb], A0[2], A0[3], b0[2], b0[3]); W8_HMMA_RC(c1[mb], A0[2], A0[3], b1[2], b1[3]);
+        W8_HMMA_RC(c0[mb], A1[0], A1[1], b0[4], b0[5]); W8_HMMA_RC(c1[mb], A1[0], A1[1], b1[4], b1[5]);
+        W8_HMMA_RC(c0[mb], A1[2], A1[3], b0[6], b0[7]); W8_HMMA_RC(c1[mb], A1[2], A1[3], b1[6], b1[7]);
+      }
+      pw0 = nw0; pw1 = nw1;
+    }
+  }
+
+  const int c_row0 = (lane & 1) + ((lane & 16) ? 4 : 0);
+  const int c_row1 = c_row0 + 2;
+  const int c_col0 = qp * 8 + (((lane >> 1) & 1) << 1);
+  __shared__ float sRed[WK][M_TILE][65];
+#pragma unroll
+  for (int mb = 0; mb < MB; ++mb) {
+    const int ro = mb * 8;
+    sRed[wk][ro + c_row0][c_col0 + 0] = c0[mb][0]; sRed[wk][ro + c_row0][c_col0 + 1] = c0[mb][1];
+    sRed[wk][ro + c_row1][c_col0 + 0] = c0[mb][2]; sRed[wk][ro + c_row1][c_col0 + 1] = c0[mb][3];
+    sRed[wk][ro + c_row0][c_col0 + 4] = c0[mb][4]; sRed[wk][ro + c_row0][c_col0 + 5] = c0[mb][5];
+    sRed[wk][ro + c_row1][c_col0 + 4] = c0[mb][6]; sRed[wk][ro + c_row1][c_col0 + 5] = c0[mb][7];
+    sRed[wk][ro + c_row0][32 + c_col0 + 0] = c1[mb][0]; sRed[wk][ro + c_row0][32 + c_col0 + 1] = c1[mb][1];
+    sRed[wk][ro + c_row1][32 + c_col0 + 0] = c1[mb][2]; sRed[wk][ro + c_row1][32 + c_col0 + 1] = c1[mb][3];
+    sRed[wk][ro + c_row0][32 + c_col0 + 4] = c1[mb][4]; sRed[wk][ro + c_row0][32 + c_col0 + 5] = c1[mb][5];
+    sRed[wk][ro + c_row1][32 + c_col0 + 4] = c1[mb][6]; sRed[wk][ro + c_row1][32 + c_col0 + 5] = c1[mb][7];
+  }
+  __syncthreads();
+
+  constexpr int TILE_ELEMS = M_TILE * 64;
+  if constexpr (SK == 1) {
+    for (int e = tid; e < TILE_ELEMS; e += NTHREADS) {
+      const int mr = e >> 6;
+      const int nc = e & 63;
+      const int gr = m_base + mr;
+      const int gc = nt0 * 32 + nc;
+      if (gr < M && gc < N) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WK; ++w) sum += sRed[w][mr][nc];
+        float val = sum * __half2float(__ldg(scales + gc));
+        if (bias != nullptr) val += __half2float(__ldg(bias + gc));
+        if (clamp_scale > 0.0f) {
+          if (val > 0.0f) { const float cv = clamp_scale * tanhf(val * inv_clamp_scale); val = cv * cv; }
+          else { val = 0.0f; }
+        }
+        Y[static_cast<size_t>(gr) * N + gc] = __float2half_rn(val);
+      }
+    }
+  } else {
+    const int tile_id = m_block * (N >> 6) + n_blk;
+    for (int e = tid; e < TILE_ELEMS; e += NTHREADS) {
+      const int mr = e >> 6;
+      const int nc = e & 63;
+      const int gr = m_base + mr;
+      const int gc = nt0 * 32 + nc;
+      if (gr < M && gc < N) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WK; ++w) sum += sRed[w][mr][nc];
+        atomicAdd(Y_f32 + static_cast<size_t>(gr) * N + gc, sum);
+      }
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ int s_done;
+    if (tid == 0) s_done = atomicAdd(counters + tile_id, 1);
+    __syncthreads();
+    if (s_done == SK - 1) {
+      if (tid == 0) counters[tile_id] = 0;
+      for (int e = tid; e < TILE_ELEMS; e += NTHREADS) {
+        const int mr = e >> 6;
+        const int nc = e & 63;
+        const int gr = m_base + mr;
+        const int gc = nt0 * 32 + nc;
+        if (gr < M && gc < N) {
+          float* ptr = Y_f32 + static_cast<size_t>(gr) * N + gc;
+          float sum = *ptr;
+          *ptr = 0.0f;
+          float val = sum * __half2float(__ldg(scales + gc));
+          if (bias != nullptr) val += __half2float(__ldg(bias + gc));
+          if (clamp_scale > 0.0f) {
+            if (val > 0.0f) { const float cv = clamp_scale * tanhf(val * inv_clamp_scale); val = cv * cv; }
+            else { val = 0.0f; }
+          }
+          Y[static_cast<size_t>(gr) * N + gc] = __float2half_rn(val);
+        }
+      }
+    }
+  }
+}
+
+template <int MB, int WK, int SK, int MIN_BLKS = 4>
+void launch_hmma_2n_fused(const __half* x, const uint8_t* w, const __half* sc, const __half* b,
+                          __half* y, float* y_f32, int* counters,
+                          int M, int N, int K, float cs, float inv_cs, cudaStream_t stream) {
+  dim3 grid(N / 64, (M + MB * 8 - 1) / (MB * 8), SK);
+  w8_nb_2n_fused_kernel<MB, WK, SK, MIN_BLKS><<<grid, WK * 32, 0, stream>>>(
+      x, w, sc, b, y, y_f32, counters, M, N, K, cs, inv_cs);
 }
 
 torch::Tensor w8a16_hmma_packed(torch::Tensor x,
@@ -1430,7 +1613,9 @@ torch::Tensor w8a16_hmma_packed(torch::Tensor x,
                                 torch::Tensor scales,
                                 c10::optional<torch::Tensor> bias_opt,
                                 torch::Tensor partials,
-                                torch::Tensor counters) {
+                                torch::Tensor counters,
+                                torch::Tensor y_f32,
+                                double clamp_scale) {
   c10::cuda::CUDAGuard guard(x.device());
   const int M = static_cast<int>(x.size(0));
   const int K = static_cast<int>(x.size(1));
@@ -1446,29 +1631,68 @@ torch::Tensor w8a16_hmma_packed(torch::Tensor x,
   __half* o_ptr = reinterpret_cast<__half*>(out.data_ptr());
   float* p_ptr = partials.data_ptr<float>();
   int* c_ptr = counters.data_ptr<int>();
+  float* yf_ptr = y_f32.data_ptr<float>();
+  const float cs = static_cast<float>(clamp_scale);
+  const float inv_cs = (cs > 0.0f) ? (1.0f / cs) : 0.0f;
+
+  const int num_k16 = K >> 4;
+  const bool can_2n = ((N & 63) == 0)
+                      && (static_cast<int64_t>(M) * static_cast<int64_t>(N) <= y_f32.numel())
+                      && (static_cast<int64_t>((N >> 6) * ((M + 15) / 16)) <= counters.numel());
 
   if (M <= 8) {
-    if (K < 512) {
-      if (K >= 384) launch_hmma_packed<1, 8, 1>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
-      else launch_hmma_packed<1, 4, 1>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
+    if (can_2n && N >= 3072 && K >= 1024 && num_k16 >= 16) {
+      launch_hmma_2n_fused<1, 4, 4, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, yf_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (K < 512) {
+      if (K >= 384) launch_hmma_packed<1, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+      else launch_hmma_packed<1, 4, 1, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
     } else if (N <= 1536 && K >= 1024) {
-      launch_hmma_packed<1, 4, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
-    } else if (N <= 6144 && K >= 2048) {
-      launch_hmma_packed<1, 4, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
+      launch_hmma_packed<1, 4, 4, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
     } else {
-      launch_hmma_packed<1, 8, 1>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
+      launch_hmma_packed<1, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    }
+  } else if (M <= 16) {
+    if (can_2n && K < 384 && num_k16 >= 4) {
+      launch_hmma_2n_fused<2, 4, 1, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, yf_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (K < 512) {
+      if (K >= 384) launch_hmma_packed<2, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+      else launch_hmma_packed<2, 4, 1, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (can_2n && N <= 3072 && K >= 2048 && num_k16 >= 32) {
+      launch_hmma_2n_fused<2, 4, 8, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, yf_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (can_2n && K >= 1024 && num_k16 >= 16) {
+      launch_hmma_2n_fused<2, 4, 4, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, yf_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (N <= 1536 && K >= 1024) {
+      launch_hmma_packed<2, 4, 4, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else {
+      launch_hmma_packed<2, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    }
+  } else if (M <= 32) {
+    if (can_2n && K < 512 && num_k16 >= 4) {
+      launch_hmma_2n_fused<2, 4, 1, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, yf_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (can_2n && N <= 1024 && K >= 2048 && num_k16 >= 32) {
+      launch_hmma_2n_fused<2, 4, 8, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, yf_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (can_2n && K >= 1024 && num_k16 >= 8) {
+      launch_hmma_2n_fused<2, 4, 2, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, yf_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (K < 512) {
+      if (K >= 384) launch_hmma_packed<4, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+      else launch_hmma_packed<4, 4, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (N <= 1536 && K >= 1024) {
+      launch_hmma_packed<4, 4, 4, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (N <= 6144 && K >= 2048) {
+      launch_hmma_packed<4, 4, 2, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else {
+      launch_hmma_packed<4, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
     }
   } else {
     if (K < 512) {
-      if (K >= 384) launch_hmma_packed<2, 8, 1>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
-      else launch_hmma_packed<2, 4, 1>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
+      if (K >= 384) launch_hmma_packed<4, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+      else launch_hmma_packed<4, 4, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
     } else if (N <= 1536 && K >= 1024) {
-      if (M <= 16) launch_hmma_packed<2, 4, 4>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
-      else launch_hmma_packed<2, 4, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
-    } else if (N <= 6144 && K >= 2048 && M <= 16) {
-      launch_hmma_packed<2, 4, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
+      launch_hmma_packed<4, 4, 4, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
+    } else if (N <= 6144 && K >= 2048) {
+      launch_hmma_packed<4, 4, 2, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
     } else {
-      launch_hmma_packed<2, 8, 1>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, stream);
+      launch_hmma_packed<4, 8, 1, 2>(x_ptr, w_ptr, s_ptr, b_ptr, o_ptr, p_ptr, c_ptr, M, N, K, cs, inv_cs, stream);
     }
   }
   return out;

@@ -26,7 +26,8 @@ _EXT_FAILED = False
 _NUM_STREAM_SLOTS = 6
 _PARTIALS_FLOATS = 1536 * 1024  # 6 MB per slot (covers up to N=8192, M=64, SK=2)
 _COUNTERS_INTS = 4096
-_WORKSPACE_POOL: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+_Y_F32_FLOATS = 32 * 8192  # 1 MB per slot (dedicated self-zeroing L2-FP32 accum for 2N HMMA)
+_WORKSPACE_POOL: dict[int, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
 _STREAM_SLOTS: dict[tuple[int, int], int] = {}
 _NEXT_SLOT: dict[int, int] = {}
 
@@ -166,7 +167,7 @@ def _load_ext():
     return _EXT
 
 
-def _ensure_pool(device: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]]:
+def _ensure_pool(device: torch.device) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     pool = _WORKSPACE_POOL.get(idx)
     if pool is None:
@@ -174,6 +175,7 @@ def _ensure_pool(device: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]
             (
                 torch.empty(_PARTIALS_FLOATS, dtype=torch.float32, device=device),
                 torch.zeros(_COUNTERS_INTS, dtype=torch.int32, device=device),
+                torch.zeros(_Y_F32_FLOATS, dtype=torch.float32, device=device),
             )
             for _ in range(_NUM_STREAM_SLOTS)
         ]
@@ -182,7 +184,7 @@ def _ensure_pool(device: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]
     return pool
 
 
-def _get_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def _get_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     pool = _ensure_pool(device)
     stream_id = torch.cuda.current_stream(device).cuda_stream
@@ -207,6 +209,7 @@ def w8a16_linear(
     scales: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     packed: bool = False,
+    clamp_scale: float = 0.0,
 ) -> torch.Tensor:
     ext = _load_ext()
     if ext is None:
@@ -222,8 +225,8 @@ def w8a16_linear(
         bias = bias.contiguous()
     if packed:
         if m <= 64 and x_2d.data_ptr() % 16 == 0 and w_u8.data_ptr() % 16 == 0:
-            partials, counters = _get_workspace(x_2d.device)
-            out = ext.w8a16_hmma_packed(x_2d, w_u8, scales, bias, partials, counters)
+            partials, counters, y_f32 = _get_workspace(x_2d.device)
+            out = ext.w8a16_hmma_packed(x_2d, w_u8, scales, bias, partials, counters, y_f32, float(clamp_scale))
         else:
             w_f16 = ext.dequant_packed_u8(w_u8, scales)
             out = F.linear(x_2d, w_f16, bias)
@@ -231,7 +234,7 @@ def w8a16_linear(
     if m <= 4 or (m == 5 and n >= 8192):
         out = ext.w8a16_gemv(x_2d, w_u8, scales, bias)
     elif m <= 64 and x_2d.data_ptr() % 16 == 0 and w_u8.data_ptr() % 16 == 0:
-        partials, counters = _get_workspace(x_2d.device)
+        partials, counters, _ = _get_workspace(x_2d.device)
         out = ext.w8a16_hmma(x_2d, w_u8, scales, bias, partials, counters, 0, 1.0)
     else:
         w_f16 = ext.dequant_u8(w_u8, scales)
@@ -260,7 +263,7 @@ def w8a16_hc_mix(
             x_2d, w_down_u8, s_down, w_up_u8, s_up, hc_count, hidden_size
         )
     if m <= 64 and x_2d.data_ptr() % 16 == 0:
-        partials, counters = _get_workspace(x_2d.device)
+        partials, counters, _ = _get_workspace(x_2d.device)
         down = ext.w8a16_hmma(
             x_2d,
             w_down_u8,

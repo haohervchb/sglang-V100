@@ -286,3 +286,44 @@ def indexer_logits_4h128_hmma(
     ext = load_nemochonk_ops_ext()
     assert ext is not None
     return ext.indexer_logits_4h128_hmma(q, k, w, row_ends)
+
+
+def sm70_gdp_prep_3hh_k128_v64(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    cu_exp: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    H: int,
+    lower_bound: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    return ext.sm70_gdp_prep_3hh_k128_v64(
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        cu_exp,
+        chunk_indices,
+        int(H),
+        lower_bound is not None,
+        float(lower_bound) if lower_bound is not None else 0.0,
+    )
+
+
+def sm70_recompute_w_u_k128_v64(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    g_cs: torch.Tensor,
+    A: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    return ext.sm70_recompute_w_u_k128_v64(k, v, beta, g_cs, A, cu_seqlens, chunk_indices)

@@ -160,12 +160,31 @@ class ClampedReLU2FeedForward(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, reduce_out: bool = True
     ) -> torch.Tensor:
-        x, _ = self.w1(hidden_states)
-        if x.is_cuda and x.dtype == torch.float16:
-            x = clamped_relu2_f16(x, self.clamp_scale)
+        if (
+            getattr(self.w1, "_w8a16_packed", False)
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.float16
+            and 1 <= hidden_states.shape[0] <= 64
+            and hidden_states.data_ptr() % 16 == 0
+            and self.w1.weight.data_ptr() % 16 == 0
+        ):
+            from sglang.jit_kernel.sm70_w8a16_dense import w8a16_linear
+
+            x = w8a16_linear(
+                hidden_states,
+                self.w1.weight,
+                self.w1.w8a16_scale,
+                bias=None,
+                packed=True,
+                clamp_scale=self.clamp_scale,
+            )
         else:
-            c = self.clamp_scale * torch.tanh(x.float() / self.clamp_scale)
-            x = torch.relu(c).square().to(x.dtype)
+            x, _ = self.w1(hidden_states)
+            if x.is_cuda and x.dtype == torch.float16:
+                x = clamped_relu2_f16(x, self.clamp_scale)
+            else:
+                c = self.clamp_scale * torch.tanh(x.float() / self.clamp_scale)
+                x = torch.relu(c).square().to(x.dtype)
         out, _ = self.w2(x, skip_all_reduce=not reduce_out)
         return out
 
@@ -902,16 +921,26 @@ class MistralLarge5Indexer(nn.Module):
         seq_lens_cpu = indexer_metadata.host_value(
             "ml5_prefill_seqlens_cpu", lambda: seq_lens.detach().cpu().tolist()
         )
+        single_seq = len(seq_lens_cpu) == 1
         for sid, slen in enumerate(seq_lens_cpu):
             if slen <= 0:
                 continue
-            row_mask = row_seq_ids == sid
-            if not bool(row_mask.any()):
-                continue
-            row_indices = row_mask.nonzero(as_tuple=True)[0]
-            r_ends = row_ends_all.index_select(0, row_indices)
+            if single_seq:
+                n_rows_sid = rows
+                r_ends = row_ends_all
+                row_indices = None
+            else:
+                row_mask = row_seq_ids == sid
+                if not bool(row_mask.any()):
+                    continue
+                row_indices = row_mask.nonzero(as_tuple=True)[0]
+                n_rows_sid = int(row_indices.numel())
+                r_ends = row_ends_all.index_select(0, row_indices)
             if slen <= self.topk:
-                output.index_copy_(0, row_indices, indexer_short_topk(r_ends, self.topk))
+                short_sel = indexer_short_topk(r_ends, self.topk)
+                if single_seq:
+                    return short_sel
+                output.index_copy_(0, row_indices, short_sel)
                 continue
             slots = table[sid, :slen].long()
             k_seq = k_cache.index_select(0, slots).squeeze(1).contiguous()  # [slen, 128]
@@ -923,18 +952,28 @@ class MistralLarge5Indexer(nn.Module):
                 and self.head_dim == 128
             )
             if use_fused_hmma:
-                # Zero [4, C, S] intermediate dots buffer -> 64M FP32 logits cap (~256 MB)
-                chunk_rows_max = max(64, (64 * 1024 * 1024) // max(slen, 1))
-                for s0 in range(0, row_indices.numel(), chunk_rows_max):
-                    sub_idx = row_indices[s0 : s0 + chunk_rows_max]
-                    q_sub = q.index_select(0, sub_idx).contiguous()  # [C, 4, 128]
-                    w_sub = (w.index_select(0, sub_idx).float() * self.weights_scale).contiguous()
-                    sub_ends = r_ends[s0 : s0 + chunk_rows_max].contiguous()
-                    logits = indexer_logits_4h128_hmma(q_sub, k_seq, w_sub, sub_ends)
-                    sel = qsa_fast_topk(
-                        logits, torch.zeros_like(sub_ends), sub_ends, topk=self.topk
-                    )
-                    output.index_copy_(0, sub_idx, sel)
+                # 64-aligned row chunking with 128M FP32 logits cap (~512 MB; 2x fewer launches at 120K-240K!)
+                raw_chunk = (128 * 1024 * 1024) // max(slen, 1)
+                chunk_rows_max = max(64, (raw_chunk // 64) * 64)
+                w_all_scaled = (w.float() * self.weights_scale).contiguous() if single_seq else None
+                zeros_max = torch.zeros((min(n_rows_sid, chunk_rows_max),), dtype=torch.int32, device=q.device)
+                for s0 in range(0, n_rows_sid, chunk_rows_max):
+                    s1 = min(n_rows_sid, s0 + chunk_rows_max)
+                    if single_seq:
+                        q_sub = q[s0:s1].contiguous()
+                        w_sub = w_all_scaled[s0:s1]
+                        sub_ends = r_ends[s0:s1].contiguous()
+                        logits = indexer_logits_4h128_hmma(q_sub, k_seq, w_sub, sub_ends)
+                        sel = qsa_fast_topk(logits, zeros_max[: s1 - s0], sub_ends, topk=self.topk)
+                        output[s0:s1].copy_(sel)
+                    else:
+                        sub_idx = row_indices[s0:s1]
+                        q_sub = q.index_select(0, sub_idx).contiguous()
+                        w_sub = (w.index_select(0, sub_idx).float() * self.weights_scale).contiguous()
+                        sub_ends = r_ends[s0:s1].contiguous()
+                        logits = indexer_logits_4h128_hmma(q_sub, k_seq, w_sub, sub_ends)
+                        sel = qsa_fast_topk(logits, zeros_max[: s1 - s0], sub_ends, topk=self.topk)
+                        output.index_copy_(0, sub_idx, sel)
             else:
                 k_seq_t = k_seq.transpose(0, 1).contiguous()  # [128, slen]
                 chunk_rows_max = max(1, (8 * 1024 * 1024) // max(slen, 1))

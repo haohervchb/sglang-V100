@@ -1694,7 +1694,7 @@ std::tuple<torch::Tensor, torch::Tensor> repack_mxfp4(
 
 
 // 64-thread (2 warps) fast FP16-logit top-10 sigmoid+bias router (8 experts/lane).
-__global__ void __launch_bounds__(64, 8) router_topk10_sigmoid_f16_fast_kernel(
+__global__ void __launch_bounds__(128, 4) router_topk10_sigmoid_f16_fast_kernel(
     const __half* __restrict__ logits,
     const float* __restrict__ bias,
     float* __restrict__ topk_weights,
@@ -1703,96 +1703,81 @@ __global__ void __launch_bounds__(64, 8) router_topk10_sigmoid_f16_fast_kernel(
     int E,
     float routed_scale,
     bool bias_on_logits) {
-  const int tok = blockIdx.x;
-  if (tok >= M) return;
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (row >= M) return;
+  const int lane = threadIdx.x & 31;
+  const __half* lrow = logits + static_cast<int64_t>(row) * E;
 
-  const __half* row = logits + static_cast<int64_t>(tok) * E;
-  float sc[8];
-  float wt[8];
-  int id[8];
+  float score[16];
+  float prob[16];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int e = tid + i * 64;
+  for (int i = 0; i < 16; ++i) {
+    const int e = i * 32 + lane;
     if (e < E) {
-      const float lg = __half2float(__ldg(row + e));
+      const float x = __half2float(__ldg(lrow + e));
       const float b = __ldg(bias + e);
       if (bias_on_logits) {
-        const float v = fast_sigmoid(lg + b);
-        sc[i] = v;
-        wt[i] = v;
+        const float v = fast_sigmoid(x + b);
+        score[i] = v;
+        prob[i] = v;
       } else {
-        const float v = fast_sigmoid(lg);
-        sc[i] = v + b;
-        wt[i] = v;
+        const float v = fast_sigmoid(x);
+        score[i] = v + b;
+        prob[i] = v;
       }
-      id[i] = e;
     } else {
-      sc[i] = -FLT_MAX;
-      wt[i] = 0.0f;
-      id[i] = -1;
+      score[i] = -FLT_MAX;
+      prob[i] = 0.0f;
     }
   }
 
-  __shared__ float s_sc[2];
-  __shared__ float s_wt[2];
-  __shared__ int s_id[2];
-  __shared__ float top_w[10];
-  __shared__ int top_i[10];
+  int best_ids[10];
+  float best_probs[10];
+  float sum_p = 0.0f;
 
-  for (int k = 0; k < 10; ++k) {
-    float best_s = sc[0];
-    float best_w = wt[0];
-    int best_i = id[0];
 #pragma unroll
-    for (int i = 1; i < 8; ++i) {
-      if (sc[i] > best_s || (sc[i] == best_s && id[i] < best_i)) {
-        best_s = sc[i];
-        best_w = wt[i];
-        best_i = id[i];
+  for (int k = 0; k < 10; ++k) {
+    float lv = score[0];
+    int le = lane;
+    int li = 0;
+#pragma unroll
+    for (int i = 1; i < 16; ++i) {
+      if (score[i] > lv) {
+        lv = score[i];
+        le = i * 32 + lane;
+        li = i;
       }
     }
+    float mv = lv;
+    int me = le;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-      const float os = __shfl_xor_sync(0xffffffffu, best_s, off);
-      const float ow = __shfl_xor_sync(0xffffffffu, best_w, off);
-      const int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-      if (os > best_s || (os == best_s && oi < best_i)) {
-        best_s = os;
-        best_w = ow;
-        best_i = oi;
+      const float ov = __shfl_xor_sync(0xffffffffu, mv, off);
+      const int oe = __shfl_xor_sync(0xffffffffu, me, off);
+      if (ov > mv || (ov == mv && oe < me)) {
+        mv = ov;
+        me = oe;
       }
     }
+    const int win_lane = me & 31;
+    const float win_prob = __shfl_sync(0xffffffffu, prob[li], win_lane);
+    if (lane == win_lane) {
+      score[li] = -FLT_MAX;
+    }
     if (lane == 0) {
-      s_sc[warp] = best_s;
-      s_wt[warp] = best_w;
-      s_id[warp] = best_i;
+      best_ids[k] = me;
+      best_probs[k] = win_prob;
+      sum_p += win_prob;
     }
-    __syncthreads();
-    const bool w1_wins =
-        (s_sc[1] > s_sc[0]) || (s_sc[1] == s_sc[0] && s_id[1] < s_id[0]);
-    const int win_i = w1_wins ? s_id[1] : s_id[0];
-    const float win_w = w1_wins ? s_wt[1] : s_wt[0];
-    if (tid == 0) {
-      top_i[k] = win_i;
-      top_w[k] = win_w;
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      if (id[i] == win_i) sc[i] = -FLT_MAX;
-    }
-    __syncthreads();
   }
 
-  if (tid < 10) {
-    float denom = 0.0f;
+  if (lane == 0) {
+    const float inv_s = (sum_p > 1e-12f) ? (routed_scale / sum_p) : 0.0f;
 #pragma unroll
-    for (int k = 0; k < 10; ++k) denom += top_w[k];
-    const float inv = (denom > 0.0f) ? (routed_scale / denom) : 0.0f;
-    topk_weights[static_cast<int64_t>(tok) * 10 + tid] = top_w[tid] * inv;
-    topk_ids[static_cast<int64_t>(tok) * 10 + tid] = top_i[tid];
+    for (int k = 0; k < 10; ++k) {
+      topk_ids[static_cast<int64_t>(row) * 10 + k] = best_ids[k];
+      topk_weights[static_cast<int64_t>(row) * 10 + k] = best_probs[k] * inv_s;
+    }
   }
 }
 
@@ -1805,23 +1790,245 @@ std::tuple<torch::Tensor, torch::Tensor> router_topk10_sigmoid_f16_fast(
   TORCH_CHECK(logits.dtype() == torch::kHalf && bias.dtype() == torch::kFloat32);
   logits = logits.contiguous();
   bias = bias.contiguous();
+  c10::cuda::CUDAGuard guard(logits.device());
   const int M = static_cast<int>(logits.size(0));
   const int E = static_cast<int>(logits.size(1));
-  TORCH_CHECK(E <= 512 && bias.size(0) == E);
-
-  c10::cuda::CUDAGuard guard(logits.device());
+  TORCH_CHECK(E <= 512, "router_topk10_sigmoid_f16_fast requires E <= 512");
   auto topk_weights = torch::empty({M, 10}, bias.options());
-  auto topk_ids = torch::empty({M, 10}, bias.options().dtype(torch::kInt32));
-  if (M == 0) return std::make_tuple(topk_weights, topk_ids);
-
-  router_topk10_sigmoid_f16_fast_kernel<<<M, 64, 0, at::cuda::getCurrentCUDAStream()>>>(
+  auto topk_ids = torch::empty({M, 10}, torch::TensorOptions().dtype(torch::kInt32).device(logits.device()));
+  if (M == 0) return {topk_weights, topk_ids};
+  auto stream = at::cuda::getCurrentCUDAStream();
+  router_topk10_sigmoid_f16_fast_kernel<<<(M + 3) / 4, 128, 0, stream>>>(
       reinterpret_cast<const __half*>(logits.data_ptr<at::Half>()),
       bias.data_ptr<float>(),
       topk_weights.data_ptr<float>(),
       topk_ids.data_ptr<int32_t>(),
       M, E, static_cast<float>(routed_scale), bias_on_logits);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return std::make_tuple(topk_weights, topk_ids);
+  return {topk_weights, topk_ids};
+}
+
+// ============================================================================
+// Parallel multi-CTA MoE sort (64-CTA histogram + hybrid BM=128/BM=64 scan + scatter)
+// + uint4 vectorized reduce_topk_routes
+// ============================================================================
+__global__ void __launch_bounds__(256, 4) moe_hist_512_par_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ counts,
+    int num_routes,
+    int num_experts) {
+  __shared__ int s_cnt[512];
+  const int tid = threadIdx.x;
+  s_cnt[tid] = 0;
+  s_cnt[tid + 256] = 0;
+  __syncthreads();
+  const int stride = gridDim.x * 256;
+  for (int i = blockIdx.x * 256 + tid; i < num_routes; i += stride) {
+    const int e = __ldg(topk_ids + i);
+    if (e >= 0 && e < num_experts) atomicAdd(&s_cnt[e], 1);
+  }
+  __syncthreads();
+  const int c0 = s_cnt[tid];
+  if (c0) atomicAdd(&counts[tid], c0);
+  const int c1 = s_cnt[tid + 256];
+  if (c1) atomicAdd(&counts[tid + 256], c1);
+}
+
+template <int BM>
+__global__ void __launch_bounds__(256, 4) moe_scan_512_par_kernel(
+    const int32_t* __restrict__ counts,
+    int32_t* __restrict__ write_off,
+    int32_t* __restrict__ tile_experts,
+    int32_t* __restrict__ total_tiles_out,
+    int num_experts) {
+  __shared__ int warp_sums[8];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int e0 = tid * 2, e1 = e0 + 1;
+  const int c0 = (e0 < num_experts) ? counts[e0] : 0;
+  const int c1 = (e1 < num_experts) ? counts[e1] : 0;
+  const int t0 = (c0 > 0) ? ((c0 + BM - 1) / BM) : 0;
+  const int t1 = (c1 > 0) ? ((c1 + BM - 1) / BM) : 0;
+  int v = t0 + t1;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, v, off);
+    if (lane >= off) v += n;
+  }
+  if (lane == 31) warp_sums[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    int ws = (lane < 8) ? warp_sums[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, ws, off);
+      if (lane >= off) ws += n;
+    }
+    if (lane < 8) warp_sums[lane] = ws;
+    if (lane == 7) total_tiles_out[0] = ws;
+  }
+  __syncthreads();
+  const int wb = (warp > 0) ? warp_sums[warp - 1] : 0;
+  const int ex0 = wb + v - t0 - t1;
+  const int ex1 = ex0 + t0;
+  if (e0 < num_experts) write_off[e0] = ex0 * BM;
+  if (e1 < num_experts) write_off[e1] = ex1 * BM;
+  for (int t = 0; t < t0; ++t) tile_experts[ex0 + t] = e0;
+  for (int t = 0; t < t1; ++t) tile_experts[ex1 + t] = e1;
+}
+
+__global__ void __launch_bounds__(256, 4) moe_scatter_512_par_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ write_off,
+    int32_t* __restrict__ sorted_routes,
+    int num_routes,
+    int num_experts) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= num_routes) return;
+  const int e = __ldg(topk_ids + i);
+  if (e >= 0 && e < num_experts) {
+    const int pos = atomicAdd(&write_off[e], 1);
+    sorted_routes[pos] = i;
+  }
+}
+
+__global__ void __launch_bounds__(256, 4) moe_scan_512_hybrid128_64_kernel(
+    const int32_t* __restrict__ counts,
+    int32_t* __restrict__ split_128_cap,
+    int32_t* __restrict__ write_off_128,
+    int32_t* __restrict__ write_off_64,
+    int32_t* __restrict__ exp_128,
+    int32_t* __restrict__ exp_64,
+    int32_t* __restrict__ total_128,
+    int32_t* __restrict__ total_64,
+    int num_experts) {
+  __shared__ int ws128[8], ws64[8];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int e0 = tid * 2, e1 = e0 + 1;
+  const int c0 = (e0 < num_experts) ? counts[e0] : 0;
+  const int c1 = (e1 < num_experts) ? counts[e1] : 0;
+
+  auto classify = [](int c, int& t128, int& t64, int& cap128) {
+    const int q = c >> 7;
+    const int rem = c & 127;
+    if (rem > 64) {
+      t128 = q + 1;
+      t64 = 0;
+      cap128 = c;
+    } else if (rem > 0) {
+      t128 = q;
+      t64 = 1;
+      cap128 = q << 7;
+    } else {
+      t128 = q;
+      t64 = 0;
+      cap128 = c;
+    }
+  };
+  int t128_0, t64_0, cap0, t128_1, t64_1, cap1;
+  classify(c0, t128_0, t64_0, cap0);
+  classify(c1, t128_1, t64_1, cap1);
+
+  int v128 = t128_0 + t128_1;
+  int v64 = t64_0 + t64_1;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    int n1 = __shfl_up_sync(0xffffffffu, v128, off);
+    int n2 = __shfl_up_sync(0xffffffffu, v64, off);
+    if (lane >= off) { v128 += n1; v64 += n2; }
+  }
+  if (lane == 31) { ws128[warp] = v128; ws64[warp] = v64; }
+  __syncthreads();
+  if (warp == 0) {
+    int a1 = (lane < 8) ? ws128[lane] : 0;
+    int a2 = (lane < 8) ? ws64[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      int n1 = __shfl_up_sync(0xffffffffu, a1, off);
+      int n2 = __shfl_up_sync(0xffffffffu, a2, off);
+      if (lane >= off) { a1 += n1; a2 += n2; }
+    }
+    if (lane < 8) { ws128[lane] = a1; ws64[lane] = a2; }
+    if (lane == 7) { total_128[0] = a1; total_64[0] = a2; }
+  }
+  __syncthreads();
+  const int wb1 = (warp > 0) ? ws128[warp - 1] : 0;
+  const int wb2 = (warp > 0) ? ws64[warp - 1] : 0;
+  const int ex128_0 = wb1 + v128 - t128_0 - t128_1;
+  const int ex128_1 = ex128_0 + t128_0;
+  const int ex64_0 = wb2 + v64 - t64_0 - t64_1;
+  const int ex64_1 = ex64_0 + t64_0;
+
+  if (e0 < num_experts) {
+    split_128_cap[e0] = cap0;
+    write_off_128[e0] = ex128_0 * 128;
+    write_off_64[e0] = ex64_0 * 64;
+    for (int t = 0; t < t128_0; ++t) exp_128[ex128_0 + t] = e0;
+    if (t64_0) exp_64[ex64_0] = e0;
+  }
+  if (e1 < num_experts) {
+    split_128_cap[e1] = cap1;
+    write_off_128[e1] = ex128_1 * 128;
+    write_off_64[e1] = ex64_1 * 64;
+    for (int t = 0; t < t128_1; ++t) exp_128[ex128_1 + t] = e1;
+    if (t64_1) exp_64[ex64_1] = e1;
+  }
+}
+
+__global__ void __launch_bounds__(256, 4) moe_scatter_512_hybrid128_64_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ split_128_cap,
+    const int32_t* __restrict__ base_128,
+    const int32_t* __restrict__ base_64,
+    int32_t* __restrict__ cur_cnt,
+    int32_t* __restrict__ sorted_128,
+    int32_t* __restrict__ sorted_64,
+    int num_routes,
+    int num_experts) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= num_routes) return;
+  const int e = __ldg(topk_ids + i);
+  if (e >= 0 && e < num_experts) {
+    const int local = atomicAdd(&cur_cnt[e], 1);
+    const int cap = __ldg(split_128_cap + e);
+    if (local < cap) {
+      sorted_128[__ldg(base_128 + e) + local] = i;
+    } else {
+      sorted_64[__ldg(base_64 + e) + (local - cap)] = i;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(128, 4) reduce_topk_routes_u4_kernel(
+    const __half* __restrict__ w2_routes,
+    __half* __restrict__ out,
+    int M, int H, int top_k) {
+  const int tok = blockIdx.y;
+  const int col8 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (tok >= M || col8 >= H) return;
+  float s[8] = {0,0,0,0,0,0,0,0};
+  const uint4* base = reinterpret_cast<const uint4*>(
+      w2_routes + static_cast<int64_t>(tok) * top_k * H + col8);
+  const int stride_u4 = H >> 3;
+#pragma unroll
+  for (int k = 0; k < 10; ++k) {
+    const uint4 v = __ldg(base + static_cast<int64_t>(k) * stride_u4);
+    const __half2* h = reinterpret_cast<const __half2*>(&v);
+    s[0] += __low2float(h[0]); s[1] += __high2float(h[0]);
+    s[2] += __low2float(h[1]); s[3] += __high2float(h[1]);
+    s[4] += __low2float(h[2]); s[5] += __high2float(h[2]);
+    s[6] += __low2float(h[3]); s[7] += __high2float(h[3]);
+  }
+  uint4 o;
+  __half2* oh = reinterpret_cast<__half2*>(&o);
+  oh[0] = __halves2half2(__float2half_rn(s[0]), __float2half_rn(s[1]));
+  oh[1] = __halves2half2(__float2half_rn(s[2]), __float2half_rn(s[3]));
+  oh[2] = __halves2half2(__float2half_rn(s[4]), __float2half_rn(s[5]));
+  oh[3] = __halves2half2(__float2half_rn(s[6]), __float2half_rn(s[7]));
+  *reinterpret_cast<uint4*>(out + static_cast<int64_t>(tok) * H + col8) = o;
 }
 
 std::tuple<torch::Tensor, torch::Tensor> router_topk10_sigmoid(
@@ -2055,10 +2262,24 @@ torch::Tensor mxfp4_moe_forward_mode(
       auto sorted_routes = torch::empty({max_tiles * BM}, topk_ids.options());
       auto tile_experts = torch::empty({max_tiles}, topk_ids.options());
       auto total_tiles = torch::empty({1}, topk_ids.options());
-      moe_sort_512_kernel<BM><<<1, 256, 0, stream>>>(
-          topk_ids.data_ptr<int32_t>(), sorted_routes.data_ptr<int32_t>(),
-          tile_experts.data_ptr<int32_t>(), total_tiles.data_ptr<int32_t>(),
-          num_routes, E);
+      if (num_routes >= 4096) {
+        auto counts = torch::zeros({512}, topk_ids.options());
+        auto write_off = torch::empty({512}, topk_ids.options());
+        cudaMemsetAsync(sorted_routes.data_ptr(), 0xff, static_cast<size_t>(max_tiles) * BM * sizeof(int32_t), stream);
+        moe_hist_512_par_kernel<<<64, 256, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), num_routes, E);
+        moe_scan_512_par_kernel<BM><<<1, 256, 0, stream>>>(
+            counts.data_ptr<int32_t>(), write_off.data_ptr<int32_t>(),
+            tile_experts.data_ptr<int32_t>(), total_tiles.data_ptr<int32_t>(), E);
+        moe_scatter_512_par_kernel<<<(num_routes + 255) / 256, 256, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(), write_off.data_ptr<int32_t>(),
+            sorted_routes.data_ptr<int32_t>(), num_routes, E);
+      } else {
+        moe_sort_512_kernel<BM><<<1, 256, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(), sorted_routes.data_ptr<int32_t>(),
+            tile_experts.data_ptr<int32_t>(), total_tiles.data_ptr<int32_t>(),
+            num_routes, E);
+      }
       hmma_mxfp4_moe_v5_kernel<BM, 4, true, 3><<<dim3(n_blks_1, max_tiles), 128, 0, stream>>>(
           reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
           reinterpret_cast<const uint32_t*>(w1_q.data_ptr<int32_t>()),
@@ -2076,10 +2297,9 @@ torch::Tensor mxfp4_moe_forward_mode(
           reinterpret_cast<__half*>(w2_routes.data_ptr<at::Half>()),
           H, I, top_k, cs, inv_cs);
     } else {
-      constexpr int BM = 128;
-      static bool v5_128_carveout[16] = {false};
+      static bool v5_hyb_carveout[16] = {false};
       const int dev_id = x.get_device();
-      if (dev_id >= 0 && dev_id < 16 && !v5_128_carveout[dev_id]) {
+      if (dev_id >= 0 && dev_id < 16 && !v5_hyb_carveout[dev_id]) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap);
         if (cap == cudaStreamCaptureStatusNone) {
@@ -2087,41 +2307,90 @@ torch::Tensor mxfp4_moe_forward_mode(
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
           cudaFuncSetAttribute(hmma_mxfp4_moe_v5_kernel<128, 8, false, 2>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-          v5_128_carveout[dev_id] = true;
+          cudaFuncSetAttribute(hmma_mxfp4_moe_v5_kernel<64, 4, true, 3>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+          cudaFuncSetAttribute(hmma_mxfp4_moe_v5_kernel<64, 4, false, 3>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+          v5_hyb_carveout[dev_id] = true;
         }
       }
-      const int max_tiles = std::min(num_routes, E + num_routes / BM);
-      auto sorted_routes = torch::empty({max_tiles * BM}, topk_ids.options());
-      auto tile_experts = torch::empty({max_tiles}, topk_ids.options());
-      auto total_tiles = torch::empty({1}, topk_ids.options());
-      moe_sort_512_kernel<BM><<<1, 256, 0, stream>>>(
-          topk_ids.data_ptr<int32_t>(), sorted_routes.data_ptr<int32_t>(),
-          tile_experts.data_ptr<int32_t>(), total_tiles.data_ptr<int32_t>(),
+      const int max_t128 = std::min(num_routes, E + num_routes / 128);
+      const int max_t64 = std::min(num_routes, E);
+      auto counts = torch::zeros({512}, topk_ids.options());
+      auto cur_cnt = torch::zeros({512}, topk_ids.options());
+      auto split_cap = torch::empty({512}, topk_ids.options());
+      auto base_128 = torch::empty({512}, topk_ids.options());
+      auto base_64 = torch::empty({512}, topk_ids.options());
+      auto sorted_128 = torch::empty({max_t128 * 128}, topk_ids.options());
+      auto sorted_64 = torch::empty({max_t64 * 64}, topk_ids.options());
+      auto exp_128 = torch::empty({max_t128}, topk_ids.options());
+      auto exp_64 = torch::empty({max_t64}, topk_ids.options());
+      auto total_128 = torch::empty({1}, topk_ids.options());
+      auto total_64 = torch::empty({1}, topk_ids.options());
+      cudaMemsetAsync(sorted_128.data_ptr(), 0xff, static_cast<size_t>(max_t128) * 128 * sizeof(int32_t), stream);
+      cudaMemsetAsync(sorted_64.data_ptr(), 0xff, static_cast<size_t>(max_t64) * 64 * sizeof(int32_t), stream);
+      moe_hist_512_par_kernel<<<64, 256, 0, stream>>>(
+          topk_ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), num_routes, E);
+      moe_scan_512_hybrid128_64_kernel<<<1, 256, 0, stream>>>(
+          counts.data_ptr<int32_t>(), split_cap.data_ptr<int32_t>(),
+          base_128.data_ptr<int32_t>(), base_64.data_ptr<int32_t>(),
+          exp_128.data_ptr<int32_t>(), exp_64.data_ptr<int32_t>(),
+          total_128.data_ptr<int32_t>(), total_64.data_ptr<int32_t>(), E);
+      moe_scatter_512_hybrid128_64_kernel<<<(num_routes + 255) / 256, 256, 0, stream>>>(
+          topk_ids.data_ptr<int32_t>(), split_cap.data_ptr<int32_t>(),
+          base_128.data_ptr<int32_t>(), base_64.data_ptr<int32_t>(),
+          cur_cnt.data_ptr<int32_t>(),
+          sorted_128.data_ptr<int32_t>(), sorted_64.data_ptr<int32_t>(),
           num_routes, E);
-      hmma_mxfp4_moe_v5_kernel<BM, 8, true, 2><<<dim3(n_blks_1, max_tiles), 256, 0, stream>>>(
+
+      hmma_mxfp4_moe_v5_kernel<128, 8, true, 2><<<dim3(n_blks_1, max_t128), 256, 0, stream>>>(
           reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
           reinterpret_cast<const uint32_t*>(w1_q.data_ptr<int32_t>()),
           w1_s.data_ptr<uint8_t>(),
-          sorted_routes.data_ptr<int32_t>(), tile_experts.data_ptr<int32_t>(),
-          total_tiles.data_ptr<int32_t>(), nullptr,
+          sorted_128.data_ptr<int32_t>(), exp_128.data_ptr<int32_t>(),
+          total_128.data_ptr<int32_t>(), nullptr,
           reinterpret_cast<__half*>(inter.data_ptr<at::Half>()),
           I, H, top_k, cs, inv_cs);
-      hmma_mxfp4_moe_v5_kernel<BM, 8, false, 2><<<dim3(n_blks_2, max_tiles), 256, 0, stream>>>(
+      hmma_mxfp4_moe_v5_kernel<64, 4, true, 3><<<dim3(n_blks_1, max_t64), 128, 0, stream>>>(
+          reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
+          reinterpret_cast<const uint32_t*>(w1_q.data_ptr<int32_t>()),
+          w1_s.data_ptr<uint8_t>(),
+          sorted_64.data_ptr<int32_t>(), exp_64.data_ptr<int32_t>(),
+          total_64.data_ptr<int32_t>(), nullptr,
+          reinterpret_cast<__half*>(inter.data_ptr<at::Half>()),
+          I, H, top_k, cs, inv_cs);
+      hmma_mxfp4_moe_v5_kernel<128, 8, false, 2><<<dim3(n_blks_2, max_t128), 256, 0, stream>>>(
           reinterpret_cast<const __half*>(inter.data_ptr<at::Half>()),
           reinterpret_cast<const uint32_t*>(w2_q.data_ptr<int32_t>()),
           w2_s.data_ptr<uint8_t>(),
-          sorted_routes.data_ptr<int32_t>(), tile_experts.data_ptr<int32_t>(),
-          total_tiles.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
+          sorted_128.data_ptr<int32_t>(), exp_128.data_ptr<int32_t>(),
+          total_128.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
+          reinterpret_cast<__half*>(w2_routes.data_ptr<at::Half>()),
+          H, I, top_k, cs, inv_cs);
+      hmma_mxfp4_moe_v5_kernel<64, 4, false, 3><<<dim3(n_blks_2, max_t64), 128, 0, stream>>>(
+          reinterpret_cast<const __half*>(inter.data_ptr<at::Half>()),
+          reinterpret_cast<const uint32_t*>(w2_q.data_ptr<int32_t>()),
+          w2_s.data_ptr<uint8_t>(),
+          sorted_64.data_ptr<int32_t>(), exp_64.data_ptr<int32_t>(),
+          total_64.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
           reinterpret_cast<__half*>(w2_routes.data_ptr<at::Half>()),
           H, I, top_k, cs, inv_cs);
     }
   }
 
-  dim3 gr((H / 2 + 255) / 256, M);
-  reduce_topk_routes_kernel<<<gr, 256, 0, stream>>>(
-      reinterpret_cast<const __half*>(w2_routes.data_ptr<at::Half>()),
-      reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-      M, H, top_k);
+  if ((H & 7) == 0 && top_k == 10) {
+    dim3 gr((H / 8 + 127) / 128, M);
+    reduce_topk_routes_u4_kernel<<<gr, 128, 0, stream>>>(
+        reinterpret_cast<const __half*>(w2_routes.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+        M, H, top_k);
+  } else {
+    dim3 gr((H / 2 + 255) / 256, M);
+    reduce_topk_routes_kernel<<<gr, 256, 0, stream>>>(
+        reinterpret_cast<const __half*>(w2_routes.data_ptr<at::Half>()),
+        reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+        M, H, top_k);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

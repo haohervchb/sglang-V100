@@ -753,70 +753,83 @@ class GDNAttnBackend(MambaAttnBackendBase):
             #   only step hh-1 reads out with `q`.
             import torch.nn.functional as _F
 
-            q_raw, k_raw, v_raw = torch.split(
-                mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
-            )
-            T = q_raw.shape[0]
-            q = q_raw.view(T, layer.num_q_heads, layer.head_q_dim)
-            k = k_raw.view(T, layer.num_k_heads, hh, layer.head_k_dim)
-            v = v_raw.view(T, layer.num_v_heads, hh, layer.head_v_dim)
-            g = -layer.A_log.float().exp().unsqueeze(0) * _F.softplus(
-                a.float() + layer.dt_bias.float().unsqueeze(0)
-            )
+            T = mixed_qkv.shape[0]
             lb = getattr(layer, "decay_lower_bound", None)
-            if lb is not None:
-                g = g.clamp_min(float(lb))
-            beta = b.float().view(T, layer.num_v_heads, hh).sigmoid()
-
-            eg = g.new_zeros(T, hh, layer.num_v_heads)
-            eg[:, 0] = g
-            ek = k.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
-            ev = v.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
-            eg = eg.flatten(0, 1).unsqueeze(0)
-            eb = beta.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
-
             _use_sm70_gdp_hmma = (
                 hh == 3
                 and layer.head_k_dim == 128
                 and layer.head_q_dim == 128
                 and layer.head_v_dim == 64
-                and q.is_cuda
-                and q.dtype == torch.float16
+                and layer.num_q_heads == layer.num_k_heads
+                and layer.num_k_heads == layer.num_v_heads
+                and mixed_qkv.is_cuda
+                and mixed_qkv.dtype == torch.float16
                 and not is_npu()
                 and not is_cpu()
-                and torch.cuda.get_device_capability(q.device) == (7, 0)
+                and torch.cuda.get_device_capability(mixed_qkv.device) == (7, 0)
             )
             if _use_sm70_gdp_hmma:
                 from sglang.jit_kernel.sm70_nemochonk_ops import (
                     sm70_chunk_delta_h_k128_v64,
                     sm70_chunk_fwd_o_hh3_k128_v64,
                     sm70_chunk_kkt_solve_k128,
+                    sm70_gdp_prep_3hh_k128_v64,
+                    sm70_recompute_w_u_k128_v64,
                 )
-                from sglang.srt.layers.attention.fla.cumsum import chunk_local_cumsum
-                from sglang.srt.layers.attention.fla.index import (
-                    prepare_chunk_indices,
-                    prepare_chunk_offsets,
-                )
-                from sglang.srt.layers.attention.fla.l2norm import l2norm_fwd
-                from sglang.srt.layers.attention.fla.wy_fast import recompute_w_u_fwd
 
-                q_norm = l2norm_fwd(q.contiguous().unsqueeze(0))
-                ek_norm = l2norm_fwd(ek)
-                cu_exp = (query_start_loc * 3).to(torch.int64)
-                ci = prepare_chunk_indices(cu_exp, FLA_CHUNK_SIZE)
-                co = prepare_chunk_offsets(cu_exp, FLA_CHUNK_SIZE)
-                eg_cs = chunk_local_cumsum(
-                    eg, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_exp, chunk_indices=ci
+                # Cache cu_exp / ci / co ONCE per forward_metadata directly from CPU lengths
+                # (eliminates 32x torch.nonzero GPU-CPU stream syncs per prefill chunk!)
+                _cached = getattr(forward_metadata, "_sm70_gdp3hh_meta", None)
+                if _cached is None:
+                    ext_lens_cpu = forward_batch.extend_seq_lens_cpu
+                    if ext_lens_cpu is not None:
+                        cu_list = [0]
+                        ci_list = []
+                        co_list = [0]
+                        for sid, L_raw in enumerate(ext_lens_cpu):
+                            L_exp = int(L_raw) * 3
+                            cu_list.append(cu_list[-1] + L_exp)
+                            n_ch = (L_exp + FLA_CHUNK_SIZE - 1) // FLA_CHUNK_SIZE if L_exp > 0 else 0
+                            for c_id in range(n_ch):
+                                ci_list.append((sid, c_id))
+                            co_list.append(co_list[-1] + n_ch)
+                        dev = mixed_qkv.device
+                        cu_exp = torch.tensor(cu_list, dtype=torch.int64, device=dev)
+                        ci = (
+                            torch.tensor(ci_list, dtype=torch.int64, device=dev)
+                            if ci_list
+                            else torch.empty((0, 2), dtype=torch.int64, device=dev)
+                        )
+                        co = torch.tensor(co_list, dtype=torch.int64, device=dev)
+                        nt_total = len(ci_list)
+                    else:
+                        from sglang.srt.layers.attention.fla.index import (
+                            prepare_chunk_indices,
+                            prepare_chunk_offsets,
+                        )
+
+                        cu_exp = (query_start_loc * 3).to(torch.int64)
+                        ci = prepare_chunk_indices(cu_exp, FLA_CHUNK_SIZE)
+                        co = prepare_chunk_offsets(cu_exp, FLA_CHUNK_SIZE)
+                        nt_total = int(ci.shape[0])
+                    _cached = (cu_exp, ci, co, nt_total)
+                    forward_metadata._sm70_gdp3hh_meta = _cached
+                cu_exp, ci, co, nt_total = _cached
+
+                q_norm, ek_norm, ev, eg_cs, eb = sm70_gdp_prep_3hh_k128_v64(
+                    mixed_qkv,
+                    a,
+                    b,
+                    layer.A_log.float(),
+                    layer.dt_bias.float(),
+                    cu_exp,
+                    ci,
+                    layer.num_v_heads,
+                    lower_bound=float(lb) if lb is not None else None,
                 )
                 A_inv = sm70_chunk_kkt_solve_k128(ek_norm, eg_cs, eb, cu_exp, ci)
-                w_wy, u_wy = recompute_w_u_fwd(
-                    k=ek_norm,
-                    v=ev,
-                    beta=eb,
-                    g_cumsum=eg_cs,
-                    A=A_inv,
-                    cu_seqlens=cu_exp,
-                    chunk_indices=ci,
+                w_wy, u_wy = sm70_recompute_w_u_k128_v64(
+                    ek_norm, ev, eb, eg_cs, A_inv, cu_exp, ci
                 )
                 h_exp, v_new = sm70_chunk_delta_h_k128_v64(
                     ek_norm,
@@ -827,10 +840,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     cache_indices,
                     cu_exp,
                     co,
-                    int(ci.shape[0]),
+                    nt_total,
                 )
                 core_attn_out = sm70_chunk_fwd_o_hh3_k128_v64(
-                    q_norm[0],
+                    q_norm,
                     ek_norm,
                     v_new,
                     h_exp,
@@ -841,6 +854,25 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 )
                 last_recurrent_state = None
             else:
+                q_raw, k_raw, v_raw = torch.split(
+                    mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+                )
+                q = q_raw.view(T, layer.num_q_heads, layer.head_q_dim)
+                k = k_raw.view(T, layer.num_k_heads, hh, layer.head_k_dim)
+                v = v_raw.view(T, layer.num_v_heads, hh, layer.head_v_dim)
+                g = -layer.A_log.float().exp().unsqueeze(0) * _F.softplus(
+                    a.float() + layer.dt_bias.float().unsqueeze(0)
+                )
+                if lb is not None:
+                    g = g.clamp_min(float(lb))
+                beta = b.float().view(T, layer.num_v_heads, hh).sigmoid()
+
+                eg = g.new_zeros(T, hh, layer.num_v_heads)
+                eg[:, 0] = g
+                ek = k.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
+                ev = v.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
+                eg = eg.flatten(0, 1).unsqueeze(0)
+                eb = beta.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
                 eq = q.new_zeros(T, hh, layer.num_q_heads, layer.head_q_dim)
                 eq[:, -1] = q
                 eq = eq.flatten(0, 1).unsqueeze(0)
