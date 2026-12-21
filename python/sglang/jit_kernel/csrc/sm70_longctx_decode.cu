@@ -2943,6 +2943,99 @@ void sm70_host_kv_gather_seq(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Incremental version-checked UVA gather: skips any pos whose (slot, slot_ver[slot])
+// already matches dst_tag[pos] in GPU HBM2! Turns O(S) PCIe staging into O(chunk)!
+template <bool kIsE5M2>
+__global__ void host_kv_gather_seq_cached_kernel(
+    const uint8_t* __restrict__ host_k,
+    const uint8_t* __restrict__ host_v,
+    const int32_t* __restrict__ req_to_token,
+    const int32_t* __restrict__ req_indices,
+    const int32_t* __restrict__ slot_ver,
+    int req_stride,
+    int seq_len,
+    uint8_t* __restrict__ dst_k,
+    uint8_t* __restrict__ dst_v,
+    int64_t* __restrict__ dst_tag) {
+  const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int stride_warps = (gridDim.x * blockDim.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  const int req_idx = req_indices[0];
+  const int32_t* req_row = req_to_token + static_cast<int64_t>(req_idx) * req_stride;
+  constexpr int kRowBytes = kIsE5M2 ? 256 : 512;
+
+  for (int pos = warp_id; pos < seq_len; pos += stride_warps) {
+    const int32_t slot = __ldg(req_row + pos);
+    if (slot < 0) continue;
+    const uint32_t ver = static_cast<uint32_t>(__ldg(slot_ver + slot));
+    const int64_t tag = static_cast<int64_t>((static_cast<uint64_t>(static_cast<uint32_t>(slot)) << 32) | ver);
+    if (__ldg(dst_tag + pos) == tag) continue;
+    const uint4* sk = reinterpret_cast<const uint4*>(host_k + static_cast<int64_t>(slot) * kRowBytes);
+    const uint4* sv = reinterpret_cast<const uint4*>(host_v + static_cast<int64_t>(slot) * kRowBytes);
+    uint4* dk = reinterpret_cast<uint4*>(dst_k + static_cast<int64_t>(pos) * kRowBytes);
+    uint4* dv = reinterpret_cast<uint4*>(dst_v + static_cast<int64_t>(pos) * kRowBytes);
+    if constexpr (kIsE5M2) {
+      if (lane < 16) {
+        dk[lane] = sk[lane];
+      } else {
+        dv[lane - 16] = sv[lane - 16];
+      }
+    } else {
+      dk[lane] = sk[lane];
+      dv[lane] = sv[lane];
+    }
+    if (lane == 0) dst_tag[pos] = tag;
+  }
+}
+
+void sm70_host_kv_gather_seq_cached(
+    torch::Tensor host_k,
+    torch::Tensor host_v,
+    torch::Tensor req_to_token,
+    torch::Tensor req_indices,
+    torch::Tensor slot_ver,
+    int64_t seq_len,
+    torch::Tensor dst_k,
+    torch::Tensor dst_v,
+    torch::Tensor dst_tag) {
+  if (seq_len <= 0) return;
+  c10::cuda::CUDAGuard guard(dst_k.device());
+  const bool is_e5m2 = host_k.scalar_type() == torch::kUInt8;
+  TORCH_CHECK((is_e5m2 || host_k.scalar_type() == torch::kHalf) &&
+                  host_v.scalar_type() == host_k.scalar_type() &&
+                  dst_k.scalar_type() == host_k.scalar_type() &&
+                  dst_v.scalar_type() == host_k.scalar_type(),
+              "sm70_host_kv_gather_seq_cached expects matching uint8 (E5M2) or float16 KV");
+  const int req_stride = static_cast<int>(req_to_token.size(1));
+  const int slen = static_cast<int>(seq_len);
+  const int blocks = std::min(512, (slen + 3) / 4);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (is_e5m2) {
+    host_kv_gather_seq_cached_kernel<true><<<blocks, 128, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(host_k.data_ptr()),
+        reinterpret_cast<const uint8_t*>(host_v.data_ptr()),
+        req_to_token.data_ptr<int32_t>(),
+        req_indices.data_ptr<int32_t>(),
+        slot_ver.data_ptr<int32_t>(),
+        req_stride, slen,
+        reinterpret_cast<uint8_t*>(dst_k.data_ptr()),
+        reinterpret_cast<uint8_t*>(dst_v.data_ptr()),
+        dst_tag.data_ptr<int64_t>());
+  } else {
+    host_kv_gather_seq_cached_kernel<false><<<blocks, 128, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(host_k.data_ptr()),
+        reinterpret_cast<const uint8_t*>(host_v.data_ptr()),
+        req_to_token.data_ptr<int32_t>(),
+        req_indices.data_ptr<int32_t>(),
+        slot_ver.data_ptr<int32_t>(),
+        req_stride, slen,
+        reinterpret_cast<uint8_t*>(dst_k.data_ptr()),
+        reinterpret_cast<uint8_t*>(dst_v.data_ptr()),
+        dst_tag.data_ptr<int64_t>());
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
                       torch::Tensor v_cache, torch::Tensor req_to_token,
                       torch::Tensor req_indices, torch::Tensor indices,
@@ -4885,6 +4978,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "QSA chunk-prefill (D256 G6 E5M2)");
   m.def("sm70_host_kv_gather_seq", &sm70_host_kv_gather_seq,
         "Coalesced warp-per-token UVA gather of Host-RAM KV sequence to GPU staging");
+  m.def("sm70_host_kv_gather_seq_cached", &sm70_host_kv_gather_seq_cached,
+        "Version-checked incremental UVA gather of Host-RAM KV sequence to per-layer GPU staging");
   m.def("sm70_qsa_indexer_decode_grouped", &sm70_qsa_indexer_decode_grouped,
         "QSA grouped verify indexer decode scoring (H4 D128 FP16, G=4/8)");
   m.def("sm70_dflash_sliding_verify", &sm70_dflash_sliding_verify,

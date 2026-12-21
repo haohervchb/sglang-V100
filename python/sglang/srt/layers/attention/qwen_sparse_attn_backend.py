@@ -1831,16 +1831,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                 raise RuntimeError(
                     "Direct QSA block_indices (width=512) unexpectedly reached no-prefix Triton sparse prefill."
                 )
-            output = sparse_gqa_fwd_interface_triton(
-                q.contiguous(),
-                k[:num_valid_rows].contiguous(),
-                v[:num_valid_rows].contiguous(),
-                max(sequence_lens, default=1),
+            pool_np = self.token_to_kv_pool
+            if not self._can_use_sm70_sparse_prefill(
+                q,
+                pool_np.get_key_buffer(layer.layer_id),
+                pool_np.get_value_buffer(layer.layer_id),
+                forward_batch,
                 topk_indices,
-                cu_seqlens_q,
-                layer.scaling,
-            )
-            return self._pad_extend_output(output, num_output_rows)
+            ):
+                output = sparse_gqa_fwd_interface_triton(
+                    q.contiguous(),
+                    k[:num_valid_rows].contiguous(),
+                    v[:num_valid_rows].contiguous(),
+                    max(sequence_lens, default=1),
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
+                return self._pad_extend_output(output, num_output_rows)
 
         # The validated chunk-prefill kernel consumes tightly packed full-context
         # K/V. Current-chunk K/V has already been committed to the cache above.

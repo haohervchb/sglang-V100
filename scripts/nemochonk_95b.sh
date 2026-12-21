@@ -25,6 +25,7 @@ nc_cg_bs=${NEMOCHONK_CUDA_GRAPH_BS:-"1 2 4 8 16 24 32"}
 nc_max_reqs=${NEMOCHONK_MAX_RUNNING_REQUESTS:-64}
 nc_max_mamba=${NEMOCHONK_MAX_MAMBA_CACHE_SIZE:-200}
 nc_chunk_prefill=${NEMOCHONK_CHUNKED_PREFILL_SIZE:-12288}
+nc_dense_prefill=${NEMOCHONK_DENSE_PREFILL_MAX_TOKENS:-12288}
 nc_host_kv=${NEMOCHONK_HOST_KV:-1}
 nc_host_kv_max_tok=${NEMOCHONK_HOST_KV_MAX_TOKENS:-1064960}
 nc_gpu_cache_tok=${NEMOCHONK_GPU_CACHE_TOKENS:-131072}
@@ -146,6 +147,7 @@ case "$nc_action" in
         export SGLANG_SM70_QSA_HOST_KV="$nc_host_kv"
         export SGLANG_SM70_QSA_HOST_KV_MAX_TOKENS="$nc_host_kv_max_tok"
         export SGLANG_SM70_QSA_GPU_CACHE_TOKENS="$nc_gpu_cache_tok"
+        export SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS="$nc_dense_prefill"
         export SGLANG_SM70_SPEC_MAX_BS="$nc_spec_max_bs"
         export SGLANG_SM70_SPEC_MIN_ACC="$nc_spec_min_acc"
         export TRITON_CACHE_DIR="$nc_jit_dir/triton"
@@ -256,6 +258,7 @@ case "$nc_action" in
             -e "SGLANG_SM70_QSA_HOST_KV=${nc_host_kv}" \
             -e "SGLANG_SM70_QSA_HOST_KV_MAX_TOKENS=${nc_host_kv_max_tok}" \
             -e "SGLANG_SM70_QSA_GPU_CACHE_TOKENS=${nc_gpu_cache_tok}" \
+            -e "SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS=${nc_dense_prefill}" \
             -e "SGLANG_SM70_SPEC_MAX_BS=${nc_spec_max_bs}" \
             -e "SGLANG_SM70_SPEC_MIN_ACC=${nc_spec_min_acc}" \
             -e "TRITON_CACHE_DIR=/root/.cache/sglang-v100/triton" \

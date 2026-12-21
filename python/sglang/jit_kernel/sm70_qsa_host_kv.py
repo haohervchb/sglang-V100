@@ -185,6 +185,8 @@ class SM70HostKVDeviceCache:
 
         # Lazy g12 prefill staging workspace
         self._g12_ws: Optional[Dict[str, torch.Tensor]] = None
+        # Per-layer monotonic slot version counter for incremental GPU prefill staging
+        self.slot_ver: List[Optional[torch.Tensor]] = [None] * self.num_layers
 
         vram_mb = (
             self.num_layers
@@ -209,6 +211,15 @@ class SM70HostKVDeviceCache:
         for li in range(self.num_layers):
             self.cache_tags[li].fill_(-1)
             self.cache_stamps[li].zero_()
+            if self.slot_ver[li] is not None:
+                self.slot_ver[li].add_(1)
+
+    def get_slot_ver(self, layer_offset: int, host_cap: int) -> torch.Tensor:
+        sv = self.slot_ver[layer_offset]
+        if sv is None or sv.shape[0] < host_cap:
+            sv = torch.ones((host_cap,), dtype=torch.int32, device=self.device)
+            self.slot_ver[layer_offset] = sv
+        return sv
 
     def get_stats(self) -> Tuple[int, int, int]:
         calls = sum(int(x[0].item()) for x in self.stats_accum)
@@ -231,6 +242,7 @@ class SM70HostKVDeviceCache:
     ) -> None:
         ext = load_host_kv_ext()
         assert ext is not None, "sm70_qsa_host_kv extension unavailable"
+        sv = self.get_slot_ver(layer_offset, int(host_k.shape[0]))
         ext.write(
             key.contiguous(),
             value.contiguous(),
@@ -244,6 +256,7 @@ class SM70HostKVDeviceCache:
             v_scale,
             commit_lens.to(dtype=torch.int32).contiguous() if commit_lens is not None else None,
             int(block_size),
+            sv,
         )
 
     def resolve_qsa(

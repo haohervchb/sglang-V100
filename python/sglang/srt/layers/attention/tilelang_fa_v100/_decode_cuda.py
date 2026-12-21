@@ -176,12 +176,14 @@ def sm70_cuda_decode_partial(
 
 
 _HOST_KV_STAGING_POOL = {}
+_HOST_KV_LAYER_STAGING_POOL = {}
+
+
+def _host_kv_layer_staging_max_tokens() -> int:
+    return int(os.environ.get("SGLANG_SM70_HOST_KV_STAGING_MAX_TOKENS", "262144"))
 
 
 def _get_host_kv_prefill_staging(device, slen: int, dtype: torch.dtype, head_dim: int):
-    # Cache reusable staging buffer up to 65536 tokens (~32 MiB E5M2) to avoid
-    # per-layer allocations; use transient buffers for huge >64K contexts so
-    # peak VRAM is released immediately after the layer finishes.
     if slen > 65536:
         sk = torch.empty((slen, 1, head_dim), dtype=dtype, device=device)
         sv = torch.empty((slen, 1, head_dim), dtype=dtype, device=device)
@@ -195,6 +197,36 @@ def _get_host_kv_prefill_staging(device, slen: int, dtype: torch.dtype, head_dim
         entry = (sk, sv)
         _HOST_KV_STAGING_POOL[key] = entry
     return entry[0][:slen], entry[1][:slen]
+
+
+def _get_host_kv_layer_staging(
+    device, layer_offset: int, slen: int, dtype: torch.dtype, head_dim: int
+):
+    max_cap = _host_kv_layer_staging_max_tokens()
+    if slen > max_cap:
+        return None
+    key = (device.index, int(layer_offset), dtype, head_dim)
+    # Grow in 32K steps (16 MiB/layer E5M2) while preserving already-staged prefix!
+    cap_slen = min(max_cap, max(32768, ((slen + 32767) // 32768) * 32768))
+    entry = _HOST_KV_LAYER_STAGING_POOL.get(key)
+    if entry is None:
+        sk = torch.empty((cap_slen, 1, head_dim), dtype=dtype, device=device)
+        sv = torch.empty((cap_slen, 1, head_dim), dtype=dtype, device=device)
+        stag = torch.full((cap_slen,), -1, dtype=torch.int64, device=device)
+        entry = (sk, sv, stag)
+        _HOST_KV_LAYER_STAGING_POOL[key] = entry
+    elif entry[0].shape[0] < cap_slen:
+        old_sk, old_sv, old_stag = entry
+        old_n = old_sk.shape[0]
+        sk = torch.empty((cap_slen, 1, head_dim), dtype=dtype, device=device)
+        sv = torch.empty((cap_slen, 1, head_dim), dtype=dtype, device=device)
+        stag = torch.full((cap_slen,), -1, dtype=torch.int64, device=device)
+        sk[:old_n].copy_(old_sk)
+        sv[:old_n].copy_(old_sv)
+        stag[:old_n].copy_(old_stag)
+        entry = (sk, sv, stag)
+        _HOST_KV_LAYER_STAGING_POOL[key] = entry
+    return entry[0][:slen], entry[1][:slen], entry[2][:slen]
 
 
 def sm70_cuda_qsa_prefill(
@@ -254,36 +286,96 @@ def sm70_cuda_qsa_prefill(
         # at full 12 GB/s coalesced PCIe DMA, then run HMMA sparse prefill at 900 GB/s HBM2!
         slen = int(slen_cpu) if slen_cpu is not None else int(sl_i32[0].item())
         if slen > 0:
-            staged_k, staged_v = _get_host_kv_prefill_staging(
-                q.device, slen, k_view.dtype, k_view.shape[2]
-            )
-            ext.sm70_host_kv_gather_seq(
-                k_view, v_view, rtt_i32, ri_i32, slen, staged_k, staged_v
-            )
+            layer_staged = None
+            if (
+                host_kv_cache is not None
+                and hasattr(host_kv_cache, "get_slot_ver")
+                and hasattr(ext, "sm70_host_kv_gather_seq_cached")
+            ):
+                layer_staged = _get_host_kv_layer_staging(
+                    q.device, layer_offset, slen, k_view.dtype, k_view.shape[2]
+                )
+            if layer_staged is not None:
+                staged_k, staged_v, staged_tag = layer_staged
+                slot_ver = host_kv_cache.get_slot_ver(layer_offset, int(k_view.shape[0]))
+                ext.sm70_host_kv_gather_seq_cached(
+                    k_view, v_view, rtt_i32, ri_i32, slot_ver, slen,
+                    staged_k, staged_v, staged_tag,
+                )
+            else:
+                staged_k, staged_v = _get_host_kv_prefill_staging(
+                    q.device, slen, k_view.dtype, k_view.shape[2]
+                )
+                ext.sm70_host_kv_gather_seq(
+                    k_view, v_view, rtt_i32, ri_i32, slen, staged_k, staged_v
+                )
             empty_i32 = rtt_i32.new_empty((0,), dtype=torch.int32)
-            ext.sm70_qsa_prefill(
-                q.contiguous(),
-                staged_k,
-                staged_v,
-                empty_i32,
-                empty_i32,
-                idx_i32,
-                sl_i32,
-                float(softmax_scale),
-                output,
-            )
+            if (
+                q.shape[1] == 4
+                and q.shape[2] == 256
+                and q.shape[0] >= 16
+                and idx_i32.shape[1] <= 2048
+                and os.environ.get("SGLANG_SM70_QSA_PREFILL_G4", "1") != "0"
+            ):
+                from sglang.jit_kernel.sm70_nemochonk_ops import sm70_qsa_prefill_grouped4
+
+                sm70_qsa_prefill_grouped4(
+                    q.contiguous(),
+                    staged_k,
+                    staged_v,
+                    empty_i32,
+                    empty_i32,
+                    idx_i32,
+                    sl_i32,
+                    float(softmax_scale),
+                    output,
+                )
+            else:
+                ext.sm70_qsa_prefill(
+                    q.contiguous(),
+                    staged_k,
+                    staged_v,
+                    empty_i32,
+                    empty_i32,
+                    idx_i32,
+                    sl_i32,
+                    float(softmax_scale),
+                    output,
+                )
             return output
-    ext.sm70_qsa_prefill(
-        q.contiguous(),
-        k_view,
-        v_view,
-        rtt_i32,
-        ri_i32,
-        idx_i32,
-        sl_i32,
-        float(softmax_scale),
-        output,
-    )
+    if (
+        q.shape[1] == 4
+        and q.shape[2] == 256
+        and q.shape[0] >= 16
+        and idx_i32.shape[1] <= 2048
+        and k_cache.is_cuda
+        and os.environ.get("SGLANG_SM70_QSA_PREFILL_G4", "1") != "0"
+    ):
+        from sglang.jit_kernel.sm70_nemochonk_ops import sm70_qsa_prefill_grouped4
+
+        sm70_qsa_prefill_grouped4(
+            q.contiguous(),
+            k_view,
+            v_view,
+            rtt_i32,
+            ri_i32,
+            idx_i32,
+            sl_i32,
+            float(softmax_scale),
+            output,
+        )
+    else:
+        ext.sm70_qsa_prefill(
+            q.contiguous(),
+            k_view,
+            v_view,
+            rtt_i32,
+            ri_i32,
+            idx_i32,
+            sl_i32,
+            float(softmax_scale),
+            output,
+        )
     return output
 
 

@@ -327,3 +327,33 @@ def sm70_recompute_w_u_k128_v64(
     ext = load_nemochonk_ops_ext()
     assert ext is not None
     return ext.sm70_recompute_w_u_k128_v64(k, v, beta, g_cs, A, cu_seqlens, chunk_indices)
+
+
+def indexer_topk2048_4h128_hmma_bmax16(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w: torch.Tensor,
+    row_ends: torch.Tensor,
+) -> torch.Tensor:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    return ext.indexer_topk2048_4h128_hmma_bmax16(q, k, w, row_ends)
+
+
+def sm70_qsa_prefill_grouped4(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    softmax_scale: float,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    ext = load_nemochonk_ops_ext()
+    assert ext is not None
+    ext.sm70_qsa_prefill_grouped4(
+        q, k_cache, v_cache, req_to_token, req_indices, indices, seq_lens, float(softmax_scale), output
+    )
+    return output

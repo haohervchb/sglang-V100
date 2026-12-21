@@ -1463,8 +1463,11 @@ __global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS) hmma_mxfp4_moe_v5_kerne
   const __half* A_ptr[kASteps];
 #pragma unroll
   for (int s = 0; s < kASteps; ++s) {
-    const int r = sm.routes[a_r0 + s * kARowsStep];
-    A_ptr[s] = (r >= 0) ? (A + static_cast<int64_t>(IS_W1 ? (r / top_k) : r) * K + a_c) : nullptr;
+    const int local_r = a_r0 + s * kARowsStep;
+    const int r = sm.routes[local_r];
+    A_ptr[s] = (r >= 0)
+        ? (A + static_cast<int64_t>(IS_W1 ? (r / top_k) : (tile_idx * BM + local_r)) * K + a_c)
+        : nullptr;
   }
 
   float acc[kMB][2][8];
@@ -1578,11 +1581,13 @@ __global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS) hmma_mxfp4_moe_v5_kerne
   const int col_n = n_col_base + wn * 64;
 #pragma unroll
   for (int mb = 0; mb < kMB; ++mb) {
-    const int r0 = sm.routes[warp_m + mb * 8 + lr0];
-    const int r1 = sm.routes[warp_m + mb * 8 + lr1];
+    const int lr0_tile = warp_m + mb * 8 + lr0;
+    const int lr1_tile = warp_m + mb * 8 + lr1;
+    const int r0 = sm.routes[lr0_tile];
+    const int r1 = sm.routes[lr1_tile];
     if constexpr (IS_W1) {
       if (r0 >= 0) {
-        __half* dst = C_out + static_cast<int64_t>(r0) * N + col_n;
+        __half* dst = C_out + static_cast<int64_t>(tile_idx * BM + lr0_tile) * N + col_n;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
           const int c = nt * 32 + base_col;
@@ -1595,7 +1600,7 @@ __global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS) hmma_mxfp4_moe_v5_kerne
         }
       }
       if (r1 >= 0) {
-        __half* dst = C_out + static_cast<int64_t>(r1) * N + col_n;
+        __half* dst = C_out + static_cast<int64_t>(tile_idx * BM + lr1_tile) * N + col_n;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
           const int c = nt * 32 + base_col;
@@ -2131,9 +2136,6 @@ torch::Tensor mxfp4_moe_forward_mode(
   const int num_routes = M * top_k;
   const float cs = static_cast<float>(clamp_scale);
   const float inv_cs = 1.0f / cs;
-  auto inter = torch::empty({num_routes, I}, x.options());
-  auto w2_routes = torch::empty({num_routes, H}, x.options());
-
   // mode 0 = unsorted decode_coalesced; mode 1 = grouped_smem<4>;
   // mode 2 = hmma<16>; mode 3 = hmma_v2<32> (256 thr); mode 4 = hmma_v2<64> (256 thr)
   int mode = force_mode;
@@ -2144,8 +2146,10 @@ torch::Tensor mxfp4_moe_forward_mode(
     else if (M <= 3072) mode = 4;
     else mode = 5;
   }
+  auto w2_routes = torch::empty({num_routes, H}, x.options());
 
   if (mode == 0) {
+    auto inter = torch::empty({num_routes, I}, x.options());
     dim3 g1(I / 64, num_routes);
     decode_coalesced_mxfp4_kernel<8, true><<<g1, 256, 0, stream>>>(
         reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
@@ -2163,6 +2167,7 @@ torch::Tensor mxfp4_moe_forward_mode(
         reinterpret_cast<__half*>(w2_routes.data_ptr<at::Half>()),
         H, I, top_k, cs, inv_cs);
   } else if (mode == 1) {
+    auto inter = torch::empty({num_routes, I}, x.options());
     constexpr int BM = 4;
     const int max_tiles = std::min(num_routes, E + num_routes / BM);
     auto sorted_routes = torch::empty({max_tiles * BM}, topk_ids.options());
@@ -2192,6 +2197,7 @@ torch::Tensor mxfp4_moe_forward_mode(
     const int n_blks_1 = (I + 127) / 128;
     const int n_blks_2 = (H + 127) / 128;
     if (mode == 2) {
+      auto inter = torch::empty({num_routes, I}, x.options());
       constexpr int BM = 16;
       const int max_tiles = std::min(num_routes, E + num_routes / BM);
       auto sorted_routes = torch::empty({max_tiles * BM}, topk_ids.options());
@@ -2218,6 +2224,7 @@ torch::Tensor mxfp4_moe_forward_mode(
           reinterpret_cast<__half*>(w2_routes.data_ptr<at::Half>()),
           H, I, top_k, cs, inv_cs);
     } else if (mode == 3) {
+      auto inter = torch::empty({num_routes, I}, x.options());
       constexpr int BM = 32;
       const int max_tiles = std::min(num_routes, E + num_routes / BM);
       auto sorted_routes = torch::empty({max_tiles * BM}, topk_ids.options());
@@ -2255,10 +2262,12 @@ torch::Tensor mxfp4_moe_forward_mode(
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
           cudaFuncSetAttribute(hmma_mxfp4_moe_v5_kernel<64, 4, false, 3>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+
           v5_64_carveout[dev_id] = true;
         }
       }
       const int max_tiles = std::min(num_routes, E + num_routes / BM);
+      auto inter = torch::empty({static_cast<int64_t>(max_tiles) * BM, I}, x.options());
       auto sorted_routes = torch::empty({max_tiles * BM}, topk_ids.options());
       auto tile_experts = torch::empty({max_tiles}, topk_ids.options());
       auto total_tiles = torch::empty({1}, topk_ids.options());
@@ -2343,13 +2352,15 @@ torch::Tensor mxfp4_moe_forward_mode(
           sorted_128.data_ptr<int32_t>(), sorted_64.data_ptr<int32_t>(),
           num_routes, E);
 
+      auto inter_128 = torch::empty({static_cast<int64_t>(max_t128) * 128, I}, x.options());
+      auto inter_64 = torch::empty({static_cast<int64_t>(max_t64) * 64, I}, x.options());
       hmma_mxfp4_moe_v5_kernel<128, 8, true, 2><<<dim3(n_blks_1, max_t128), 256, 0, stream>>>(
           reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
           reinterpret_cast<const uint32_t*>(w1_q.data_ptr<int32_t>()),
           w1_s.data_ptr<uint8_t>(),
           sorted_128.data_ptr<int32_t>(), exp_128.data_ptr<int32_t>(),
           total_128.data_ptr<int32_t>(), nullptr,
-          reinterpret_cast<__half*>(inter.data_ptr<at::Half>()),
+          reinterpret_cast<__half*>(inter_128.data_ptr<at::Half>()),
           I, H, top_k, cs, inv_cs);
       hmma_mxfp4_moe_v5_kernel<64, 4, true, 3><<<dim3(n_blks_1, max_t64), 128, 0, stream>>>(
           reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
@@ -2357,10 +2368,10 @@ torch::Tensor mxfp4_moe_forward_mode(
           w1_s.data_ptr<uint8_t>(),
           sorted_64.data_ptr<int32_t>(), exp_64.data_ptr<int32_t>(),
           total_64.data_ptr<int32_t>(), nullptr,
-          reinterpret_cast<__half*>(inter.data_ptr<at::Half>()),
+          reinterpret_cast<__half*>(inter_64.data_ptr<at::Half>()),
           I, H, top_k, cs, inv_cs);
       hmma_mxfp4_moe_v5_kernel<128, 8, false, 2><<<dim3(n_blks_2, max_t128), 256, 0, stream>>>(
-          reinterpret_cast<const __half*>(inter.data_ptr<at::Half>()),
+          reinterpret_cast<const __half*>(inter_128.data_ptr<at::Half>()),
           reinterpret_cast<const uint32_t*>(w2_q.data_ptr<int32_t>()),
           w2_s.data_ptr<uint8_t>(),
           sorted_128.data_ptr<int32_t>(), exp_128.data_ptr<int32_t>(),
@@ -2368,7 +2379,7 @@ torch::Tensor mxfp4_moe_forward_mode(
           reinterpret_cast<__half*>(w2_routes.data_ptr<at::Half>()),
           H, I, top_k, cs, inv_cs);
       hmma_mxfp4_moe_v5_kernel<64, 4, false, 3><<<dim3(n_blks_2, max_t64), 128, 0, stream>>>(
-          reinterpret_cast<const __half*>(inter.data_ptr<at::Half>()),
+          reinterpret_cast<const __half*>(inter_64.data_ptr<at::Half>()),
           reinterpret_cast<const uint32_t*>(w2_q.data_ptr<int32_t>()),
           w2_s.data_ptr<uint8_t>(),
           sorted_64.data_ptr<int32_t>(), exp_64.data_ptr<int32_t>(),

@@ -41,6 +41,7 @@ from sglang.jit_kernel.sm70_nemochonk_ops import (
     indexer_short_topk,
     rmsnorm_gated_mamba2_f16,
     indexer_logits_4h128_hmma,
+    indexer_topk2048_4h128_hmma_bmax16,
     indexer_relu_weighted_sum_4h,
     small_n_linear_f16,
     wide_residual_write_read_rmsnorm,
@@ -403,7 +404,9 @@ class MistralLatentMoE(nn.Module):
             reduce_results=False,
         )
 
-    def forward_routed_partial(self, shortcut_normed: torch.Tensor) -> torch.Tensor:
+    def forward_routed_partial(
+        self, shortcut_normed: torch.Tensor, sp4_m_total: int = 0
+    ) -> torch.Tensor:
         m = shortcut_normed.shape[0]
         if (
             shortcut_normed.is_cuda
@@ -440,6 +443,28 @@ class MistralLatentMoE(nn.Module):
                 self.experts.bias_on_logits,
             )
         routed_in, _ = self.routed_expert_down_proj(shortcut_normed)
+        if sp4_m_total > 0:
+            # SP4: gather sharded [M_shard, 768] + packed [M_shard, 40] (ids+weights) over NV2!
+            m_pad = m * 4
+            routed_in_s = routed_in.contiguous()
+            routed_in_pad = torch.empty(
+                (m_pad, routed_in_s.shape[1]),
+                dtype=routed_in_s.dtype,
+                device=routed_in_s.device,
+            )
+            _nv2_p2p.all_gather_f16(routed_in_pad, routed_in_s)
+            routed_in = routed_in_pad[:sp4_m_total]
+
+            tk_s = torch.cat(
+                [topk_ids.view(torch.float16), topk_weights.view(torch.float16)], dim=1
+            ).contiguous()
+            tk_pad = torch.empty(
+                (m_pad, tk_s.shape[1]), dtype=torch.float16, device=tk_s.device
+            )
+            _nv2_p2p.all_gather_f16(tk_pad, tk_s)
+            topk_ids = tk_pad[:sp4_m_total, :20].contiguous().view(torch.int32)
+            topk_weights = tk_pad[:sp4_m_total, 20:].contiguous().view(torch.float32)
+
         routed_local = mxfp4_moe_forward(
             routed_in,
             self.experts.w1_q,
@@ -455,6 +480,16 @@ class MistralLatentMoE(nn.Module):
             routed_local, start, self.local_latent_size
         ):
             routed_shard = _nv2_p2p.push_ar_rmsnorm_slice_f16(
+                routed_local,
+                self.routed_expert_norm.weight,
+                start,
+                self.local_latent_size,
+                self.routed_expert_norm.variance_epsilon,
+            )
+        elif self.tp_size == 4 and _nv2_p2p.can_2shot_rmsnorm_slice(
+            routed_local, start, self.local_latent_size
+        ):
+            routed_shard = _nv2_p2p.ar_2shot_rmsnorm_slice_f16(
                 routed_local,
                 self.routed_expert_norm.weight,
                 start,
@@ -481,8 +516,11 @@ class MistralLatentMoE(nn.Module):
         self,
         ffn_normed: torch.Tensor,
         shortcut_normed: torch.Tensor,
+        sp4_m_total: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        routed_partial = self.forward_routed_partial(shortcut_normed)
+        routed_partial = self.forward_routed_partial(
+            shortcut_normed, sp4_m_total=sp4_m_total
+        )
         shared_partial = self.shared_experts(ffn_normed)
         return shared_partial, routed_partial
 
@@ -498,7 +536,6 @@ class MistralLatentMoE(nn.Module):
         if self.tp_size > 1:
             combined = tensor_model_parallel_all_reduce(combined)
         return combined
-
 
 class MistralGDPAttention(nn.Module):
     """Mistral 5 Gated Delta Product (GDP) linear-attention mixer (num_householder=3)."""
@@ -767,6 +804,21 @@ class MistralLarge5Indexer(nn.Module):
                 self.layer_id, out_cache_loc[:num_valid], k_normed.unsqueeze(1)
             )
 
+        is_paged = (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        )
+        # When SM70 dense FA prefill handles the chunk, K is already committed
+        # above; scoring and top-k selection are completely unused.
+        if not is_paged and select_row_indices is None:
+            from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+                use_sm70_qsa_dense_prefill,
+            )
+
+            if use_sm70_qsa_dense_prefill(forward_batch, hidden_states.device):
+                return hidden_states.new_empty((num_tokens, 0), dtype=torch.int32)
+
         if select_row_indices is not None:
             q_src = hidden_states.index_select(0, select_row_indices)
             w = w.index_select(0, select_row_indices).contiguous()
@@ -775,6 +827,82 @@ class MistralLarge5Indexer(nn.Module):
             q_src = hidden_states
             w = w.contiguous()
             positions_sel = positions
+
+        # Fast-exit short prefills (max_len <= topk) before q_input_norm & wq_b
+        if not is_paged:
+            seq_lens_pre = indexer_metadata.sequence_lengths.to(torch.int32)
+            max_len_pre = int(
+                indexer_metadata.host_value(
+                    "ml5_prefill_max_seq_len",
+                    lambda: int(seq_lens_pre.max().item()) if seq_lens_pre.numel() > 0 else 0,
+                )
+            )
+            if max_len_pre <= self.topk:
+                rows_pre = q_src.shape[0]
+                table_pre = indexer_metadata.token_slot_table
+                row_ends_pre = (positions_sel[:rows_pre].to(torch.int32) + 1).clamp(
+                    min=0, max=table_pre.shape[1]
+                )
+                return indexer_short_topk(row_ends_pre, self.topk)
+
+            # Replicated indexer on TP>1: shard rows across TP ranks (4x faster
+            # q_input_norm, wq_b, HMMA logits, and top-k!) then all-gather int32 indices.
+            tp_size = get_tensor_model_parallel_world_size()
+            rows_total = q_src.shape[0]
+            if tp_size > 1 and rows_total >= 256 and q_src.is_cuda:
+                tp_rank = get_tensor_model_parallel_rank()
+                per_rank = (rows_total + tp_size - 1) // tp_size
+                lo = min(rows_total, tp_rank * per_rank)
+                hi = min(rows_total, lo + per_rank)
+                local_sel = torch.full(
+                    (per_rank, self.topk), -1, dtype=torch.int32, device=q_src.device
+                )
+                if hi > lo:
+                    q_in_sub = self.q_input_norm(q_src[lo:hi])
+                    q_sub, _ = self.wq_b(q_in_sub)
+                    q_sub = q_sub.view(hi - lo, self.n_heads, self.head_dim)
+                    row_seq_ids_all = indexer_metadata.token_to_batch_idx.long()
+                    if select_row_indices is not None:
+                        row_seq_ids_all = row_seq_ids_all.index_select(0, select_row_indices)
+                    local_sel[: hi - lo] = self._select_prefill(
+                        q_sub,
+                        w[lo:hi].contiguous(),
+                        k_cache,
+                        positions_sel[lo:hi],
+                        indexer_metadata,
+                        row_seq_ids_override=row_seq_ids_all[lo:hi],
+                    )
+                _used_nv2 = False
+                if tp_size == 4 and _nv2_p2p.is_initialized():
+                    _local_f16 = local_sel.view(torch.float16)
+                    _gath_f16 = torch.empty(
+                        (per_rank * tp_size, self.topk * 2),
+                        dtype=torch.float16,
+                        device=local_sel.device,
+                    )
+                    if _nv2_p2p.can_all_gather(_gath_f16, _local_f16):
+                        _nv2_p2p.all_gather_f16(_gath_f16, _local_f16)
+                        gathered = _gath_f16.view(torch.int32)[:rows_total].contiguous()
+                        _used_nv2 = True
+                if not _used_nv2:
+                    from sglang.srt.distributed import tensor_model_parallel_all_gather
+
+                    gathered = tensor_model_parallel_all_gather(local_sel, dim=0)[
+                        :rows_total
+                    ].contiguous()
+                if (
+                    os.environ.get("SGLANG_SM70_LOG_TOPK_OVERLAP") == "1"
+                    and tp_rank == 0
+                    and rows_total >= 512
+                ):
+                    _u4 = [int(gathered[k : k + 4].reshape(-1).unique().numel()) for k in range(0, min(rows_total, 256), 4)]
+                    _u8 = [int(gathered[k : k + 8].reshape(-1).unique().numel()) for k in range(0, min(rows_total, 256), 8)]
+                    logger.info(
+                        "[TOPK_OVERLAP] L%d rows=%d max_len=%d mean_U4=%.1f mean_U8=%.1f",
+                        self.layer_id, rows_total, max_len_pre,
+                        sum(_u4) / max(len(_u4), 1), sum(_u8) / max(len(_u8), 1),
+                    )
+                return gathered
 
         q_in = self.q_input_norm(q_src)
         if (
@@ -788,11 +916,6 @@ class MistralLarge5Indexer(nn.Module):
             q, _ = self.wq_b(q_in)
         q = q.view(q_src.shape[0], self.n_heads, self.head_dim)
 
-        is_paged = (
-            forward_batch.forward_mode.is_decode()
-            or forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
-        )
         if is_paged:
             return self._select_paged(
                 q,
@@ -899,12 +1022,16 @@ class MistralLarge5Indexer(nn.Module):
         positions: torch.Tensor,
         indexer_metadata,
         select_row_indices: Optional[torch.Tensor] = None,
+        row_seq_ids_override: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         seq_lens = indexer_metadata.sequence_lengths.to(torch.int32)
         table = indexer_metadata.token_slot_table
-        row_seq_ids = indexer_metadata.token_to_batch_idx.long()
-        if select_row_indices is not None:
-            row_seq_ids = row_seq_ids.index_select(0, select_row_indices)
+        if row_seq_ids_override is not None:
+            row_seq_ids = row_seq_ids_override
+        else:
+            row_seq_ids = indexer_metadata.token_to_batch_idx.long()
+            if select_row_indices is not None:
+                row_seq_ids = row_seq_ids.index_select(0, select_row_indices)
         rows = q.shape[0]
         row_ends_all = (positions[:rows].to(torch.int32) + 1).clamp(min=0, max=table.shape[1])
 
@@ -951,8 +1078,16 @@ class MistralLarge5Indexer(nn.Module):
                 and self.n_heads == 4
                 and self.head_dim == 128
             )
-            if use_fused_hmma:
-                # 64-aligned row chunking with 128M FP32 logits cap (~512 MB; 2x fewer launches at 120K-240K!)
+            if use_fused_hmma and self.topk == 2048 and os.environ.get("SGLANG_SM70_IDX_BMAX16", "1") != "0":
+                if single_seq:
+                    w_scaled = (w.float() * self.weights_scale).contiguous()
+                    sel = indexer_topk2048_4h128_hmma_bmax16(q, k_seq, w_scaled, r_ends)
+                    return sel
+                q_sel = q.index_select(0, row_indices).contiguous()
+                w_sel = (w.index_select(0, row_indices).float() * self.weights_scale).contiguous()
+                sel = indexer_topk2048_4h128_hmma_bmax16(q_sel, k_seq, w_sel, r_ends)
+                output.index_copy_(0, row_indices, sel)
+            elif use_fused_hmma:
                 raw_chunk = (128 * 1024 * 1024) // max(slen, 1)
                 chunk_rows_max = max(64, (raw_chunk // 64) * 64)
                 w_all_scaled = (w.float() * self.weights_scale).contiguous() if single_seq else None
@@ -1170,28 +1305,73 @@ class MistralLarge5DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         normed_mixer: torch.Tensor,
         normed_shortcut: Optional[torch.Tensor],
-        next_read_spec: Tuple[Any, ...],
+        next_read_spec: Tuple[
+            torch.Tensor,
+            torch.Tensor,
+            float,
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            float,
+        ],
+        sp4_m_total: int = 0,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        use_nv2_sp4 = sp4_m_total > 0
         use_nv2_wide = (
-            self.tp_size == 4
+            (not use_nv2_sp4)
+            and self.tp_size == 4
             and _nv2_p2p.can_push_ar_wide(normed_mixer, residual_streams)
         )
+        skip_ar = use_nv2_sp4 or use_nv2_wide
 
         # 1. Mixer (GDP or DSA)
         if isinstance(self.self_attn, MistralGDPAttention):
             mixer_out = self.self_attn(
-                normed_mixer, forward_batch, reduce_out=not use_nv2_wide
+                normed_mixer, forward_batch, reduce_out=not skip_ar
             )
         else:
             mixer_out = self.self_attn(
-                normed_mixer, positions, forward_batch, reduce_out=not use_nv2_wide
+                normed_mixer, positions, forward_batch, reduce_out=not skip_ar
             )
 
         # 2. Optional FFN / Shortcut LatentMoE
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
             assert self.post_attention_layernorm is not None
-            # Fused [NV2 Push-AR +] mixer write -> FFN read + RMSNorm!
+            if use_nv2_sp4:
+                ffn_normed, _ = _nv2_p2p.sp4_wide_write_read_rmsnorm_f16(
+                    mixer_out,
+                    residual_streams,
+                    self.attention_wide_residual.write_logit,
+                    self.attention_wide_residual.retention_logit,
+                    self.ffn_wide_residual.read_logit,
+                    self.post_attention_layernorm.weight,
+                    self.rms_norm_eps,
+                    self.attention_wide_residual.max_forget,
+                )
+                if isinstance(self.mlp, MistralLatentMoE):
+                    assert normed_shortcut is not None
+                    p1, p2 = self.mlp.forward_partials(
+                        ffn_normed, normed_shortcut, sp4_m_total=sp4_m_total
+                    )
+                else:
+                    p1 = self.mlp(ffn_normed, reduce_out=False)
+                    p2 = None
+                next_m, next_s = _nv2_p2p.sp4_wide_write_read_rmsnorm_f16(
+                    p1,
+                    residual_streams,
+                    self.ffn_wide_residual.write_logit,
+                    self.ffn_wide_residual.retention_logit,
+                    next_read_spec[0],
+                    next_read_spec[1],
+                    next_read_spec[2],
+                    self.ffn_wide_residual.max_forget,
+                    partial2=p2,
+                    read_logit2=next_read_spec[3],
+                    norm_w2=next_read_spec[4],
+                    eps2=next_read_spec[5],
+                )
+                return next_m, (next_s if next_read_spec[3] is not None else None)
+
             if use_nv2_wide:
                 ffn_normed, _ = _nv2_p2p.push_ar_wide_write_read_rmsnorm_f16(
                     mixer_out,
@@ -1203,19 +1383,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                     self.rms_norm_eps,
                     self.attention_wide_residual.max_forget,
                 )
-            else:
-                ffn_normed, _ = wide_residual_write_read_rmsnorm(
-                    residual_streams,
-                    self.ffn_wide_residual.read_logit,
-                    self.post_attention_layernorm.weight,
-                    self.rms_norm_eps,
-                    update=mixer_out,
-                    write_logit=self.attention_wide_residual.write_logit,
-                    retention_logit=self.attention_wide_residual.retention_logit,
-                    max_forget=self.attention_wide_residual.max_forget,
-                )
-
-            if use_nv2_wide:
                 if isinstance(self.mlp, MistralLatentMoE):
                     assert normed_shortcut is not None
                     p1, p2 = self.mlp.forward_partials(ffn_normed, normed_shortcut)
@@ -1238,12 +1405,21 @@ class MistralLarge5DecoderLayer(nn.Module):
                 )
                 return next_m, next_s
 
+            ffn_normed, _ = wide_residual_write_read_rmsnorm(
+                residual_streams,
+                self.ffn_wide_residual.read_logit,
+                self.post_attention_layernorm.weight,
+                self.rms_norm_eps,
+                update=mixer_out,
+                write_logit=self.attention_wide_residual.write_logit,
+                retention_logit=self.attention_wide_residual.retention_logit,
+                max_forget=self.attention_wide_residual.max_forget,
+            )
             if isinstance(self.mlp, MistralLatentMoE):
                 assert normed_shortcut is not None
                 ffn_out = self.mlp(ffn_normed, normed_shortcut)
             else:
                 ffn_out = self.mlp(ffn_normed)
-            # Fused FFN write -> next block read(s) + RMSNorm!
             next_m, next_s = wide_residual_write_read_rmsnorm(
                 residual_streams,
                 next_read_spec[0],
@@ -1259,7 +1435,23 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             return next_m, (next_s if next_read_spec[3] is not None else None)
 
-        # Mixer-only block: fused [NV2 Push-AR +] mixer write -> next block read(s) + RMSNorm!
+        # Mixer-only block
+        if use_nv2_sp4:
+            next_m, next_s = _nv2_p2p.sp4_wide_write_read_rmsnorm_f16(
+                mixer_out,
+                residual_streams,
+                self.attention_wide_residual.write_logit,
+                self.attention_wide_residual.retention_logit,
+                next_read_spec[0],
+                next_read_spec[1],
+                next_read_spec[2],
+                self.attention_wide_residual.max_forget,
+                read_logit2=next_read_spec[3],
+                norm_w2=next_read_spec[4],
+                eps2=next_read_spec[5],
+            )
+            return next_m, (next_s if next_read_spec[3] is not None else None)
+
         if use_nv2_wide:
             next_m, next_s = _nv2_p2p.push_ar_wide_write_read_rmsnorm_f16(
                 mixer_out,
@@ -1290,7 +1482,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             eps2=next_read_spec[5],
         )
         return next_m, (next_s if next_read_spec[3] is not None else None)
-
 
 class MistralLarge5Model(nn.Module):
     def __init__(
@@ -1356,21 +1547,70 @@ class MistralLarge5Model(nn.Module):
         )
         if self.residual_in_fp32:
             hidden_states = hidden_states.float()
-        residual_streams = hidden_states.repeat(1, self.num_residual_streams).contiguous()
 
-        # Initial read for layer 0
-        r0 = self._read_specs[0]
-        normed_mixer, normed_shortcut = wide_residual_write_read_rmsnorm(
-            residual_streams,
-            r0[0],
-            r0[1],
-            r0[2],
-            read_logit2=r0[3],
-            norm_w2=r0[4],
-            eps2=r0[5],
+        m_total = int(hidden_states.shape[0])
+        use_nv2_sp4 = (
+            os.environ.get("SGLANG_SM70_NV2_SP4", "1") != "0"
+            and not self.residual_in_fp32
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.float16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 3072
+            and m_total > 512
+            and get_tensor_model_parallel_world_size() == 4
+            and _nv2_p2p.is_initialized()
+            and ((m_total + 3) // 4) * 4 * 3072 * 2 <= _nv2_p2p.MAX_PULL_BYTES
         )
-        if r0[3] is None:
-            normed_shortcut = None
+
+        r0 = self._read_specs[0]
+        if use_nv2_sp4:
+            m_shard = (m_total + 3) // 4
+            tp_rank = get_tensor_model_parallel_rank()
+            lo = tp_rank * m_shard
+            hi = min(m_total, lo + m_shard)
+            if hi - lo == m_shard:
+                hs_local = hidden_states[lo:hi]
+            else:
+                hs_local = torch.zeros(
+                    (m_shard, 3072), dtype=torch.float16, device=hidden_states.device
+                )
+                if hi > lo:
+                    hs_local[: hi - lo].copy_(hidden_states[lo:hi])
+            residual_streams = hs_local.repeat(
+                1, self.num_residual_streams
+            ).contiguous()
+            nm_shard, ns_shard = wide_residual_write_read_rmsnorm(
+                residual_streams,
+                r0[0],
+                r0[1],
+                r0[2],
+                read_logit2=r0[3],
+                norm_w2=r0[4],
+                eps2=r0[5],
+            )
+            nm_pad = torch.empty(
+                (m_shard * 4, 3072), dtype=torch.float16, device=hidden_states.device
+            )
+            _nv2_p2p.all_gather_f16(nm_pad, nm_shard)
+            normed_mixer = nm_pad[:m_total]
+            normed_shortcut = ns_shard if r0[3] is not None else None
+            sp4_arg = m_total
+        else:
+            residual_streams = hidden_states.repeat(
+                1, self.num_residual_streams
+            ).contiguous()
+            normed_mixer, normed_shortcut = wide_residual_write_read_rmsnorm(
+                residual_streams,
+                r0[0],
+                r0[1],
+                r0[2],
+                read_logit2=r0[3],
+                norm_w2=r0[4],
+                eps2=r0[5],
+            )
+            if r0[3] is None:
+                normed_shortcut = None
+            sp4_arg = 0
 
         for i, layer in enumerate(self.layers):
             normed_mixer, normed_shortcut = layer(
@@ -1380,9 +1620,9 @@ class MistralLarge5Model(nn.Module):
                 normed_mixer=normed_mixer,
                 normed_shortcut=normed_shortcut,
                 next_read_spec=self._read_specs[i + 1],
+                sp4_m_total=sp4_arg,
             )
         return normed_mixer
-
 
 def _map_subname(rest: str) -> str:
     m = _CONNECTION_LOGIT_RE.match(rest)
