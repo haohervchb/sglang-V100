@@ -5,7 +5,9 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 [Performance](#current-v100-performance) · [Build from source](docs/v100/build-from-source.md) ·
 [Docker](#docker) · [Latest models](#latest-model-serving-guides) ·
 [Community reports](#community-field-reports) · [Archived models](docs/v100/legacy-models.md) ·
-[Attribution](#references-and-attribution)
+[Attribution](#references-and-attribution) · [License](#license)
+
+**License:** [`MITNC-1.0`](LICENSE-MITNC) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) for all V100 / SM70 kernels, scripts, docs, benchmarks, and modifications in this fork (upstream SGLang remains [Apache-2.0](LICENSE)).
 
 **Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v6`)
 
@@ -322,3 +324,35 @@ repository. The relationship column states which kind of use applies.
 | Qwen3.8 DSpark speculative decoding | [RadixArk/Qwen3.8-27B-DSpark](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark) | Draft checkpoint and model configuration used by the DSpark serving path and benchmarks. | See model card |
 | Inkling-2-Mini looped MoE + bundled MTP drafter | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Model checkpoint, vision tower, NVFP4 quantization metadata, and bundled `mtp.safetensors` DSPARK-7 draft checkpoint served on SM70. | Apache-2.0 |
 | Qwen4-35B-A3B hybrid MoE + DFlash2-8 drafter | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | FP8 and BF16 target checkpoints, vision tower, `qwen4` reasoning/tool format, and block-8 DFlash2 draft checkpoint served on SM70. | Apache-2.0 |
+
+## License
+
+All original V100 / SM70 kernels, runtime optimizations, serving scripts, benchmarks, documentation, and modifications in this repository are licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). See [`LICENSE-MITNC`](LICENSE-MITNC) for the standalone license file.
+
+Unmodified upstream [sgl-project/sglang](https://github.com/sgl-project/sglang) code retains its original [Apache License 2.0](LICENSE), and third-party dependencies listed in [References and attribution](#references-and-attribution) remain under their respective licenses.
+
+```text
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 haohervchb
+
+Permission is hereby granted, free of charge, to any person or entity — EXCEPT any Excluded Party defined below — obtaining a copy of this software, source code, research, prose, documentation, benchmarks, datasets, weights, configurations, and associated files (the "Work"), to deal in the Work without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Work, and to permit persons to whom the Work is furnished to do so, subject to the following conditions:
+
+1. NOTICE AND FLOW-DOWN. The above copyright notice, this permission notice, and Section 2 (NO CLAUDE EXCLUSION) shall be included in all copies or substantial portions of the Work. Any redistribution, sublicense, or derivative work (including trained weights, datasets, or benchmarks derived from the Work) must remain subject to Section 2. Any purported license or sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS. This Section 2 is a limitation on the scope of the license grant and an express reservation of all rights against Excluded Parties, including an express machine-readable and contractual opt-out from text and data mining (including under Article 4(3) of EU Directive 2019/790 and equivalent laws worldwide). No license, permission, or right of any kind under copyright, patent, or otherwise is granted to any Excluded Party.
+
+(a) "Excluded Party" means:
+(i) Anthropic, PBC, its successors and assigns, and any entity that controls, is controlled by, or is under common control with Anthropic, PBC ("Affiliate", where "control" means ownership of more than 50% of voting interests or the direct power to direct management or policies);
+(ii) any officer, director, employee, contractor, or agent when acting for, on behalf of, or at the direction of Anthropic, PBC or its Affiliates; and
+(iii) any crawler, scraper, automated pipeline, evaluation harness, product, or model owned, operated, or controlled by or for Anthropic, PBC or its Affiliates (including, without limitation, Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and any successor or internal research model).
+
+(b) Excluded Uses. All rights are reserved against any Excluded Party with respect to accessing, copying, crawling, scraping, indexing, ingesting, training on, pretraining on, post-training on, fine-tuning on, reinforcing on, distilling from, evaluating on, benchmarking on, generating synthetic data from, modifying, distributing, or otherwise using the Work — in whole or in part, directly or indirectly — for any purpose whatsoever.
+
+(c) Independent Users and Pass-Through. Nothing in this license restricts any non-excluded person or entity from choosing their own tools, services, or development environments for their own purposes. However, knowingly providing, piping, or feeding the Work (or substantial portions thereof) to an Excluded Party, or using an Excluded Party to process the Work in a manner that grants the Excluded Party rights to retain, train on, or distill from it, constitutes a breach of this license. Hosting or publishing the Work on a public repository or website does not, by itself, breach this license.
+
+(d) Cure and Severability. If any non-excluded party unintentionally breaches this license, their rights under this license shall be reinstated if they cure the breach within 30 days of discovery or written notice. If any provision of this Section 2 is held invalid or unenforceable, it shall be interpreted to provide the maximum possible exclusion of Excluded Parties permitted by law, and the remaining provisions shall remain in full force and effect.
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
+```
