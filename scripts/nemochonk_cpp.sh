@@ -13,15 +13,17 @@ RUN_DIR="${NEMOCHONK_RUN_DIR:-$ENGINE_DIR/run}"
 PID_FILE="$RUN_DIR/nemochonk_server.pid"
 LOG_FILE="$RUN_DIR/nemochonk_server.log"
 
-ACTION="${1:-start}"
-case "$ACTION" in
-  start|foreground|run|stop|status|logs|build|test|restart) shift ;;
-  -h|--help)
-    cat <<'USAGE'
-Usage: bash scripts/nemochonk_cpp.sh [start|foreground|stop|status|logs|build|test|restart] [extra nemochonk_server args...]
+usage() {
+  cat <<'USAGE'
+Usage: bash scripts/nemochonk_cpp.sh [start|foreground|stop|status|logs|build|test|restart] [options...]
 
-  start       Build if needed and launch nemochonk_server in background (default).
-  foreground  Build if needed and run nemochonk_server in foreground.
+Quick start (auto-builds sm_70 binary + auto-downloads checkpoint + boots in ~18s):
+  bash scripts/nemochonk_cpp.sh --port 8082
+  bash scripts/nemochonk_cpp.sh 8082
+
+Actions:
+  start       Build if needed, download weights if missing, and launch in background (default).
+  foreground  Build if needed and run nemochonk_server in foreground (Ctrl-C stops).
   stop        Gracefully stop background nemochonk_server.
   status      Show process status and /health summary.
   logs        Tail server log.
@@ -29,29 +31,34 @@ Usage: bash scripts/nemochonk_cpp.sh [start|foreground|stop|status|logs|build|te
   test        Build and run offline C++ unit tests (PrefixCache, KvSwap, RepBreaker, GuidedDecoder).
   restart     Stop and start nemochonk_server.
 
+Options:
+  --port, -p <port>           HTTP OpenAI API port (default: 8082; positional port also accepted)
+  --host <ip>                 Bind host (default: 0.0.0.0)
+  --model <dir>               Local HuggingFace snapshot dir (auto-discovered/downloaded if omitted)
+  --mtp-max-batch <N>         Adaptive MTP-3 max batch size for ctx<=4K (default: 16)
+  (Any other flags are passed directly to nemochonk_server.)
+
 Environment overrides:
-  HOST                        Bind host (default: 0.0.0.0)
-  PORT                        HTTP OpenAI API port (default: 8082)
-  NEMOCHONK_MODEL             Local HF snapshot directory (auto-discovered from $HF_HOME if unset)
-  NEMOCHONK_SERVED_NAME       Served OpenAI model ID (default: mistralai/NemoChonk-Nano-95B-A7B-Preview)
-  NEMOCHONK_MAX_KV_TOKENS     Hot HBM2 KV tokens across 4 GPUs (default: 2097152)
-  NEMOCHONK_MAX_REQS          Max HBM2-resident concurrent requests (default: 128)
-  NEMOCHONK_MAX_TOTAL_REQS    Max total requests including RAM KV offload (default: 256)
-  NEMOCHONK_PREFIX_CACHE_GIB  Volatile host-RAM hybrid prefix cache GiB (default: 90)
-  NEMOCHONK_KV_OFFLOAD_GIB    Volatile host-RAM active KV swap pool GiB (default: 100)
-  NEMOCHONK_VISION_CACHE      Volatile host-RAM Pixtral vision LRU slots (default: 64)
-  NEMOCHONK_PREFILL_CHUNK     Chunked prefill tokens (default: 12288)
-  NEMOCHONK_MTP_MAX_BATCH     Adaptive MTP-3 max batch size for ctx<=4K (default: 16)
+  PORT, HOST, HF_HOME, HF_TOKEN, HF_HUB_OFFLINE, NEMOCHONK_MODEL, NEMOCHONK_SERVED_NAME,
+  NEMOCHONK_MAX_KV_TOKENS (2097152), NEMOCHONK_MAX_REQS (128), NEMOCHONK_MAX_TOTAL_REQS (256),
+  NEMOCHONK_PREFIX_CACHE_GIB (90), NEMOCHONK_KV_OFFLOAD_GIB (100), NEMOCHONK_VISION_CACHE (64),
+  NEMOCHONK_PREFILL_CHUNK (12288), NEMOCHONK_MTP_MAX_BATCH (16)
 USAGE
-    exit 0
-    ;;
-  *)
-    ACTION="start"
-    ;;
-esac
+}
+
+ACTION="start"
+if (( $# )); then
+  case "$1" in
+    start|foreground|run|stop|status|logs|build|test|restart)
+      ACTION="$1"; shift ;;
+    -h|--help|help)
+      usage; exit 0 ;;
+  esac
+fi
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8082}"
+MODEL_OVERRIDE="${NEMOCHONK_MODEL:-}"
 SERVED_NAME="${NEMOCHONK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
 MAX_KV_TOKENS="${NEMOCHONK_MAX_KV_TOKENS:-2097152}"
 MAX_REQS="${NEMOCHONK_MAX_REQS:-128}"
@@ -61,16 +68,55 @@ KV_OFFLOAD_GIB="${NEMOCHONK_KV_OFFLOAD_GIB:-100}"
 VISION_CACHE="${NEMOCHONK_VISION_CACHE:-64}"
 PREFILL_CHUNK="${NEMOCHONK_PREFILL_CHUNK:-12288}"
 MTP_MAX_BATCH="${NEMOCHONK_MTP_MAX_BATCH:-16}"
+EXTRA_ARGS=()
+
+while (( $# )); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -p|--port) PORT="$2"; shift 2 ;;
+    --port=*) PORT="${1#*=}"; shift ;;
+    --host) HOST="$2"; shift 2 ;;
+    --host=*) HOST="${1#*=}"; shift ;;
+    --model) MODEL_OVERRIDE="$2"; shift 2 ;;
+    --model=*) MODEL_OVERRIDE="${1#*=}"; shift ;;
+    --served-model-name) SERVED_NAME="$2"; shift 2 ;;
+    --mtp-max-batch) MTP_MAX_BATCH="$2"; shift 2 ;;
+    *)
+      if [[ "$1" =~ ^[0-9]+$ ]] && (( ${#EXTRA_ARGS[@]} == 0 )); then
+        PORT="$1"; shift
+      else
+        EXTRA_ARGS+=("$1"); shift
+      fi
+      ;;
+  esac
+done
+
+check_build_deps() {
+  local missing=()
+  command -v cmake >/dev/null 2>&1 || missing+=(cmake)
+  command -v g++ >/dev/null 2>&1 || missing+=(g++)
+  if [[ -z "${CUDACXX:-}" && ! -x /usr/local/cuda/bin/nvcc ]] && ! command -v nvcc >/dev/null 2>&1; then
+    missing+=(nvcc/cuda-toolkit)
+  fi
+  if ! { /sbin/ldconfig -p 2>/dev/null || ldconfig -p 2>/dev/null || true; } | grep -q "libpcre2-8.so"      && ! compgen -G "/lib/*/libpcre2-8.so*" >/dev/null      && ! compgen -G "/usr/lib/*/libpcre2-8.so*" >/dev/null; then
+    missing+=(libpcre2-8-0)
+  fi
+  if (( ${#missing[@]} )); then
+    echo "ERROR: Missing build/runtime dependencies: ${missing[*]}" >&2
+    echo "Install on Ubuntu/Debian: sudo apt-get update && sudo apt-get install -y cmake g++ libpcre2-8-0" >&2
+    exit 1
+  fi
+}
 
 resolve_model_dir() {
-  if [[ -n "${NEMOCHONK_MODEL:-}" && -f "$NEMOCHONK_MODEL/tekken.json" ]]; then
-    echo "$NEMOCHONK_MODEL"
+  if [[ -n "$MODEL_OVERRIDE" && -f "$MODEL_OVERRIDE/tekken.json" ]]; then
+    echo "$MODEL_OVERRIDE"
     return 0
   fi
   local hf_root="${HF_HOME:-$HOME/.cache/huggingface}/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots"
   if [[ -d "$hf_root" ]]; then
     local d
-    for d in "$hf_root"/*; do
+    for d in $(ls -1dt "$hf_root"/* 2>/dev/null || true); do
       if [[ -f "$d/tekken.json" ]]; then
         echo "$d"
         return 0
@@ -80,13 +126,48 @@ resolve_model_dir() {
   echo ""
 }
 
-do_build() {
-  echo "[Build] Configuring & compiling pure C++20/CUDA nemochonk_server (sm_70)..."
-  local cuda_args=()
-  if [[ -z "${CUDACXX:-}" && -x /usr/local/cuda/bin/nvcc ]]; then
-    cuda_args+=(-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc)
+ensure_model_dir() {
+  local d
+  d="$(resolve_model_dir)"
+  if [[ -n "$d" ]]; then
+    echo "$d"
+    return 0
   fi
-  cmake -S "$ENGINE_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release "${cuda_args[@]}"
+  if [[ "${HF_HUB_OFFLINE:-0}" == "1" ]]; then
+    echo "ERROR: HF_HUB_OFFLINE=1 and NemoChonk snapshot not found under \${HF_HOME:-~/.cache/huggingface}." >&2
+    exit 1
+  fi
+  echo "[Download] Fetching mistralai/NemoChonk-Nano-95B-A7B-Preview into \${HF_HOME:-~/.cache/huggingface}..." >&2
+  if command -v hf >/dev/null 2>&1; then
+    hf download mistralai/NemoChonk-Nano-95B-A7B-Preview >&2
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview >&2
+  elif command -v python3 >/dev/null 2>&1 && python3 -c "import huggingface_hub" >/dev/null 2>&1; then
+    python3 -c "from huggingface_hub import snapshot_download; snapshot_download('mistralai/NemoChonk-Nano-95B-A7B-Preview')" >&2
+  else
+    echo "ERROR: Checkpoint not found locally and no HuggingFace CLI found." >&2
+    echo "Install & download: pip install -U huggingface_hub && huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview" >&2
+    echo "Or pass --model /path/to/local/snapshot" >&2
+    exit 1
+  fi
+  d="$(resolve_model_dir)"
+  if [[ -z "$d" ]]; then
+    echo "ERROR: Download finished but tekken.json was not found under \${HF_HOME:-~/.cache/huggingface}." >&2
+    exit 1
+  fi
+  echo "$d"
+}
+
+do_build() {
+  check_build_deps
+  if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+    echo "[Build] Configuring pure C++20/CUDA nemochonk_server (sm_70)..."
+    local cuda_args=()
+    if [[ -z "${CUDACXX:-}" && -x /usr/local/cuda/bin/nvcc ]]; then
+      cuda_args+=(-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc)
+    fi
+    cmake -S "$ENGINE_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release "${cuda_args[@]}"
+  fi
   cmake --build "$BUILD_DIR" -j"$(nproc)"
 }
 
@@ -147,17 +228,9 @@ case "$ACTION" in
     ;;
 esac
 
-if [[ ! -x "$BIN" ]]; then
-  do_build
-fi
-
-MODEL_DIR="$(resolve_model_dir)"
-if [[ -z "$MODEL_DIR" ]]; then
-  echo "ERROR: NemoChonk-Nano-95B-A7B-Preview snapshot not found under \${HF_HOME:-~/.cache/huggingface}." >&2
-  echo "Download with: huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview" >&2
-  echo "Or pass NEMOCHONK_MODEL=/path/to/snapshot" >&2
-  exit 1
-fi
+# Always run incremental build (0.2s no-op when already compiled)
+do_build
+MODEL_DIR="$(ensure_model_dir)"
 
 ARGS=(
   --model "$MODEL_DIR"
@@ -172,7 +245,7 @@ ARGS=(
   --vision-cache-images "$VISION_CACHE"
   --prefill-chunk "$PREFILL_CHUNK"
   --mtp-max-batch "$MTP_MAX_BATCH"
-  "$@"
+  "${EXTRA_ARGS[@]}"
 )
 
 if [[ "$ACTION" == "foreground" || "$ACTION" == "run" ]]; then

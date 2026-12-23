@@ -50,17 +50,13 @@ All decode and prefill numbers below were measured end-to-end with **cold prompt
 Requires CUDA Toolkit (`nvcc` for `sm_70`), `cmake >= 3.20`, `g++` (C++20), `libpcre2-8`, and `4× V100-32GB`.
 
 ```bash
-# 1. Ensure checkpoint is downloaded into $HF_HOME (or pass NEMOCHONK_MODEL=/path/to/snapshot):
-huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview
+# One-command build + auto-download + launch on http://0.0.0.0:8082/v1 (~25s one-time build, ~18s boot):
+bash scripts/nemochonk_cpp.sh --port 8082
 
-# 2. Build and launch on http://0.0.0.0:8082/v1:
-bash scripts/nemochonk_cpp.sh start
-
-# Check readiness & logs:
+# Check readiness, logs, stop, or run offline C++ unit tests:
 bash scripts/nemochonk_cpp.sh status
 bash scripts/nemochonk_cpp.sh logs
-
-# Run offline C++ unit tests (PrefixCache, KvSwap, RepBreaker, GuidedDecoder, Tekken v15):
+bash scripts/nemochonk_cpp.sh stop
 bash scripts/nemochonk_cpp.sh test
 ```
 
@@ -77,11 +73,11 @@ bash scripts/nemochonk_cpp.sh foreground --port 8082 --mtp-max-batch 16
 For workflows requiring SGLang's Python serving stack (`scripts/nemochonk_95b.sh`):
 
 ```bash
-# Docker background launch (port 8080 by default):
-PORT=8082 bash scripts/nemochonk_95b.sh start
+# One-command Docker background launch (auto-pulls :v6, auto-installs mistral-common>=2.0.0rc1 overlay, auto-downloads weights):
+bash scripts/nemochonk_95b.sh --port 8082
 
 # Host foreground launch in prepared sglang-v100 Python env:
-PORT=8082 bash scripts/nemochonk_95b.sh host
+bash scripts/nemochonk_95b.sh host --port 8082
 ```
 
 ---
