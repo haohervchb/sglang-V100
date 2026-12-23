@@ -11,7 +11,24 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 
 **Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v6`)
 
-### Quick Start — Pull the Docker Image and Play (No Repo Needed)
+### Quick Start
+
+#### 1. NemoChonk-Nano-95B-A7B — 1-Command Standalone C++20/CUDA (No Python, No Docker)
+
+Just CUDA Toolkit + `cmake` + `g++` + `libpcre2-8-0`. Auto-builds `sm_70` (`~25 s` once), auto-downloads weights from HuggingFace if missing, and boots all 4× V100s in **`~18 s`**:
+
+```bash
+git clone https://github.com/haohervchb/sglang-V100.git && cd sglang-V100
+bash scripts/nemochonk_cpp.sh --port 8082
+```
+
+Prefer SGLang's Python/Docker runtime instead? One command auto-pulls `:v6`, auto-installs the one-time `mistral-common>=2.0.0rc1` overlay, and auto-downloads weights:
+
+```bash
+bash scripts/nemochonk_95b.sh --port 8082
+```
+
+#### 2. Qwen4-35B-A3B-FP8 — Pull the Docker Image and Play (No Repo Needed)
 
 Everything is pre-compiled inside the container (all 13 SM70 CUDA/C++ kernels, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-enables Active QSA Host-KV on `4×16` or HiCache on `4×32`/`2×32`, and auto-downloads weights from HuggingFace):
 
@@ -93,6 +110,7 @@ DOCKER_BUILDKIT=1 docker build --network=host \
 ```
 
 No repository checkout is needed — extract the launcher straight from the image and run:
+- **NemoChonk-Nano-95B-A7B (from repo, C++20/CUDA or `:v6` overlay):** [Standalone C++20/CUDA & SGLang Docker](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64)
 - **Qwen4-35B-A3B (recommended):** [Serve Qwen4-35B-A3B from Docker](#serve-qwen4-35b-a3b-from-docker)
 - **Inkling-2-Mini:** [Serve Inkling-2-Mini from Docker](#serve-inkling-2-mini-from-docker)
 - **Qwen3.8 Flash Next:** [Serve Qwen3.8 Flash Next from Docker](#serve-qwen38-flash-next-nvfp4-from-docker)
@@ -114,11 +132,11 @@ launch examples are below. Run one server at a time on the GPUs and activate
 - **Zero-Python launch:**
 
 ```bash
-# Build & start standalone C++20/CUDA server on http://0.0.0.0:8082/v1:
-bash scripts/nemochonk_cpp.sh start
+# Standalone C++20/CUDA (recommended: zero Python, ~25s one-time build, ~18s boot, auto-downloads weights):
+bash scripts/nemochonk_cpp.sh --port 8082
 
-# Or launch via SGLang-V100 Python/Docker:
-PORT=8082 bash scripts/nemochonk_95b.sh start
+# Or SGLang-V100 Python/Docker (auto-pulls :v6, auto-installs mistral-common>=2.0.0rc1 overlay, auto-downloads):
+bash scripts/nemochonk_95b.sh --port 8082
 ```
 
 See the [full NemoChonk-Nano-95B V100 guide](docs/v100/models/nemochonk-nano-95b.md) and [`engines/nemochonk_v100/README.md`](engines/nemochonk_v100/README.md) for complete benchmarks, SM70 kernel architecture, and tuning flags.

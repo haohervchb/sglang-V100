@@ -6,8 +6,13 @@ set -euo pipefail
 nc_script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
 nc_script_dir=$(dirname -- "$nc_script_path")
 nc_repo_dir=$(cd -- "$nc_script_dir/.." && pwd)
-nc_action=${1:-start}
-if (( $# )); then shift; fi
+nc_action=start
+if (( $# )); then
+    case "$1" in
+        start|logs|status|stop|restart|recreate|host|help|-h|--help)
+            nc_action="$1"; shift ;;
+    esac
+fi
 
 nc_image=${NEMOCHONK_IMAGE:-geesegeesegeese/sglang-v100:v6}
 nc_container=${NEMOCHONK_CONTAINER:-nemochonk-95b}
@@ -15,7 +20,7 @@ nc_hf_home=${HF_HOME:-$HOME/.cache/huggingface}
 nc_jit_dir=${NEMOCHONK_JIT_DIR:-$HOME/v100-jit-cache}
 nc_extra_py=${NEMOCHONK_EXTRA_PY:-$HOME/v100-extra-py}
 nc_host=${HOST:-0.0.0.0}
-nc_port=${PORT:-8080}
+nc_port=${PORT:-8082}
 nc_model=${NEMOCHONK_MODEL:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
 nc_served_name=${NEMOCHONK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
 nc_spec=${NEMOCHONK_SPEC:-mtp}
@@ -35,9 +40,29 @@ nc_w8a16=${NEMOCHONK_W8A16_DENSE:-1}
 nc_draft_w8_head=${NEMOCHONK_DRAFT_W8A16_LM_HEAD:-$nc_w8a16}
 nc_nv2=${NEMOCHONK_NV2_P2P:-1}
 nc_fast_pack=${SGLANG_SM70_FAST_PACK:-0}
-nc_offline=${HF_HUB_OFFLINE:-1}
+nc_offline_env=${HF_HUB_OFFLINE:-auto}
 nc_gpus=${CUDA_VISIBLE_DEVICES:-all}
 nc_label=org.sglang.nemochonk.managed
+
+NC_EXTRA_ARGS=()
+while (( $# )); do
+    case "$1" in
+        -p|--port) nc_port="$2"; shift 2 ;;
+        --port=*) nc_port="${1#*=}"; shift ;;
+        --host) nc_host="$2"; shift 2 ;;
+        --host=*) nc_host="${1#*=}"; shift ;;
+        --spec) nc_spec="$2"; shift 2 ;;
+        --spec=*) nc_spec="${1#*=}"; shift ;;
+        --model|--model-path) nc_model="$2"; shift 2 ;;
+        *)
+            if [[ "$1" =~ ^[0-9]+$ ]] && (( ${#NC_EXTRA_ARGS[@]} == 0 )); then
+                nc_port="$1"; shift
+            else
+                NC_EXTRA_ARGS+=("$1"); shift
+            fi
+            ;;
+    esac
+done
 
 usage() {
     cat <<'USAGE'
@@ -52,7 +77,7 @@ Usage: bash scripts/nemochonk_95b.sh [start|logs|status|stop|restart|recreate|ho
   host      Run directly in current Python environment (no Docker).
 
 Environment overrides:
-  PORT                         HTTP port (default: 8080)
+  PORT                         HTTP port (default: 8082; --port / positional port also accepted)
   HOST                         Bind host (default: 0.0.0.0)
   NEMOCHONK_MODEL              HF repo ID or local snapshot path
   NEMOCHONK_SERVED_NAME        OpenAI model name (default: mistralai/NemoChonk-Nano-95B-A7B-Preview)
@@ -163,10 +188,15 @@ case "$nc_action" in
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
         export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
         export SGLANG_SM70_FORCE_FP16=1
-        export HF_HUB_OFFLINE="$nc_offline"
         resolved=$(resolve_model_path "$nc_model" "$nc_hf_home" "$nc_hf_home")
+        if [[ "$nc_offline_env" == "auto" ]]; then
+            [[ -d "$resolved" ]] && nc_offline=1 || nc_offline=0
+        else
+            nc_offline="$nc_offline_env"
+        fi
+        export HF_HUB_OFFLINE="$nc_offline"
         build_sglang_args "$resolved"
-        exec python3 -m sglang.launch_server "${SGLANG_ARGS[@]}" "$@"
+        exec python3 -m sglang.launch_server "${SGLANG_ARGS[@]}" "${NC_EXTRA_ARGS[@]}"
         ;;
     start|logs|status|stop|restart|recreate) ;;
     *) usage >&2; exit 2 ;;
@@ -215,8 +245,24 @@ case "$nc_action" in
             docker start "$nc_container"
             exit 0
         fi
-        mkdir -p "$nc_jit_dir"/{sm70_nv2_p2p,sm70_nemochonk_ops,sm70_mxfp4_moe,sm70_gdn_decode,sm70_longctx_decode,sm70_qsa_host_kv,sm70_w8a16_dense,flashinfer,tvm-ffi,triton,inductor}
+        mkdir -p "$nc_hf_home" "$nc_jit_dir"/{sm70_nv2_p2p,sm70_nemochonk_ops,sm70_mxfp4_moe,sm70_gdn_decode,sm70_longctx_decode,sm70_qsa_host_kv,sm70_w8a16_dense,flashinfer,tvm-ffi,triton,inductor}
+        if ! docker image inspect "$nc_image" >/dev/null 2>&1; then
+            echo "Pulling Docker image $nc_image ..."
+            docker pull "$nc_image"
+        fi
+        # Auto-bootstrap mistral-common>=2.0.0rc1 (Tekken v15) overlay on first run (~2s, --no-deps)
+        if [[ ! -d "$nc_extra_py/mistral_common" ]]; then
+            mkdir -p "$nc_extra_py"
+            echo "Installing one-time mistral-common>=2.0.0rc1 overlay into $nc_extra_py ..."
+            docker run --rm -v "${nc_extra_py}:/opt/extra-py" "$nc_image" \
+                /opt/venv/bin/pip install --no-cache-dir --no-deps --target /opt/extra-py "mistral-common>=2.0.0rc1"
+        fi
         resolved=$(resolve_model_path "$nc_model" "$nc_hf_home" "/root/.cache/huggingface")
+        if [[ "$nc_offline_env" == "auto" ]]; then
+            [[ "$resolved" == /root/.cache/huggingface/* || -d "$resolved" ]] && nc_offline=1 || nc_offline=0
+        else
+            nc_offline="$nc_offline_env"
+        fi
         build_sglang_args "$resolved"
 
         gpu_flag=(--gpus all)
@@ -224,11 +270,10 @@ case "$nc_action" in
             gpu_flag=(--gpus "\"device=${nc_gpus}\"")
         fi
 
-        extra_mounts=()
-        py_path="/opt/sglang/python"
-        if [[ -d "$nc_extra_py" ]]; then
-            extra_mounts+=(-v "${nc_extra_py}:/opt/extra-py")
-            py_path="/opt/extra-py:/opt/sglang/python"
+        extra_mounts=(-v "${nc_extra_py}:/opt/extra-py")
+        py_path="/opt/extra-py:/opt/sglang/python"
+        if [[ -n "${HF_TOKEN:-}" ]]; then
+            extra_mounts+=(-e "HF_TOKEN=${HF_TOKEN}")
         fi
 
         docker run -d \
@@ -279,7 +324,7 @@ case "$nc_action" in
             -e "PYTORCH_ALLOC_CONF=expandable_segments:True" \
             -e "HF_HUB_OFFLINE=${nc_offline}" \
             "$nc_image" \
-            /opt/venv/bin/python -m sglang.launch_server "${SGLANG_ARGS[@]}" "$@"
+            /opt/venv/bin/python -m sglang.launch_server "${SGLANG_ARGS[@]}" "${NC_EXTRA_ARGS[@]}"
 
         echo "Started $nc_container on http://${nc_host}:${nc_port}/v1 (spec=${nc_spec}, ctx=${nc_ctx})."
         echo "Follow logs: bash $nc_script_path logs"
