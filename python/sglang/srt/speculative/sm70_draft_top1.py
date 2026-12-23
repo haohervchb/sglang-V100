@@ -10,12 +10,13 @@ def configure_draft_top1(runner, topk, hot_token_id):
     if os.environ.get("SGLANG_SM70_MTP_LOCAL_TOP1", "0") != "1":
         return False
 
+    from sglang.srt.models.mistral_large5_mtp import MistralLarge5MTP
     from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
 
     args = runner.server_args
     model = runner.model
     if (
-        not isinstance(model, Qwen4ExpForCausalLMMTP)
+        not isinstance(model, (Qwen4ExpForCausalLMMTP, MistralLarge5MTP))
         or topk != 1
         or hot_token_id is not None
         or args.enable_dp_attention

@@ -286,6 +286,7 @@ class QwenDSATokenToKVPool(HybridLinearKVPool):
         qsa_index_kv_heads: int,
         qsa_index_head_dim: int,
         qsa_token_budget: int,
+        index_state_dtype: Optional[torch.dtype] = None,
         enable_memory_saver: bool = False,
         enable_kv_cache_copy: bool = False,
         start_layer: Optional[int] = None,
@@ -316,8 +317,12 @@ class QwenDSATokenToKVPool(HybridLinearKVPool):
             quant_method=quant_method,
             post_capture_active=post_capture_active,
         )
-        # SM70 fork: match the compute dtype (fp16 on V100).
-        self.index_state_dtype = dtype
+        # SM70 fork: keep index keys in compute dtype (fp16) even when KV cache is fp8.
+        self.index_state_dtype = (
+            index_state_dtype
+            if index_state_dtype is not None
+            else (torch.float16 if dtype in (torch.float8_e5m2, torch.float8_e4m3fn) else dtype)
+        )
         if qsa_index_kv_heads != 1:
             raise ValueError(
                 f"tokenwise QSA requires index_kv_heads = 1 (MQA), got "

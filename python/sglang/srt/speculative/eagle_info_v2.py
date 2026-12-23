@@ -323,7 +323,13 @@ class EagleVerifyInputV2Mixin:
 
             if get_global_server_args().enable_mamba_extra_buffer():
                 set_mamba_track_indices_from_reqs(batch)
-                batch.mamba_track_mask = None
+                if self.draft_token_num == 1 and batch.mamba_track_indices is not None:
+                    _m_int = get_global_server_args().mamba_track_interval
+                    batch.mamba_track_mask = (
+                        batch.seq_lens // _m_int != (batch.seq_lens + 1) // _m_int
+                    )
+                else:
+                    batch.mamba_track_mask = None
                 batch.mamba_track_seqlens = None
 
             # TBO's split_spec_info reads these; no-verify-sync leaves both None.

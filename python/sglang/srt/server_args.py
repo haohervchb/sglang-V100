@@ -3887,6 +3887,9 @@ class ServerArgs:
             "mistral-large-3",
             "mistral-small-4",
             "leanstral",
+            "nemochonk",
+            "mistral-5",
+            "mistral5",
         )
         name_matches = any(
             p in str(self.model_path).lower() for p in _MISTRAL_NATIVE_PATTERNS

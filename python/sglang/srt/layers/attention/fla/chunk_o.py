@@ -104,16 +104,16 @@ def chunk_fwd_kernel_o(
         # [BT, BK] @ [BK, BT] -> [BT, BT]
         b_A += tl.dot(b_q, b_k)
 
+    o_i = tl.arange(0, BT)
+    m_A = o_i[:, None] >= o_i[None, :]
     if USE_G:
         g += bos * H + i_h
         p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
         b_g = tl.load(p_g, boundary_check=(0,))
         b_o = b_o * exp(b_g)[:, None]
-        b_A = b_A * safe_exp(b_g[:, None] - b_g[None, :])
-
-    o_i = tl.arange(0, BT)
-    m_A = o_i[:, None] >= o_i[None, :]
-    b_A = tl.where(m_A, b_A, 0)
+        b_A = tl.where(m_A, b_A * exp(tl.minimum(b_g[:, None] - b_g[None, :], 0.0)), 0.0)
+    else:
+        b_A = tl.where(m_A, b_A, 0)
 
     p_v = tl.make_block_ptr(
         v, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)

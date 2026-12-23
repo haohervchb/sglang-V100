@@ -372,6 +372,25 @@ class GDNAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
 
+        if getattr(layer, "num_householder", 1) > 1:
+            from sglang.jit_kernel.sm70_nemochonk_ops import gdp_decode_3hh
+
+            core_attn_out = gdp_decode_3hh(
+                mixed_qkv=mixed_qkv,
+                decay=a,
+                beta=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                scale=layer.head_k_dim**-0.5,
+                lower_bound=getattr(layer, "decay_lower_bound", None),
+            )
+            self._track_mamba_state_decode(
+                forward_batch, conv_states, ssm_states, cache_indices
+            )
+            return core_attn_out
+
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
         if self.kernel_dispatcher.supports_packed_decode:
@@ -460,6 +479,32 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
+            if draft_token_num == 1 and getattr(layer, "num_householder", 1) > 1:
+                mixed_qkv = causal_conv1d_update(
+                    mixed_qkv,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                )
+                from sglang.jit_kernel.sm70_nemochonk_ops import gdp_decode_3hh
+
+                core_attn_out = gdp_decode_3hh(
+                    mixed_qkv=mixed_qkv,
+                    decay=a,
+                    beta=b,
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices[:batch_size],
+                    scale=layer.head_k_dim**-0.5,
+                    lower_bound=getattr(layer, "decay_lower_bound", None),
+                )
+                self._track_mamba_state_decode(
+                    forward_batch, conv_states, ssm_states, cache_indices[:batch_size]
+                )
+                return core_attn_out
             if (
                 retrieve_parent_token is None
                 and retrieve_next_token is None
@@ -680,6 +725,193 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     query_start_loc=query_start_loc,
                     seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
                 ).transpose(0, 1)[:seq_len]
+
+        if getattr(layer, "num_householder", 1) > 1:
+            hh = int(layer.num_householder)
+            if is_target_verify:
+                from sglang.jit_kernel.sm70_nemochonk_ops import gdp_verify_3hh
+
+                core_attn_out = gdp_verify_3hh(
+                    mixed_qkv=mixed_qkv,
+                    decay=a,
+                    beta=b,
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    ssm_states=ssm_states,
+                    inter_ssm=intermediate_state_cache,
+                    cache_indices=cache_indices[:batch_size],
+                    inter_indices=intermediate_state_indices[:batch_size] if intermediate_state_indices is not None else None,
+                    k_steps=draft_token_num,
+                    scale=layer.head_k_dim**-0.5,
+                    lower_bound=getattr(layer, "decay_lower_bound", None),
+                    disable_state_update=True,
+                )
+                return core_attn_out
+
+            # Prefill: expand each token into `hh` consecutive GDN steps:
+            #   only step 0 applies decay `g`, steps 1..hh-1 have g=0;
+            #   only step hh-1 reads out with `q`.
+            import torch.nn.functional as _F
+
+            T = mixed_qkv.shape[0]
+            lb = getattr(layer, "decay_lower_bound", None)
+            _use_sm70_gdp_hmma = (
+                hh == 3
+                and layer.head_k_dim == 128
+                and layer.head_q_dim == 128
+                and layer.head_v_dim == 64
+                and layer.num_q_heads == layer.num_k_heads
+                and layer.num_k_heads == layer.num_v_heads
+                and mixed_qkv.is_cuda
+                and mixed_qkv.dtype == torch.float16
+                and not is_npu()
+                and not is_cpu()
+                and torch.cuda.get_device_capability(mixed_qkv.device) == (7, 0)
+            )
+            if _use_sm70_gdp_hmma:
+                from sglang.jit_kernel.sm70_nemochonk_ops import (
+                    sm70_chunk_delta_h_k128_v64,
+                    sm70_chunk_fwd_o_hh3_k128_v64,
+                    sm70_chunk_kkt_solve_k128,
+                    sm70_gdp_prep_3hh_k128_v64,
+                    sm70_recompute_w_u_k128_v64,
+                )
+
+                # Cache cu_exp / ci / co ONCE per forward_metadata directly from CPU lengths
+                # (eliminates 32x torch.nonzero GPU-CPU stream syncs per prefill chunk!)
+                _cached = getattr(forward_metadata, "_sm70_gdp3hh_meta", None)
+                if _cached is None:
+                    ext_lens_cpu = forward_batch.extend_seq_lens_cpu
+                    if ext_lens_cpu is not None:
+                        cu_list = [0]
+                        ci_list = []
+                        co_list = [0]
+                        for sid, L_raw in enumerate(ext_lens_cpu):
+                            L_exp = int(L_raw) * 3
+                            cu_list.append(cu_list[-1] + L_exp)
+                            n_ch = (L_exp + FLA_CHUNK_SIZE - 1) // FLA_CHUNK_SIZE if L_exp > 0 else 0
+                            for c_id in range(n_ch):
+                                ci_list.append((sid, c_id))
+                            co_list.append(co_list[-1] + n_ch)
+                        dev = mixed_qkv.device
+                        cu_exp = torch.tensor(cu_list, dtype=torch.int64, device=dev)
+                        ci = (
+                            torch.tensor(ci_list, dtype=torch.int64, device=dev)
+                            if ci_list
+                            else torch.empty((0, 2), dtype=torch.int64, device=dev)
+                        )
+                        co = torch.tensor(co_list, dtype=torch.int64, device=dev)
+                        nt_total = len(ci_list)
+                    else:
+                        from sglang.srt.layers.attention.fla.index import (
+                            prepare_chunk_indices,
+                            prepare_chunk_offsets,
+                        )
+
+                        cu_exp = (query_start_loc * 3).to(torch.int64)
+                        ci = prepare_chunk_indices(cu_exp, FLA_CHUNK_SIZE)
+                        co = prepare_chunk_offsets(cu_exp, FLA_CHUNK_SIZE)
+                        nt_total = int(ci.shape[0])
+                    _cached = (cu_exp, ci, co, nt_total)
+                    forward_metadata._sm70_gdp3hh_meta = _cached
+                cu_exp, ci, co, nt_total = _cached
+
+                q_norm, ek_norm, ev, eg_cs, eb = sm70_gdp_prep_3hh_k128_v64(
+                    mixed_qkv,
+                    a,
+                    b,
+                    layer.A_log.float(),
+                    layer.dt_bias.float(),
+                    cu_exp,
+                    ci,
+                    layer.num_v_heads,
+                    lower_bound=float(lb) if lb is not None else None,
+                )
+                A_inv = sm70_chunk_kkt_solve_k128(ek_norm, eg_cs, eb, cu_exp, ci)
+                w_wy, u_wy = sm70_recompute_w_u_k128_v64(
+                    ek_norm, ev, eb, eg_cs, A_inv, cu_exp, ci
+                )
+                h_exp, v_new = sm70_chunk_delta_h_k128_v64(
+                    ek_norm,
+                    w_wy,
+                    u_wy,
+                    eg_cs,
+                    ssm_states,
+                    cache_indices,
+                    cu_exp,
+                    co,
+                    nt_total,
+                )
+                core_attn_out = sm70_chunk_fwd_o_hh3_k128_v64(
+                    q_norm,
+                    ek_norm,
+                    v_new,
+                    h_exp,
+                    eg_cs,
+                    cu_exp,
+                    ci,
+                    layer.head_k_dim**-0.5,
+                )
+                last_recurrent_state = None
+            else:
+                q_raw, k_raw, v_raw = torch.split(
+                    mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+                )
+                q = q_raw.view(T, layer.num_q_heads, layer.head_q_dim)
+                k = k_raw.view(T, layer.num_k_heads, hh, layer.head_k_dim)
+                v = v_raw.view(T, layer.num_v_heads, hh, layer.head_v_dim)
+                g = -layer.A_log.float().exp().unsqueeze(0) * _F.softplus(
+                    a.float() + layer.dt_bias.float().unsqueeze(0)
+                )
+                if lb is not None:
+                    g = g.clamp_min(float(lb))
+                beta = b.float().view(T, layer.num_v_heads, hh).sigmoid()
+
+                eg = g.new_zeros(T, hh, layer.num_v_heads)
+                eg[:, 0] = g
+                ek = k.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
+                ev = v.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
+                eg = eg.flatten(0, 1).unsqueeze(0)
+                eb = beta.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
+                eq = q.new_zeros(T, hh, layer.num_q_heads, layer.head_q_dim)
+                eq[:, -1] = q
+                eq = eq.flatten(0, 1).unsqueeze(0)
+                core_exp, last_recurrent_state, h_exp = self.kernel_dispatcher.extend(
+                    q=eq,
+                    k=ek,
+                    v=ev,
+                    g=eg,
+                    beta=eb,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc * hh,
+                )
+                core_attn_out = core_exp[0].unflatten(0, (T, hh))[:, -1].contiguous()
+            if (is_npu() or is_cpu()) and last_recurrent_state is not None:
+                ssm_states[cache_indices] = last_recurrent_state.to(
+                    ssm_states.dtype, copy=False
+                )
+            if h_exp is not None and forward_metadata.has_mamba_track_mask:
+                # Map expanded chunk boundaries (stride hh per 64-token chunk)
+                # back to token-level 64-token chunk boundaries for MambaRadixCache.
+                h_flat = h_exp.squeeze(0)
+                ext_lens = forward_batch.extend_seq_lens_cpu
+                if ext_lens is not None:
+                    pick = []
+                    exp_off = 0
+                    for L in ext_lens:
+                        L_int = int(L)
+                        n_tok_chunks = (L_int - 1) // FLA_CHUNK_SIZE + 1
+                        n_exp_chunks = (L_int * hh - 1) // FLA_CHUNK_SIZE + 1
+                        for c in range(n_tok_chunks):
+                            pick.append(exp_off + c * hh)
+                        exp_off += n_exp_chunks
+                    pick_t = torch.tensor(pick, dtype=torch.long, device=h_flat.device)
+                    h_tok = h_flat.index_select(0, pick_t).unsqueeze(0)
+                    self._track_mamba_state_extend(
+                        forward_batch, h_tok, ssm_states, forward_metadata
+                    )
+            return core_attn_out
 
         # The TileLang SM70 prefill kernel consumes the convolution output and
         # gates directly. State-tracking prefills still use the chunked path

@@ -25,13 +25,15 @@ Follow startup progress with `bash qwen4_35b.sh logs` (first boot downloads ~59 
 
 ## Current V100 performance
 
-Showing the **3 latest models** on 4× V100 32 GB NVLink (TP4), grouped newest to
+Showing the **4 latest models** on 4× V100 32 GB NVLink (TP4), grouped newest to
 oldest. Older models (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen3.6`, `Laguna-S-2.1`,
 `Qwen3.5-122B`), BF16 Qwen4 rows, and earlier Flash-Next v2/v4 milestones are
 archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
 | Model checkpoint | Mode (`v6`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
 | --- | --- | ---: | ---: | --- | --- |
+| **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** | **Standalone C++20/CUDA** (`engines/nemochonk_v100`, Adaptive MTP-3/16, DCP4+INT8 KV) | **12.7K tok/s** 16.7K (**12.3K** @ 54K, **11.4K** @ 158K, **8.3K** @ 1M NIAH) | **316.6 tok/s** greedy · **241.2 tok/s** sampled (**301 tok/s** @ 158K in 1M graph) | **2.09M GPU KV + 100 GiB RAM KV Swap (2.30M verified)** + 90 GiB Prefix Cache + Pixtral Vision; **C12 1,322–1,455 / C16 1,613–1,712 / C32 2,162–2,264 / C64 3,125–3,186 tok/s** (`64.0/64`, `19.9 ms` ITL) | [Guide](docs/v100/models/nemochonk-nano-95b.md) · [C++ Engine](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64) |
+| `mistralai/NemoChonk-Nano-95B-A7B-Preview` | SGLang-V100 Python/Docker (`scripts/nemochonk_95b.sh`) | **12K–14K tok/s** (`6K–237K` SP4 prefill) | Built-in MTP-3 | Native SGLang integration with 1M Host-KV offload, MXFP4 MoE + W8A16 Dense + NV2 SP4 | [Guide](docs/v100/models/nemochonk-nano-95b.md) |
 | **`Qwen/Qwen4-35B-A3B-FP8`** | **MTP-3/4, FP8 E5M2 KV** *(default)* | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **247–349 tok/s** greedy · **227–322 tok/s** sampled (`9.4–9.9 ms` step; **2.83s / 3.13s** 26K 5-turn agent) | **2.52M GPU KV (+32%)** (+3.78M HiCache, 1M ctx, zero external draft repo); **C4 624 / C8 1,005 / C16 1,538–1,546 tok/s** greedy (**C8 944–964 / C16 1,399–1,465 tok/s** sampled); **`4×16` 1M Active Host-KV** · **`2×32`** + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
 | `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-4 (`--spec dflash2`), FP8 E5M2 KV | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **250–318 tok/s** greedy · **228–310 tok/s** sampled (`8.18 ms` step) | **1.91M GPU KV** (+2.87M HiCache); **C4 577 / C8 913 / C16 1,348 tok/s** greedy (**C8 798 / C16 1,254 tok/s** sampled) on identical B2B suite | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
 | `Qwen/Qwen4-35B-A3B-FP8` | Target only (`--spec none`) | **15.0K tok/s** (`14.0K` @ 153K) | **155 tok/s** *(150 non-greedy)* | `9.57 GB/GPU`; **145 tok/s** @ 52.5K; **C4 503 / C8 790 / C16 1,132 tok/s** | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
@@ -99,10 +101,27 @@ Docker creates named JIT/cache volumes and downloads missing HuggingFace checkpo
 
 ## Latest model serving guides
 
-The 3 latest models on `main` are **Qwen4-35B-A3B (FP8 & BF16)**,
-**Inkling-2-Mini**, and **Qwen3.8 Flash Next NVFP4**. Their current
+The 4 latest models on `main` are **NemoChonk-Nano-95B-A7B (Standalone C++20/CUDA & SGLang)**,
+**Qwen4-35B-A3B (FP8 & BF16)**, **Inkling-2-Mini**, and **Qwen3.8 Flash Next NVFP4**. Their current
 launch examples are below. Run one server at a time on the GPUs and activate
 `sglang-v100` for host commands.
+
+### NemoChonk-Nano-95B-A7B (Standalone C++20/CUDA + SGLang, 1M RAM-KV, C=64)
+
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95B-A7B` hybrid GDP-SSM + DeepSeek Sparse Attention + 512-expert MXFP4 MoE + Pixtral-30L Vision + built-in MTP-3) ships with both a **zero-Python standalone C++20/CUDA engine** (`engines/nemochonk_v100/`, 100% `STACK:0 LOCAL:0` SM70 kernels) and full SGLang-V100 Python/Docker support (`scripts/nemochonk_95b.sh`):
+
+- **Standalone C++20/CUDA throughput (`4× V100-SXM2-32GB`):** **C=1 `241–317 tok/s`**, **C=16 `1,613–1,712 tok/s`** (adaptive MTP-16), **C=32 `2,162–2,264 tok/s`**, **C=64 `3,125–3,186 tok/s`** (`64.0/64` eff. concurrency, `19.9–20.1 ms` ITL, `842 ms` TTFT P50), **`12.7K tok/s`** cold 16.7K prefill, **`301 tok/s`** decode at 158K context inside full `{2K, 16K, 131K, 1M}` CUDA Graphs, and **`998K` 1M NIAH + `2.30M` concurrent Host-RAM KV swap** verified with 0 leaks.
+- **Zero-Python launch:**
+
+```bash
+# Build & start standalone C++20/CUDA server on http://0.0.0.0:8082/v1:
+bash scripts/nemochonk_cpp.sh start
+
+# Or launch via SGLang-V100 Python/Docker:
+PORT=8082 bash scripts/nemochonk_95b.sh start
+```
+
+See the [full NemoChonk-Nano-95B V100 guide](docs/v100/models/nemochonk-nano-95b.md) and [`engines/nemochonk_v100/README.md`](engines/nemochonk_v100/README.md) for complete benchmarks, SM70 kernel architecture, and tuning flags.
 
 ### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, MTP-3/4 & DFlash2-4, Multimodal)
 

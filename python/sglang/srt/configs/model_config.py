@@ -463,6 +463,11 @@ class ModelConfig:
             from sglang.srt.configs.inkling2 import Inkling2MTPConfig
             self.hf_config = Inkling2MTPConfig.from_target(self.hf_config)
             self.hf_text_config = self.hf_config
+        if is_draft_model and getattr(self.hf_config, "model_type", None) == "mistral_large5":
+            from sglang.srt.configs.mistral_large5 import MistralLarge5MTPConfig
+            self.hf_config = MistralLarge5MTPConfig.from_target(self.hf_config)
+            self.hf_text_config = self.hf_config
+            self.hf_config.num_nextn_predict_layers = 1
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",

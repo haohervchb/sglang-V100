@@ -22,7 +22,7 @@ _INITIALIZED = False
 _INIT_ATTEMPTED = False
 _NV2_RANK = -1
 
-MAX_PULL_BYTES = 44 * 1024 * 1024
+MAX_PULL_BYTES = 80 * 1024 * 1024
 MAX_PUSH_BYTES = 3 * 1024 * 1024
 
 
@@ -184,7 +184,7 @@ def can_all_gather(out: torch.Tensor, inp: torch.Tensor) -> bool:
         and out.data_ptr() % 16 == 0
         and out.numel() == inp.numel() * 4
         and inp.numel() % 8 == 0
-        and out.numel() * 2 <= MAX_PULL_BYTES
+        and inp.numel() * 2 <= MAX_PULL_BYTES
     )
 
 
@@ -812,3 +812,194 @@ def hc_combine_norm_large_m_f16(
         y, residual, normed_residual, inject_weight, gamma, gate_buf, out, normed, float(eps)
     )
     return out, normed
+
+
+def can_push_ar_wide(
+    partial1: torch.Tensor,
+    streams: torch.Tensor,
+) -> bool:
+    return (
+        _INITIALIZED
+        and partial1.is_cuda
+        and partial1.dtype == torch.float16
+        and streams.dtype == torch.float16
+        and partial1.ndim == 2
+        and partial1.shape[1] == 3072
+        and streams.shape[1] == 9216
+        and 1 <= partial1.shape[0] <= 512
+        and partial1.is_contiguous()
+        and streams.is_contiguous()
+        and partial1.data_ptr() % 16 == 0
+        and streams.data_ptr() % 16 == 0
+    )
+
+
+def push_ar_wide_write_read_rmsnorm_f16(
+    partial1: torch.Tensor,
+    streams: torch.Tensor,
+    write_logit: torch.Tensor,
+    retention_logit: torch.Tensor,
+    read_logit1: torch.Tensor,
+    norm_w1: torch.Tensor,
+    eps1: float,
+    max_forget: float,
+    partial2: Optional[torch.Tensor] = None,
+    read_logit2: Optional[torch.Tensor] = None,
+    norm_w2: Optional[torch.Tensor] = None,
+    eps2: float = 1e-6,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    out1 = torch.empty_like(partial1)
+    out2 = torch.empty_like(partial1) if (read_logit2 is not None and norm_w2 is not None) else None
+    _EXT.nv2_push_ar_wide_write_read_rmsnorm_f16(
+        partial1,
+        partial2,
+        streams,
+        write_logit,
+        retention_logit,
+        read_logit1,
+        norm_w1,
+        out1,
+        read_logit2,
+        norm_w2,
+        out2,
+        float(eps1),
+        float(eps2),
+        float(max_forget),
+    )
+    return out1, out2
+
+
+def can_push_ar_rmsnorm_slice(
+    partial: torch.Tensor,
+    slice_start: int,
+    slice_len: int,
+) -> bool:
+    return (
+        _INITIALIZED
+        and partial.is_cuda
+        and partial.dtype == torch.float16
+        and partial.ndim == 2
+        and partial.shape[1] == 768
+        and 1 <= partial.shape[0] <= 2048
+        and (slice_start % 8) == 0
+        and (slice_len % 8) == 0
+        and partial.is_contiguous()
+        and partial.data_ptr() % 16 == 0
+    )
+
+
+def push_ar_rmsnorm_slice_f16(
+    partial: torch.Tensor,
+    norm_w: torch.Tensor,
+    slice_start: int,
+    slice_len: int,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    out = torch.empty((partial.shape[0], slice_len), dtype=torch.float16, device=partial.device)
+    _EXT.nv2_push_ar_rmsnorm_slice_f16(
+        partial, norm_w, out, int(slice_start), int(slice_len), float(eps)
+    )
+    return out
+
+
+def can_2shot_sp4_wide(
+    partial1: torch.Tensor,
+    streams_shard: torch.Tensor,
+) -> bool:
+    if not (
+        _INITIALIZED
+        and partial1.is_cuda
+        and partial1.dtype == torch.float16
+        and streams_shard.dtype == torch.float16
+        and partial1.ndim == 2
+        and partial1.shape[1] == 3072
+        and streams_shard.shape[1] == 9216
+        and partial1.shape[0] >= 256
+        and partial1.is_contiguous()
+        and streams_shard.is_contiguous()
+        and partial1.data_ptr() % 16 == 0
+        and streams_shard.data_ptr() % 16 == 0
+    ):
+        return False
+    m_shard = (partial1.shape[0] + 3) // 4
+    return (
+        streams_shard.shape[0] == m_shard
+        and m_shard * 4 * 3072 * 2 <= MAX_PULL_BYTES
+    )
+
+
+def sp4_wide_write_read_rmsnorm_f16(
+    partial1: torch.Tensor,
+    streams_shard: torch.Tensor,
+    write_logit: torch.Tensor,
+    retention_logit: torch.Tensor,
+    read_logit1: torch.Tensor,
+    norm_w1: torch.Tensor,
+    eps1: float,
+    max_forget: float,
+    partial2: Optional[torch.Tensor] = None,
+    read_logit2: Optional[torch.Tensor] = None,
+    norm_w2: Optional[torch.Tensor] = None,
+    eps2: float = 1e-6,
+    out1_buf: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    out1 = out1_buf if (out1_buf is not None and out1_buf.shape == partial1.shape) else torch.empty_like(partial1)
+    m_shard = (partial1.shape[0] + 3) // 4
+    out2 = (
+        torch.empty((m_shard, partial1.shape[1]), dtype=torch.float16, device=partial1.device)
+        if (read_logit2 is not None and norm_w2 is not None)
+        else None
+    )
+    _EXT.nv2_2shot_wide_write_read_rmsnorm_f16(
+        partial1,
+        partial2,
+        streams_shard,
+        write_logit,
+        retention_logit,
+        read_logit1,
+        norm_w1,
+        out1,
+        read_logit2,
+        norm_w2,
+        out2,
+        float(eps1),
+        float(eps2),
+        float(max_forget),
+    )
+    return out1, out2
+
+
+def can_2shot_rmsnorm_slice(
+    partial: torch.Tensor,
+    slice_start: int,
+    slice_len: int,
+) -> bool:
+    if not (
+        _INITIALIZED
+        and partial.is_cuda
+        and partial.dtype == torch.float16
+        and partial.ndim == 2
+        and partial.shape[1] == 768
+        and partial.shape[0] >= 1
+        and (slice_start % 8) == 0
+        and (slice_len % 8) == 0
+        and partial.is_contiguous()
+        and partial.data_ptr() % 16 == 0
+    ):
+        return False
+    m_shard = (partial.shape[0] + 3) // 4
+    return m_shard * 4 * 768 * 2 <= MAX_PULL_BYTES
+
+
+def ar_2shot_rmsnorm_slice_f16(
+    partial: torch.Tensor,
+    norm_w: torch.Tensor,
+    slice_start: int,
+    slice_len: int,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    out = torch.empty((partial.shape[0], slice_len), dtype=torch.float16, device=partial.device)
+    _EXT.nv2_2shot_rmsnorm_slice_f16(
+        partial, norm_w, out, int(slice_start), int(slice_len), float(eps)
+    )
+    return out

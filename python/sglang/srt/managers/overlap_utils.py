@@ -63,7 +63,17 @@ def _assert_nonneg_and_invalidate(
     buf[indices] = -1
 
 
-@torch.compile(dynamic=True, disable=_is_npu)
+def _is_sm70_gpu() -> bool:
+    try:
+        return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
+    except Exception:
+        return False
+
+
+_DISABLE_SPEC_GATHER_COMPILE = _is_npu or _is_sm70_gpu()
+
+
+@torch.compile(dynamic=True, disable=_DISABLE_SPEC_GATHER_COMPILE)
 def _gather_spec_extras(
     indices: torch.Tensor,
     topk_p_buf: torch.Tensor,

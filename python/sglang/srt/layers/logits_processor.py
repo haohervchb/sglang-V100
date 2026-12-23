@@ -1130,6 +1130,15 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif getattr(lm_head, "_sm70_w8a16_weight", None) is not None:
+                from sglang.jit_kernel.sm70_w8a16_dense import w8a16_linear
+
+                projected = hidden_states.to(torch.float16)
+                logits = w8a16_linear(
+                    projected,
+                    lm_head._sm70_w8a16_weight,
+                    lm_head._sm70_w8a16_scales,
+                )
             else:
                 from sglang.jit_kernel.sm70_dense_gemv import linear, supported
 

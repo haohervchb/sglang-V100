@@ -71,7 +71,8 @@ __global__ void host_kv_write_kernel(
     uint32_t set_mask,
     int64_t src_k_stride,
     int64_t src_v_stride,
-    int64_t cache_row_bytes) {
+    int64_t cache_row_bytes,
+    int32_t* __restrict__ slot_ver) {
   const int token = blockIdx.x;
   if constexpr (kPrefixValid) {
     const int bid = token / block_size;
@@ -83,6 +84,11 @@ __global__ void host_kv_write_kernel(
   const int64_t loc = locations[token];
   if (loc < 0) {
     return;
+  }
+  if (threadIdx.x == 0 && slot_ver != nullptr) {
+    int32_t nv = slot_ver[loc] + 1;
+    if (nv <= 0) nv = 1;
+    slot_ver[loc] = nv;
   }
 
   // Probe 4-way GPU cache for coherent write-through on hit
@@ -596,7 +602,8 @@ void sm70_host_kv_write(
     c10::optional<torch::Tensor> k_scale,
     c10::optional<torch::Tensor> v_scale,
     c10::optional<torch::Tensor> commit_lens,
-    int64_t block_size) {
+    int64_t block_size,
+    c10::optional<torch::Tensor> slot_ver = c10::nullopt) {
   TORCH_CHECK(key.is_cuda() && value.is_cuda() && locations.is_cuda(),
               "sm70_host_kv_write inputs/locations must be CUDA tensors");
   TORCH_CHECK(host_k.is_pinned() || host_k.is_cuda(),
@@ -623,6 +630,7 @@ void sm70_host_kv_write(
   uint8_t* gk_ptr = gpu_k_cache.numel() > 0 ? reinterpret_cast<uint8_t*>(gpu_k_cache.data_ptr()) : nullptr;
   uint8_t* gv_ptr = gpu_v_cache.numel() > 0 ? reinterpret_cast<uint8_t*>(gpu_v_cache.data_ptr()) : nullptr;
   const int32_t* tags_ptr = cache_tags.numel() > 0 ? cache_tags.data_ptr<int32_t>() : nullptr;
+  int32_t* sver_ptr = (slot_ver.has_value() && slot_ver->numel() > 0) ? slot_ver->data_ptr<int32_t>() : nullptr;
 
   auto launch = [&](auto e5m2_tag, auto pv_tag) {
     host_kv_write_kernel<decltype(e5m2_tag)::value, decltype(pv_tag)::value><<<
@@ -634,7 +642,7 @@ void sm70_host_kv_write(
         gk_ptr, gv_ptr, tags_ptr,
         locations.data_ptr<int64_t>(), cl_ptr, ks_ptr, vs_ptr,
         row_dim, static_cast<int>(block_size), set_mask,
-        key.stride(0), value.stride(0), cache_row_bytes);
+        key.stride(0), value.stride(0), cache_row_bytes, sver_ptr);
   };
 
   if (is_e5m2) {
@@ -962,7 +970,16 @@ void sm70_host_kv_stage_g12_fetch(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("write", &sm70_host_kv::sm70_host_kv_write,
-        "Coherent UVA write + 4-way GPU cache write-through (E5M2/FP16, optional prefix_valid)");
+        "Coherent UVA write + 4-way GPU cache write-through (E5M2/FP16, optional prefix_valid)",
+        pybind11::arg("key"), pybind11::arg("value"),
+        pybind11::arg("host_k"), pybind11::arg("host_v"),
+        pybind11::arg("gpu_k_cache"), pybind11::arg("gpu_v_cache"),
+        pybind11::arg("cache_tags"), pybind11::arg("locations"),
+        pybind11::arg("k_scale") = c10::nullopt,
+        pybind11::arg("v_scale") = c10::nullopt,
+        pybind11::arg("commit_lens") = c10::nullopt,
+        pybind11::arg("block_size") = 1,
+        pybind11::arg("slot_ver") = c10::nullopt);
   m.def("resolve_qsa", &sm70_host_kv::sm70_host_kv_resolve_qsa,
         "CUDA-Graph-compatible 4-way LRU QSA sparse decode cache resolve + UVA miss fetch");
   m.def("resolve_window", &sm70_host_kv::sm70_host_kv_resolve_window,

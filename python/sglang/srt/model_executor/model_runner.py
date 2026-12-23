@@ -42,6 +42,8 @@ from sglang.srt.configs import (
     InternS2PreviewConfig,
     JetNemotronConfig,
     JetVLMConfig,
+    MistralLarge5Config,
+    MistralLarge5MTPConfig,
     KimiLinearConfig,
     Lfm2Config,
     Lfm2MoeConfig,
@@ -2157,8 +2159,14 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             | Qwen3_5MoeConfig
             | InternS2PreviewConfig
             | JetNemotronConfig
-            | JetVLMConfig,
+            | JetVLMConfig
+            | MistralLarge5Config,
         ):
+            if (
+                getattr(config, "linear_layer_ids", None) == []
+                and not isinstance(config, MistralLarge5MTPConfig)
+            ):
+                return None
             return config
         return None
 
@@ -2280,6 +2288,13 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             raise ValueError(
                 f"Unsupported kv_cache_dtype: {self.server_args.kv_cache_dtype}."
             )
+
+        if (
+            self.is_draft_worker
+            and getattr(self.model_config.hf_config, "model_type", None) == "mistral_large5_mtp"
+            and getattr(self.model_config.hf_config, "dsa_fp8_kv_cache", None) is False
+        ):
+            self.kv_cache_dtype = self.dtype
 
     def init_cublas(self):
         """We need to run a small matmul to init cublas. Otherwise, it will raise some errors later."""

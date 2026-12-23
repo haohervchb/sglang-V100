@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.layers.attention.fla.index import prepare_chunk_indices
-from sglang.srt.layers.attention.fla.op import safe_exp
+from sglang.srt.layers.attention.fla.op import exp, safe_exp
 from sglang.srt.layers.attention.fla.utils import (
     autotune_cache_kwargs,
     is_tf32_supported,
@@ -183,46 +183,35 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     # Step 2: apply gate and beta scaling
     ############################################################################
 
-    if USE_G:
-        # diagonal blocks: g_diff = g_i - g_j within sub-chunk
-        b_A00 *= safe_exp(b_g0[:, None] - b_g0[None, :])
-        b_A11 *= safe_exp(b_g1[:, None] - b_g1[None, :])
-        b_A22 *= safe_exp(b_g2[:, None] - b_g2[None, :])
-        b_A33 *= safe_exp(b_g3[:, None] - b_g3[None, :])
-
-        # off-diagonal blocks: g_diff = g_row - g_col (cross sub-chunk)
-        b_A10 *= safe_exp(b_g1[:, None] - b_g0[None, :])
-        b_A20 *= safe_exp(b_g2[:, None] - b_g0[None, :])
-        b_A21 *= safe_exp(b_g2[:, None] - b_g1[None, :])
-        b_A30 *= safe_exp(b_g3[:, None] - b_g0[None, :])
-        b_A31 *= safe_exp(b_g3[:, None] - b_g1[None, :])
-        b_A32 *= safe_exp(b_g3[:, None] - b_g2[None, :])
-
-    # apply beta to row dimension and mask
     m_d = o_i[:, None] > o_i[None, :]
     m_I = o_i[:, None] == o_i[None, :]
 
-    # diagonal blocks: strictly lower triangular within sub-chunk, scaled by beta
-    b_A00 = (
-        tl.where(m_d & (m_tc0[:, None] & m_tc0[None, :]), b_A00, 0.0) * b_b0[:, None]
-    )
-    b_A11 = (
-        tl.where(m_d & (m_tc1[:, None] & m_tc1[None, :]), b_A11, 0.0) * b_b1[:, None]
-    )
-    b_A22 = (
-        tl.where(m_d & (m_tc2[:, None] & m_tc2[None, :]), b_A22, 0.0) * b_b2[:, None]
-    )
-    b_A33 = (
-        tl.where(m_d & (m_tc3[:, None] & m_tc3[None, :]), b_A33, 0.0) * b_b3[:, None]
-    )
+    if USE_G:
+        # Clamp causal g_i - g_j <= 0.0 so parallel tl.cumsum +1 ULP on zero-decay
+        # Householder steps (GDP) yields exp(0)=1 instead of safe_exp(+ulp)=0!
+        b_A00 = tl.where(m_d & (m_tc0[:, None] & m_tc0[None, :]), b_A00 * exp(tl.minimum(b_g0[:, None] - b_g0[None, :], 0.0)), 0.0) * b_b0[:, None]
+        b_A11 = tl.where(m_d & (m_tc1[:, None] & m_tc1[None, :]), b_A11 * exp(tl.minimum(b_g1[:, None] - b_g1[None, :], 0.0)), 0.0) * b_b1[:, None]
+        b_A22 = tl.where(m_d & (m_tc2[:, None] & m_tc2[None, :]), b_A22 * exp(tl.minimum(b_g2[:, None] - b_g2[None, :], 0.0)), 0.0) * b_b2[:, None]
+        b_A33 = tl.where(m_d & (m_tc3[:, None] & m_tc3[None, :]), b_A33 * exp(tl.minimum(b_g3[:, None] - b_g3[None, :], 0.0)), 0.0) * b_b3[:, None]
 
-    # off-diagonal blocks: full block, scaled by beta
-    b_A10 = b_A10 * b_b1[:, None]
-    b_A20 = b_A20 * b_b2[:, None]
-    b_A21 = b_A21 * b_b2[:, None]
-    b_A30 = b_A30 * b_b3[:, None]
-    b_A31 = b_A31 * b_b3[:, None]
-    b_A32 = b_A32 * b_b3[:, None]
+        b_A10 = tl.where(m_tc1[:, None] & m_tc0[None, :], b_A10 * exp(tl.minimum(b_g1[:, None] - b_g0[None, :], 0.0)), 0.0) * b_b1[:, None]
+        b_A20 = tl.where(m_tc2[:, None] & m_tc0[None, :], b_A20 * exp(tl.minimum(b_g2[:, None] - b_g0[None, :], 0.0)), 0.0) * b_b2[:, None]
+        b_A21 = tl.where(m_tc2[:, None] & m_tc1[None, :], b_A21 * exp(tl.minimum(b_g2[:, None] - b_g1[None, :], 0.0)), 0.0) * b_b2[:, None]
+        b_A30 = tl.where(m_tc3[:, None] & m_tc0[None, :], b_A30 * exp(tl.minimum(b_g3[:, None] - b_g0[None, :], 0.0)), 0.0) * b_b3[:, None]
+        b_A31 = tl.where(m_tc3[:, None] & m_tc1[None, :], b_A31 * exp(tl.minimum(b_g3[:, None] - b_g1[None, :], 0.0)), 0.0) * b_b3[:, None]
+        b_A32 = tl.where(m_tc3[:, None] & m_tc2[None, :], b_A32 * exp(tl.minimum(b_g3[:, None] - b_g2[None, :], 0.0)), 0.0) * b_b3[:, None]
+    else:
+        b_A00 = tl.where(m_d & (m_tc0[:, None] & m_tc0[None, :]), b_A00, 0.0) * b_b0[:, None]
+        b_A11 = tl.where(m_d & (m_tc1[:, None] & m_tc1[None, :]), b_A11, 0.0) * b_b1[:, None]
+        b_A22 = tl.where(m_d & (m_tc2[:, None] & m_tc2[None, :]), b_A22, 0.0) * b_b2[:, None]
+        b_A33 = tl.where(m_d & (m_tc3[:, None] & m_tc3[None, :]), b_A33, 0.0) * b_b3[:, None]
+
+        b_A10 = tl.where(m_tc1[:, None] & m_tc0[None, :], b_A10, 0.0) * b_b1[:, None]
+        b_A20 = tl.where(m_tc2[:, None] & m_tc0[None, :], b_A20, 0.0) * b_b2[:, None]
+        b_A21 = tl.where(m_tc2[:, None] & m_tc1[None, :], b_A21, 0.0) * b_b2[:, None]
+        b_A30 = tl.where(m_tc3[:, None] & m_tc0[None, :], b_A30, 0.0) * b_b3[:, None]
+        b_A31 = tl.where(m_tc3[:, None] & m_tc1[None, :], b_A31, 0.0) * b_b3[:, None]
+        b_A32 = tl.where(m_tc3[:, None] & m_tc2[None, :], b_A32, 0.0) * b_b3[:, None]
 
     ############################################################################
     # Step 3: forward substitution on diagonal blocks -> (I + A_diag)^{-1}

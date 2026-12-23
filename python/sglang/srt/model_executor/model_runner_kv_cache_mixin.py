@@ -148,10 +148,17 @@ class ModelRunnerKVCacheMixin:
             server_args.disable_radix_cache
             and server_args.max_running_requests is not None
         ):
-            # Use explicitly set max_running_requests when radix cache is disabled
-            server_args.max_mamba_cache_size = server_args.max_running_requests // (
-                server_args.dp_size if server_args.enable_dp_attention else 1
+            # Use explicitly set max_running_requests when radix cache is disabled;
+            # account for extra_buffer ping-pong tracking slots per request.
+            ratio = (
+                self._calculate_mamba_ratio()
+                if server_args.enable_mamba_extra_buffer()
+                else 1
             )
+            server_args.max_mamba_cache_size = (
+                server_args.max_running_requests
+                // (server_args.dp_size if server_args.enable_dp_attention else 1)
+            ) * ratio
             # Reserve intermediate memory based on capped max_num_reqs
             if has_spec_dec:
                 intermediate_size = (
@@ -716,6 +723,7 @@ class ModelRunnerKVCacheMixin:
                 # pool with none of the qsa_* buffers.
                 from sglang.srt.layers.attention.qsa.config import (
                     QSA_VARIANT_COMPRESSED,
+                    QSA_VARIANT_TOKENWISE,
                     parse_qsa_profile,
                 )
 
@@ -758,6 +766,29 @@ class ModelRunnerKVCacheMixin:
                     ):
                         pool_kwargs["full_kv_pool_class"] = PinnedHostMHATokenToKVPool
                     self.token_to_kv_pool = QSATokenToKVPool(**pool_kwargs)
+                elif (
+                    qsa_profile is not None
+                    and qsa_profile.variant == QSA_VARIANT_TOKENWISE
+                ):
+                    from sglang.srt.mem_cache.qsa_kv_pool import QwenDSATokenToKVPool
+
+                    pool_kwargs = dict(base_pool_kwargs)
+                    pool_kwargs.update(
+                        qsa_index_kv_heads=qsa_profile.kv_heads,
+                        qsa_index_head_dim=qsa_profile.head_dim,
+                        qsa_token_budget=qsa_profile.budget,
+                        index_state_dtype=self.dtype,
+                    )
+                    import os as _os
+
+                    if (
+                        _os.environ.get("SGLANG_SM70_QSA_HOST_KV", "0") == "1"
+                        and not self.is_draft_worker
+                        and pool_kwargs["head_num"] == 1
+                        and self.kv_cache_dtype in (torch.float8_e5m2, torch.float16)
+                    ):
+                        pool_kwargs["full_kv_pool_class"] = PinnedHostMHATokenToKVPool
+                    self.token_to_kv_pool = QwenDSATokenToKVPool(**pool_kwargs)
                 else:
                     pool_kwargs = dict(base_pool_kwargs)
                     pool_kwargs.update(

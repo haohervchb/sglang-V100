@@ -181,8 +181,17 @@ class OpenAIServingChat(OpenAIServingBase):
             and getattr(self.tokenizer_manager.model_config.hf_config, "model_type", None)
             in ("inkling2", "inkling2_loop")
         )
+        self.is_mistral_large5 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and getattr(self.tokenizer_manager.model_config.hf_config, "model_type", None)
+            == "mistral_large5"
+        )
         self.is_qwen4_tokenizer = any(
             cls.__name__.startswith("Qwen4Tokenizer")
+            for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
+        )
+        self.is_mistral_tokenizer = any(
+            cls.__name__.startswith(("MistralTokenizer", "MistralCommonBackend"))
             for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
         )
 
@@ -814,7 +823,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     extra_template_kwargs["reasoning_effort"] = "off"
 
             try:
-                if self.is_qwen4_tokenizer:
+                if self.is_qwen4_tokenizer or self.is_mistral_tokenizer:
                     prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
                         openai_compatible_messages,
                         tokenize=True,
@@ -844,19 +853,29 @@ class OpenAIServingChat(OpenAIServingBase):
                     else None
                 )
                 try:
-                    rendered_prompt = (
-                        self.tokenizer_manager.tokenizer.apply_chat_template(
+                    if self.is_qwen4_tokenizer or self.is_mistral_tokenizer:
+                        prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
                             openai_compatible_messages,
-                            tokenize=False,
+                            tokenize=True,
                             add_generation_prompt=True,
                             tools=tools,
                             return_dict=False,
                             **extra_template_kwargs,
                         )
-                    )
-                    prompt_ids = self.tokenizer_manager.tokenizer.encode(
-                        rendered_prompt, **encode_kwargs
-                    )
+                    else:
+                        rendered_prompt = (
+                            self.tokenizer_manager.tokenizer.apply_chat_template(
+                                openai_compatible_messages,
+                                tokenize=False,
+                                add_generation_prompt=True,
+                                tools=tools,
+                                return_dict=False,
+                                **extra_template_kwargs,
+                            )
+                        )
+                        prompt_ids = self.tokenizer_manager.tokenizer.encode(
+                            rendered_prompt, **encode_kwargs
+                        )
                 except (jinja2.TemplateError, TypeError) as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
                     # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)
@@ -1573,7 +1592,7 @@ class OpenAIServingChat(OpenAIServingBase):
         which get stripped when skip_special_tokens=True."""
         if (
             self.reasoning_parser in ["mistral"]
-            and request.reasoning_effort is not None
+            and (self.is_mistral_large5 or request.reasoning_effort is not None)
             and request.reasoning_effort != "none"
         ):
             request.skip_special_tokens = False
@@ -1620,7 +1639,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 return True
             if mode == "mistral":
                 return (
-                    request.reasoning_effort is not None
+                    (self.is_mistral_large5 or request.reasoning_effort is not None)
                     and request.reasoning_effort != "none"
                 )
             if mode in ("thinking", "enable_thinking"):
@@ -1645,7 +1664,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
         if config.special_case == "mistral":
             return (
-                request.reasoning_effort is not None
+                (self.is_mistral_large5 or request.reasoning_effort is not None)
                 and request.reasoning_effort != "none"
             )
 
