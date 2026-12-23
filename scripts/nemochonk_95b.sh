@@ -14,7 +14,7 @@ if (( $# )); then
     esac
 fi
 
-nc_image=${NEMOCHONK_IMAGE:-geesegeesegeese/sglang-v100:v6}
+nc_image=${NEMOCHONK_IMAGE:-geesegeesegeese/sglang-v100:v7}
 nc_container=${NEMOCHONK_CONTAINER:-nemochonk-95b}
 nc_hf_home=${HF_HOME:-$HOME/.cache/huggingface}
 nc_jit_dir=${NEMOCHONK_JIT_DIR:-$HOME/v100-jit-cache}

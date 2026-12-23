@@ -45,7 +45,21 @@ All decode and prefill numbers below were measured end-to-end with **cold prompt
 
 ---
 
-## Launch — Standalone Zero-Python C++20/CUDA Engine (Recommended)
+## Quick Start — Pull Docker `:v7` and Play (No Repo Needed)
+
+Pre-compiled `/opt/nemochonk/nemochonk_server` (`100% STACK:0 LOCAL:0`) and all SGLang NemoChonk SM70 JIT extensions are baked into `geesegeesegeese/sglang-v100:v7`:
+
+```bash
+docker pull geesegeesegeese/sglang-v100:v7
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v7 /usr/local/bin/nemochonk.sh > nemochonk.sh
+bash nemochonk.sh --port 8082
+```
+
+Follow logs with `bash nemochonk.sh logs`, check health with `bash nemochonk.sh status` (~24 s boot once weights are cached), or switch to SGLang Python with `bash nemochonk.sh recreate --backend sglang --port 8082`.
+
+---
+
+## Launch — Bare-Metal Standalone Zero-Python C++20/CUDA Engine (No Docker)
 
 Requires CUDA Toolkit (`nvcc` for `sm_70`), `cmake >= 3.20`, `g++` (C++20), `libpcre2-8`, and `4× V100-32GB`.
 
@@ -73,7 +87,7 @@ bash scripts/nemochonk_cpp.sh foreground --port 8082 --mtp-max-batch 16
 For workflows requiring SGLang's Python serving stack (`scripts/nemochonk_95b.sh`):
 
 ```bash
-# One-command Docker background launch (auto-pulls :v6, auto-installs mistral-common>=2.0.0rc1 overlay, auto-downloads weights):
+# One-command Docker background launch (auto-pulls :v7, auto-installs mistral-common>=2.0.0rc1 overlay, auto-downloads weights):
 bash scripts/nemochonk_95b.sh --port 8082
 
 # Host foreground launch in prepared sglang-v100 Python env:

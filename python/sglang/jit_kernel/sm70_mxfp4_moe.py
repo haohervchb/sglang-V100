@@ -24,8 +24,9 @@ def load_mxfp4_moe_ext():
         return _EXT
     if _EXT_FAILED:
         return None
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
-        return None
+    if os.environ.get("SGLANG_SM70_PREBUILD") != "1":
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+            return None
     src = Path(__file__).resolve().parent / "csrc" / "sm70_mxfp4_moe.cu"
     default_dir = os.path.expanduser("~/.cache/sglang-v100/sm70_mxfp4_moe")
     build_dir = Path(os.environ.get("SGLANG_SM70_MXFP4_MOE_BUILD_DIR", default_dir))

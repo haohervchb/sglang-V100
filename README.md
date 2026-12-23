@@ -9,32 +9,29 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 
 **License:** [`MITNC-1.0`](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) for all V100 / SM70 kernels, scripts, docs, benchmarks, and modifications in this fork (upstream SGLang remains [Apache-2.0](LICENSE-APACHE)).
 
-**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v6`)
+**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v7`)
 
 ### Quick Start
 
-#### 1. NemoChonk-Nano-95B-A7B — 1-Command Standalone C++20/CUDA (No Python, No Docker)
+#### 1. NemoChonk-Nano-95B-A7B — Pull Docker `:v7` and Play (No Repo Needed, ~24 s Boot)
 
-Just CUDA Toolkit + `cmake` + `g++` + `libpcre2-8-0`. Auto-builds `sm_70` (`~25 s` once), auto-downloads weights from HuggingFace if missing, and boots all 4× V100s in **`~18 s`**:
+Pre-compiled standalone zero-Python C++20/CUDA SM70 engine (`100% STACK:0 LOCAL:0`) + prebuilt SGLang SM70 kernels are baked inside `:v7`. Auto-downloads weights from HuggingFace into `$HF_HOME/hub` and boots all 4× V100s in **`~24 s`**:
 
 ```bash
-git clone https://github.com/haohervchb/sglang-V100.git && cd sglang-V100
-bash scripts/nemochonk_cpp.sh --port 8082
+docker pull geesegeesegeese/sglang-v100:v7
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v7 /usr/local/bin/nemochonk.sh > nemochonk.sh
+bash nemochonk.sh --port 8082
 ```
 
-Prefer SGLang's Python/Docker runtime instead? One command auto-pulls `:v6`, auto-installs the one-time `mistral-common>=2.0.0rc1` overlay, and auto-downloads weights:
+Pass `--backend sglang` to run SGLang's Python runtime instead (all NemoChonk SM70 kernels & `mistral-common==2.0.0rc1` pre-installed), or build natively on bare metal without Docker (`git clone ... && bash scripts/nemochonk_cpp.sh --port 8082`).
+
+#### 2. Qwen4-35B-A3B-FP8 — Pull Docker `:v7` and Play (No Repo Needed)
+
+Everything is pre-compiled inside the container (all 15 SM70 CUDA/C++ extensions + standalone NemoChonk C++ engine, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-enables Active QSA Host-KV on `4×16` or HiCache on `4×32`/`2×32`, and auto-downloads weights from HuggingFace):
 
 ```bash
-bash scripts/nemochonk_95b.sh --port 8082
-```
-
-#### 2. Qwen4-35B-A3B-FP8 — Pull the Docker Image and Play (No Repo Needed)
-
-Everything is pre-compiled inside the container (all 13 SM70 CUDA/C++ kernels, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-enables Active QSA Host-KV on `4×16` or HiCache on `4×32`/`2×32`, and auto-downloads weights from HuggingFace):
-
-```bash
-docker pull geesegeesegeese/sglang-v100:v6
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v6 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+docker pull geesegeesegeese/sglang-v100:v7
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v7 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
 ```
 
@@ -47,7 +44,7 @@ oldest. Older models (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen3.6`, `Laguna-S-2.1`,
 `Qwen3.5-122B`), BF16 Qwen4 rows, and earlier Flash-Next v2/v4 milestones are
 archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
-| Model checkpoint | Mode (`v6`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
+| Model checkpoint | Mode (`v7`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
 | --- | --- | ---: | ---: | --- | --- |
 | **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** | **Standalone C++20/CUDA** (`engines/nemochonk_v100`, Adaptive MTP-3/16, DCP4+INT8 KV) | **12.7K tok/s** 16.7K (**12.3K** @ 54K, **11.4K** @ 158K, **8.3K** @ 1M NIAH) | **316.6 tok/s** greedy · **241.2 tok/s** sampled (**301 tok/s** @ 158K in 1M graph) | **2.09M GPU KV + 100 GiB RAM KV Swap (2.30M verified)** + 90 GiB Prefix Cache + Pixtral Vision; **C12 1,322–1,455 / C16 1,613–1,712 / C32 2,162–2,264 / C64 3,125–3,186 tok/s** (`64.0/64`, `19.9 ms` ITL) | [Guide](docs/v100/models/nemochonk-nano-95b.md) · [C++ Engine](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64) |
 | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | SGLang-V100 Python/Docker (`scripts/nemochonk_95b.sh`) | **12K–14K tok/s** (`6K–237K` SP4 prefill) | Built-in MTP-3 | Native SGLang integration with 1M Host-KV offload, MXFP4 MoE + W8A16 Dense + NV2 SP4 | [Guide](docs/v100/models/nemochonk-nano-95b.md) |
@@ -94,10 +91,10 @@ or pull the current image directly:
 docker pull geesegeesegeese/sglang-v100:latest
 ```
 
-For a reproducible deployment, pin the tested `v6` release (includes Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 13 SM70 C++/CUDA extensions pre-compiled):
+For a reproducible deployment, pin the tested `v7` release (includes NemoChonk-Nano-95B pre-compiled C++20/CUDA engine + SGLang kernels, Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 15 SM70 C++/CUDA extensions pre-compiled):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v6
+docker pull geesegeesegeese/sglang-v100:v7
 ```
 
 Build the Docker image from source (see [Build from source](docs/v100/build-from-source.md#option-b-build-the-docker-image-from-source) for both the clean `v100.Dockerfile` base build and the full `v6` serving image):
@@ -110,7 +107,7 @@ DOCKER_BUILDKIT=1 docker build --network=host \
 ```
 
 No repository checkout is needed — extract the launcher straight from the image and run:
-- **NemoChonk-Nano-95B-A7B (from repo, C++20/CUDA or `:v6` overlay):** [Standalone C++20/CUDA & SGLang Docker](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64)
+- **NemoChonk-Nano-95B-A7B (recommended for 95B / C=64):** [Serve NemoChonk-Nano-95B from Docker (`:v7`)](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64)
 - **Qwen4-35B-A3B (recommended):** [Serve Qwen4-35B-A3B from Docker](#serve-qwen4-35b-a3b-from-docker)
 - **Inkling-2-Mini:** [Serve Inkling-2-Mini from Docker](#serve-inkling-2-mini-from-docker)
 - **Qwen3.8 Flash Next:** [Serve Qwen3.8 Flash Next from Docker](#serve-qwen38-flash-next-nvfp4-from-docker)
@@ -129,14 +126,19 @@ launch examples are below. Run one server at a time on the GPUs and activate
 `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95B-A7B` hybrid GDP-SSM + DeepSeek Sparse Attention + 512-expert MXFP4 MoE + Pixtral-30L Vision + built-in MTP-3) ships with both a **zero-Python standalone C++20/CUDA engine** (`engines/nemochonk_v100/`, 100% `STACK:0 LOCAL:0` SM70 kernels) and full SGLang-V100 Python/Docker support (`scripts/nemochonk_95b.sh`):
 
 - **Standalone C++20/CUDA throughput (`4× V100-SXM2-32GB`):** **C=1 `241–317 tok/s`**, **C=16 `1,613–1,712 tok/s`** (adaptive MTP-16), **C=32 `2,162–2,264 tok/s`**, **C=64 `3,125–3,186 tok/s`** (`64.0/64` eff. concurrency, `19.9–20.1 ms` ITL, `842 ms` TTFT P50), **`12.7K tok/s`** cold 16.7K prefill, **`301 tok/s`** decode at 158K context inside full `{2K, 16K, 131K, 1M}` CUDA Graphs, and **`998K` 1M NIAH + `2.30M` concurrent Host-RAM KV swap** verified with 0 leaks.
-- **Zero-Python launch:**
+- **Pull Docker `:v7` and play (no repo needed, ~24 s boot):**
 
 ```bash
-# Standalone C++20/CUDA (recommended: zero Python, ~25s one-time build, ~18s boot, auto-downloads weights):
-bash scripts/nemochonk_cpp.sh --port 8082
+docker pull geesegeesegeese/sglang-v100:v7
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v7 /usr/local/bin/nemochonk.sh > nemochonk.sh
+bash nemochonk.sh --port 8082                   # standalone C++20/CUDA (default, fastest)
+bash nemochonk.sh recreate --backend sglang     # or SGLang Python runtime (all kernels prebuilt)
+```
 
-# Or SGLang-V100 Python/Docker (auto-pulls :v6, auto-installs mistral-common>=2.0.0rc1 overlay, auto-downloads):
-bash scripts/nemochonk_95b.sh --port 8082
+- **Bare-metal build & launch from repo (no Docker):**
+
+```bash
+bash scripts/nemochonk_cpp.sh --port 8082
 ```
 
 See the [full NemoChonk-Nano-95B V100 guide](docs/v100/models/nemochonk-nano-95b.md) and [`engines/nemochonk_v100/README.md`](engines/nemochonk_v100/README.md) for complete benchmarks, SM70 kernel architecture, and tuning flags.
@@ -165,7 +167,7 @@ vision (`fa2_v100`), `.v100w` fast-pack, and automatic HuggingFace Hub downloads
 **No repository checkout is needed.** Extract `qwen4_35b.sh` from the image and pass your port:
 
 ```bash
-export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v6
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v7
 docker pull "$QWEN4_IMAGE"
 docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
