@@ -424,8 +424,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
   greq->prompt_ids = tok_.encode_chat(msgs, (tools_j && tools_j->is_array() && !tools_j->aval.empty()) ? tools_j : nullptr, reasoning_effort);
   const int prompt_tokens = static_cast<int>(greq->prompt_ids.size());
 
-  greq->max_tokens = 256;
-  if (const Json* mt = req_j.find("max_tokens")) greq->max_tokens = static_cast<int>(mt->as_int(256));
+  greq->max_tokens = 32768;
+  if (const Json* mt = req_j.find("max_tokens")) greq->max_tokens = static_cast<int>(mt->as_int(32768));
   if (const Json* mct = req_j.find("max_completion_tokens")) greq->max_tokens = static_cast<int>(mct->as_int(greq->max_tokens));
   if (greq->max_tokens <= 0) greq->max_tokens = 1;
 
@@ -653,8 +653,8 @@ void HttpServer::handle_completions(int fd, const std::string& body) {
   }
   const int prompt_tokens = static_cast<int>(greq->prompt_ids.size());
 
-  greq->max_tokens = 128;
-  if (const Json* mt = req_j.find("max_tokens")) greq->max_tokens = static_cast<int>(mt->as_int(128));
+  greq->max_tokens = 32768;
+  if (const Json* mt = req_j.find("max_tokens")) greq->max_tokens = static_cast<int>(mt->as_int(32768));
   if (const Json* t = req_j.find("temperature")) greq->temperature = static_cast<float>(t->as_double(0.0));
   if (const Json* tp = req_j.find("top_p")) greq->top_p = static_cast<float>(tp->as_double(1.0));
   if (const Json* tk = req_j.find("top_k")) greq->top_k = static_cast<int>(tk->as_int(0));

@@ -5993,4 +5993,77 @@ void apply_guided_mask_f16(
       local_logits, d_bitmasks, d_row_active, B, local_V);
 }
 
+__global__ void debug_nonfinite_count_kernel(const __half* p, int64_t n, int* cnt) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    if (!isfinite(__half2float(p[i]))) atomicAdd(cnt, 1);
+  }
+}
+
+int debug_count_nonfinite_f16(const __half* p, int64_t n, cudaStream_t stream) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(stream, &cap);
+  if (cap != cudaStreamCaptureStatusNone) return 0;
+  int* d_cnt = nullptr;
+  cudaMallocAsync(&d_cnt, sizeof(int), stream);
+  cudaMemsetAsync(d_cnt, 0, sizeof(int), stream);
+  debug_nonfinite_count_kernel<<<256, 256, 0, stream>>>(p, n, d_cnt);
+  int h_cnt = 0;
+  cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost, stream);
+  cudaFreeAsync(d_cnt, stream);
+  cudaStreamSynchronize(stream);
+  return h_cnt;
+}
+
+__global__ void debug_large_count_kernel(const __half* p, int64_t n, float threshold, int* cnt) {  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    if (fabsf(__half2float(p[i])) > threshold) atomicAdd(cnt, 1);
+  }
+}
+
+int debug_count_large_f16(const __half* p, int64_t n, float threshold, cudaStream_t stream) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(stream, &cap);
+  if (cap != cudaStreamCaptureStatusNone) return 0;
+  int* d_cnt = nullptr;
+  cudaMallocAsync(&d_cnt, sizeof(int), stream);
+  cudaMemsetAsync(d_cnt, 0, sizeof(int), stream);
+  debug_large_count_kernel<<<256, 256, 0, stream>>>(p, n, threshold, d_cnt);
+  int h_cnt = 0;
+  cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost, stream);
+  cudaFreeAsync(d_cnt, stream);
+  cudaStreamSynchronize(stream);
+  return h_cnt;
+}
+
+__global__ void debug_find_nonfinite_kernel(const __half* p, int64_t n, int* cnt, int64_t* out8) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    if (!isfinite(__half2float(p[i]))) {
+      const int slot = atomicAdd(cnt, 1);
+      if (slot < 8) out8[slot] = i;
+    }
+  }
+}
+
+int debug_find_nonfinite_f16(const __half* p, int64_t n, int64_t* out8, cudaStream_t stream) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(stream, &cap);
+  if (cap != cudaStreamCaptureStatusNone) return 0;
+  int* d_cnt = nullptr;
+  int64_t* d_out = nullptr;
+  cudaMallocAsync(&d_cnt, sizeof(int), stream);
+  cudaMallocAsync(&d_out, 8 * sizeof(int64_t), stream);
+  cudaMemsetAsync(d_cnt, 0, sizeof(int), stream);
+  cudaMemsetAsync(d_out, 0, 8 * sizeof(int64_t), stream);
+  debug_find_nonfinite_kernel<<<256, 256, 0, stream>>>(p, n, d_cnt, d_out);
+  int h_cnt = 0;
+  cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(out8, d_out, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream);
+  cudaFreeAsync(d_cnt, stream);
+  cudaFreeAsync(d_out, stream);
+  cudaStreamSynchronize(stream);
+  return h_cnt;
+}
+
 }  // namespace nc

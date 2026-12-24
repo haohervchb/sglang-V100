@@ -748,4 +748,11 @@ void pixtral_encode_image_f16(
     __half* d_out_embeds,     // [(H_p/2)*(W_p/2), 3072] FP16
     cudaStream_t stream);
 
+// Debug-only (NEMOCHONK_DEBUG_NAN): synchronously count non-finite FP16 values.
+int debug_count_nonfinite_f16(const __half* p, int64_t n, cudaStream_t stream);
+// Debug-only: synchronously count |values| above threshold (E5M2 range check).
+int debug_count_large_f16(const __half* p, int64_t n, float threshold, cudaStream_t stream);
+// Debug-only: count non-finite and return up to 8 first bad linear indices.
+int debug_find_nonfinite_f16(const __half* p, int64_t n, int64_t* out8, cudaStream_t stream);
+
 }  // namespace nc

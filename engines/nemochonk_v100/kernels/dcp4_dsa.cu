@@ -5,6 +5,9 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 namespace nc {
 namespace {
@@ -47,6 +50,29 @@ __device__ __forceinline__ uint8_t dcp_fp16_bits_to_e5m2_rn(uint16_t h) {
   }
   const uint32_t rounded = (abs_h + 0x7Fu + ((abs_h >> 8) & 1u)) >> 8;
   return static_cast<uint8_t>(sign | rounded);
+}
+
+__global__ void debug_v_nan_kernel(const uint32_t* u_packed, const int32_t* u_len,
+                                   const uint8_t* vc, int max_u, int* bad_groups) {
+  const int gi = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ul = min(u_len[gi], max_u);
+  for (int p = tid; p < ul; p += blockDim.x) {
+    const uint32_t pk = __ldg(u_packed + static_cast<int64_t>(gi) * max_u + p);
+    if ((pk & 3u) == 0u) continue;
+    const int slot = static_cast<int>(pk >> 2);
+    const uint8_t* v = vc + static_cast<int64_t>(slot) * 256;
+    for (int d = 0; d < 256; ++d) {
+      if ((v[d] & 0x7F) >= 0x7C) { atomicAdd(&bad_groups[gi], 1); break; }
+    }
+  }
+}
+
+__global__ void dcp_sanitize_attn_out_kernel(__half* p, int64_t n) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    if (!isfinite(__half2float(p[i]))) p[i] = __float2half_rn(0.0f);
+  }
 }
 
 // Fast zero-I2F PRMT + FP16 HADD2/HMUL2 dequant of 8 signed int8s -> 4x half2 (exact for [-128, 127])
@@ -1904,29 +1930,35 @@ dcp4_qsa_prefill_mqa16_rt2_hmma_e5m2_kernel(
   const int qr1 = wm * 8 + row1;
   const int t0 = qr0 >> 4, h0 = qr0 & 15;
   const int t1 = qr1 >> 4, h1 = qr1 & 15;
+  auto san2 = [](float a, float b) -> __half2 {
+    const float sa = isfinite(a) ? a : 0.0f;
+    const float sb = isfinite(b) ? b : 0.0f;
+    return __floats2half2_rn(sa, sb);
+  };
   if (t0 < rem) {
     const float inv0 = (sm_l[qr0] > 0.0f) ? (1.0f / sm_l[qr0]) : 0.0f;
     const int64_t idx0 = (static_cast<int64_t>(q_base + t0) * max_splits + split_id) * 16 + h0;
     __half* o0 = split_o + idx0 * kDim + d_base + base_col;
-    *reinterpret_cast<__half2*>(o0 + 0)  = __floats2half2_rn(o_acc[0][0] * inv0, o_acc[0][1] * inv0);
-    *reinterpret_cast<__half2*>(o0 + 4)  = __floats2half2_rn(o_acc[0][4] * inv0, o_acc[0][5] * inv0);
-    *reinterpret_cast<__half2*>(o0 + 32) = __floats2half2_rn(o_acc[1][0] * inv0, o_acc[1][1] * inv0);
-    *reinterpret_cast<__half2*>(o0 + 36) = __floats2half2_rn(o_acc[1][4] * inv0, o_acc[1][5] * inv0);
+    *reinterpret_cast<__half2*>(o0 + 0)  = san2(o_acc[0][0] * inv0, o_acc[0][1] * inv0);
+    *reinterpret_cast<__half2*>(o0 + 4)  = san2(o_acc[0][4] * inv0, o_acc[0][5] * inv0);
+    *reinterpret_cast<__half2*>(o0 + 32) = san2(o_acc[1][0] * inv0, o_acc[1][1] * inv0);
+    *reinterpret_cast<__half2*>(o0 + 36) = san2(o_acc[1][4] * inv0, o_acc[1][5] * inv0);
   }
   if (t1 < rem) {
     const float inv1 = (sm_l[qr1] > 0.0f) ? (1.0f / sm_l[qr1]) : 0.0f;
     const int64_t idx1 = (static_cast<int64_t>(q_base + t1) * max_splits + split_id) * 16 + h1;
     __half* o1 = split_o + idx1 * kDim + d_base + base_col;
-    *reinterpret_cast<__half2*>(o1 + 0)  = __floats2half2_rn(o_acc[0][2] * inv1, o_acc[0][3] * inv1);
-    *reinterpret_cast<__half2*>(o1 + 4)  = __floats2half2_rn(o_acc[0][6] * inv1, o_acc[0][7] * inv1);
-    *reinterpret_cast<__half2*>(o1 + 32) = __floats2half2_rn(o_acc[1][2] * inv1, o_acc[1][3] * inv1);
-    *reinterpret_cast<__half2*>(o1 + 36) = __floats2half2_rn(o_acc[1][6] * inv1, o_acc[1][7] * inv1);
+    *reinterpret_cast<__half2*>(o1 + 0)  = san2(o_acc[0][2] * inv1, o_acc[0][3] * inv1);
+    *reinterpret_cast<__half2*>(o1 + 4)  = san2(o_acc[0][6] * inv1, o_acc[0][7] * inv1);
+    *reinterpret_cast<__half2*>(o1 + 32) = san2(o_acc[1][2] * inv1, o_acc[1][3] * inv1);
+    *reinterpret_cast<__half2*>(o1 + 36) = san2(o_acc[1][6] * inv1, o_acc[1][7] * inv1);
   }
   if (tid < rem * 16) {
     const int t = tid >> 4, h = tid & 15;
     const int qr = tid;
     const float lse_ln = (sm_l[qr] > 0.0f) ? (sm_m[qr] * score_scale + logf(sm_l[qr])) : -1.0e30f;
-    split_lse[(static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + h] = lse_ln;
+    split_lse[(static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + h] =
+        isfinite(lse_ln) ? lse_ln : -1.0e30f;
   }
 }
 
@@ -2173,12 +2205,46 @@ void dcp4_dsa_prefill_prefix_e5m2(
         req_to_tok, nullptr, seq_lens_seq + off, local_slots, local_cnt,
         u_packed, u_len, ng, mc, local_req_stride, req_id, max_u, rank, direct_short);
 
+    static const bool dbg_u = (getenv("NEMOCHONK_DEBUG_NAN") != nullptr);
+    if (dbg_u && s_tot >= 300000) {
+      int* d_bad = nullptr;
+      cudaMallocAsync(&d_bad, ng * sizeof(int), stream);
+      cudaMemsetAsync(d_bad, 0, ng * sizeof(int), stream);
+      debug_v_nan_kernel<<<static_cast<unsigned>(ng), 256u, 0, stream>>>(
+          u_packed, u_len, v_e5m2, max_u, d_bad);
+      std::vector<int> h_bad(ng);
+      cudaMemcpyAsync(h_bad.data(), d_bad, ng * sizeof(int), cudaMemcpyDeviceToHost, stream);
+      cudaFreeAsync(d_bad, stream);
+      cudaStreamSynchronize(stream);
+      for (int gi = 0; gi < ng; ++gi) {
+        if (h_bad[gi] > 0) {
+          fprintf(stderr, "[DBG-VNaN] rank=%d s_tot=%d off=%d grp=%d slots_with_nan_v=%d u_len=%d\n",
+                  rank, s_tot, off, gi, h_bad[gi], -1);
+        }
+      }
+    }
+
     dcp4_qsa_prefill_mqa16_rt2_hmma_e5m2_kernel<<<dim3(1u, static_cast<unsigned>(ng), 1u), 512u, kRt2Mqa16SmemBytes, stream>>>(
         q_full, k_e5m2, v_e5m2, u_packed, u_len, split_o, split_lse, mc, max_u, 1, attn_scale);
+
+    if (dbg_u) {
+      const int bad_o = debug_count_nonfinite_f16(split_o, static_cast<int64_t>(mc) * 16 * 256, stream);
+      std::vector<float> h_lse(static_cast<size_t>(mc) * 16);
+      cudaMemcpyAsync(h_lse.data(), split_lse, h_lse.size() * 4, cudaMemcpyDeviceToHost, stream);
+      cudaStreamSynchronize(stream);
+      int bad_lse = 0;
+      for (const float v : h_lse) if (!std::isfinite(v)) ++bad_lse;
+      if (bad_o > 0 || bad_lse > 0) {
+        fprintf(stderr, "[DBG-SPLIT] rank=%d s_tot=%d off=%d mc=%d bad_o=%d bad_lse=%d\n",
+                rank, s_tot, off, mc, bad_o, bad_lse);
+      }
+    }
 
     nv2_dcp4_splitk_reduce_ll_combine_f16(rank, split_o, split_lse,
                                           attn_out_seq + static_cast<size_t>(off) * 1024,
                                           mc, 1, stream);
+    dcp_sanitize_attn_out_kernel<<<64, 256, 0, stream>>>(
+        attn_out_seq + static_cast<size_t>(off) * 1024, static_cast<int64_t>(mc) * 1024);
   }
   arena.restore(mark);
 }

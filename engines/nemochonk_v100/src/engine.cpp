@@ -941,6 +941,7 @@ void Engine::forward_target_body(
   }
 
   const size_t blk_mark = rw.arena.mark();
+  static const bool dbg_nan = (getenv("NEMOCHONK_DEBUG_NAN") != nullptr);
 
   for (int b = 0; b < ModelConfig::kNumBlocks; ++b) {
     rw.arena.restore(blk_mark);
@@ -1008,6 +1009,18 @@ void Engine::forward_target_body(
       w8a16_plus_fp16_aux(rw.cublas, rw.w8ws, normed_mixer,
                           dw.qkv_proj.q, dw.qkv_proj.s, qkv, ModelConfig::kDsaLocalQKV,
                           dw.idx_wk_w, idx_kw, 132, M, H, dw.qkv_proj.packed, st);
+      if (dbg_nan && is_prefill) {
+        const int bad_qkv = debug_count_nonfinite_f16(
+            qkv, static_cast<int64_t>(M) * ModelConfig::kDsaLocalQKV, st);
+        if (bad_qkv > 0) {
+          fprintf(stderr, "[DBG-NaN] rank=%d block=%d DSA-qkv bad=%d\n", rank, b, bad_qkv);
+        }
+        const int large_qkv = debug_count_large_f16(
+            qkv, static_cast<int64_t>(M) * ModelConfig::kDsaLocalQKV, 57344.0f, st);
+        if (large_qkv > 0) {
+          fprintf(stderr, "[DBG-LARGE] rank=%d block=%d DSA-qkv |v|>57344 count=%d\n", rank, b, large_qkv);
+        }
+      }
       kv_write_e5m2_dcp4(qkv, d_cache_locs, d_seq_lens, KV.k_e5m2[didx], KV.v_e5m2[didx],
                          M, ModelConfig::kDsaLocalQKV, ModelConfig::kDsaLocalQ,
                          ModelConfig::kDsaLocalQ + ModelConfig::kDsaHeadDim, rank, st);
@@ -1076,6 +1089,21 @@ void Engine::forward_target_body(
         dcp4_dsa_decode_mqa16_e5m2(
             rank, rw.arena, qkv, KV.k_e5m2[didx], KV.v_e5m2[didx],
             local_slots, local_cnt, attn_out, M, ModelConfig::kDsaLocalQKV, max_ctx_cap, ModelConfig::kDsaScale, st);
+      }
+      if (dbg_nan && is_prefill) {
+        int64_t bad_idx[8] = {0};
+        const int bad_attn = debug_find_nonfinite_f16(
+            attn_out, static_cast<int64_t>(M) * ModelConfig::kDsaLocalQ, bad_idx, st);
+        if (bad_attn > 0) {
+          fprintf(stderr, "[DBG-NaN] rank=%d block=%d DSA-attn_out bad=%d (max_seqlen=%d prefix=%d)\n",
+                  rank, b, bad_attn, max_seqlen, static_cast<int>(has_any_prefix));
+          for (int j = 0; j < 4 && j < bad_attn; ++j) {
+            fprintf(stderr, "[DBG-ROW] rank=%d block=%d idx=%lld row=%lld col=%lld\n",
+                    rank, b, static_cast<long long>(bad_idx[j]),
+                    static_cast<long long>(bad_idx[j] / ModelConfig::kDsaLocalQ),
+                    static_cast<long long>(bad_idx[j] % ModelConfig::kDsaLocalQ));
+          }
+        }
       }
 
       if (!use_sp4) {
@@ -1264,6 +1292,15 @@ void Engine::forward_target_body(
               nr1, nw1, next_out1, nr2, nw2, next_out2,
               M, ModelConfig::kRmsEps, ModelConfig::kRmsEps, ModelConfig::kWideMaxForget, st);
         }
+      }
+    }
+    if (dbg_nan) {
+      const int bad = debug_count_nonfinite_f16(
+          streams, static_cast<int64_t>(m_shard) * ModelConfig::kWideHidden, st);
+      if (bad > 0) {
+        fprintf(stderr, "[DBG-NaN] rank=%d block=%d mixer=%s ffn=%d M=%d bad=%d\n",
+                rank, b, blk.spec.mixer == MixerKind::GDP ? "GDP" : "DSA",
+                static_cast<int>(blk.spec.ffn), M, bad);
       }
     }
   }
