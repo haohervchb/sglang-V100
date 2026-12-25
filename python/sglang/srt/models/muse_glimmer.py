@@ -970,7 +970,11 @@ class MuseGlimmerModel(nn.Module):
                     )
 
         num_layers = len(self.layers)
-        capture_set = set(self.layers_to_capture) if self.layers_to_capture else None
+        capture_set = (
+            set(self.layers_to_capture)
+            if (self.layers_to_capture and forward_batch.capture_hidden_mode.need_capture())
+            else None
+        )
         aux_hidden_states = []
         tp_rank = get_tensor_model_parallel_rank() if (capture_set and can_nv2_sp4) else 0
         for i, layer in enumerate(self.layers):
@@ -1439,7 +1443,7 @@ class MuseGlimmerForCausalLM(nn.Module):
     ):
         hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
         aux_hidden_states = None
-        if self.capture_aux_hidden_states:
+        if self.capture_aux_hidden_states and isinstance(hidden_states, tuple):
             hidden_states, aux_hidden_states = hidden_states
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
@@ -1761,7 +1765,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 self.model.embed_tokens = orig_embed
 
         aux_hidden_states = None
-        if self.capture_aux_hidden_states:
+        if self.capture_aux_hidden_states and isinstance(hidden_states, tuple):
             hidden_states, aux_hidden_states = hidden_states
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states

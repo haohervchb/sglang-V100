@@ -1,3 +1,4 @@
+import os
 import logging
 from typing import List, Optional
 
@@ -175,6 +176,8 @@ class DFlashWorkerV2(DFlashWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._selector_graph_sampler: Optional[_DFlash2GraphSampler] = None
+        self.max_spec_bs: int = int(os.environ.get("SGLANG_DFLASH_MAX_BS", "0"))
+        self._bypass_ones_buf: Optional[torch.Tensor] = None
 
         if (
             self._draft_cuda_graph_deferred
@@ -193,10 +196,13 @@ class DFlashWorkerV2(DFlashWorker):
                 graph_bs = server_args.cuda_graph_bs or [
                     server_args.cuda_graph_max_bs or 1
                 ]
+                _sel_max_bs = max(int(value) for value in graph_bs)
+                if self.max_spec_bs > 0:
+                    _sel_max_bs = min(_sel_max_bs, self.max_spec_bs)
                 self._selector_graph_sampler = _DFlash2GraphSampler(
                     draft_model=self.draft_model,
                     block_size=self.block_size,
-                    max_bs=max(int(value) for value in graph_bs),
+                    max_bs=_sel_max_bs,
                     device=self.device,
                 )
 
@@ -386,6 +392,9 @@ class DFlashWorkerV2(DFlashWorker):
         self._validate_phase1_sampling_support(batch)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            if self.max_spec_bs > 0:
+                for _req in batch.reqs:
+                    _req._dflash_bypass_dirty = False
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch.capture_hidden_mode = CaptureHiddenMode.FULL
             batch_output = self.target_worker.forward_batch_generation(batch)
@@ -486,6 +495,81 @@ class DFlashWorkerV2(DFlashWorker):
 
         bs = len(batch.seq_lens)
         device = self.device
+
+        # Adaptive high-concurrency bypass: on dense models where M = bs * block_size
+        # crosses the GPU compute wall (e.g. C >= 8 on V100), bypass DFlash draft+verify
+        # and run a 1-token target-only ForwardMode.DECODE CUDA graph step instead.
+        if self.max_spec_bs > 0 and (
+            bs > self.max_spec_bs
+            or any(getattr(_r, "_dflash_bypass_dirty", False) for _r in batch.reqs)
+        ):
+            for _r in batch.reqs:
+                _r._dflash_bypass_dirty = True
+            block_size = int(self.block_size)
+            prefix_lens = batch.seq_lens
+            new_seq_lens = prefix_lens + 1
+            out_cache_loc = self.model_runner.req_to_token_pool.req_to_token[
+                batch.req_pool_indices, prefix_lens.to(torch.int64)
+            ].to(torch.int64)
+            if batch.seq_lens_cpu is not None:
+                decode_seq_lens_cpu = batch.seq_lens_cpu + 1
+                decode_seq_lens_sum = int(decode_seq_lens_cpu.sum())
+            elif draft_input.reserved_seq_lens_cpu is not None:
+                decode_seq_lens_cpu = draft_input.reserved_seq_lens_cpu
+                decode_seq_lens_sum = int(draft_input.reserved_seq_lens_sum)
+            else:
+                decode_seq_lens_cpu = None
+                decode_seq_lens_sum = int(new_seq_lens.sum().item())
+
+            decode_forward_batch = ForwardBatch(
+                forward_mode=ForwardMode.DECODE,
+                batch_size=bs,
+                input_ids=draft_input.bonus_tokens.view(-1),
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=new_seq_lens,
+                out_cache_loc=out_cache_loc,
+                seq_lens_sum=decode_seq_lens_sum,
+                seq_lens_cpu=decode_seq_lens_cpu,
+                positions=prefix_lens.to(torch.int64),
+                spec_algorithm=self.model_runner.spec_algorithm,
+                spec_info=None,
+                capture_hidden_mode=CaptureHiddenMode.NULL,
+                sampling_info=batch.sampling_info,
+            )
+            target_out = self.target_worker.forward_batch_generation(
+                batch=None,
+                forward_batch=decode_forward_batch,
+                is_verify=False,
+                skip_attn_backend_init=False,
+            )
+            next_token_id = target_out.next_token_ids.view(-1)
+            logits_output = target_out.logits_output
+            can_run_cuda_graph = target_out.can_run_cuda_graph
+
+            if on_publish is not None:
+                on_publish(new_seq_lens)
+
+            if self._bypass_ones_buf is None or self._bypass_ones_buf.shape[0] < bs:
+                cap = max(bs, 64)
+                self._bypass_ones_buf = torch.ones((cap,), dtype=torch.int32, device=device)
+            commit_lens = self._bypass_ones_buf[:bs]
+            # Fresh per-step tensor for overlap copy_stream safety (matches normal verify path).
+            out_tokens = torch.zeros((bs, block_size), dtype=torch.int64, device=device)
+            out_tokens[:, 0].copy_(next_token_id)
+
+            next_draft_input = self._make_next_draft_input_decode(
+                bonus_tokens=next_token_id,
+                new_seq_lens=new_seq_lens,
+            )
+            return GenerationBatchResult(
+                logits_output=logits_output,
+                next_token_ids=out_tokens.reshape(-1),
+                accept_lens=commit_lens,
+                can_run_cuda_graph=can_run_cuda_graph,
+                next_draft_input=next_draft_input,
+                speculative_num_draft_tokens=block_size,
+                new_seq_lens=new_seq_lens,
+            )
 
         # --- 1) Draft a fixed block with the draft model.
         target_model = self.target_worker.model_runner.model
