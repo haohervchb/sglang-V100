@@ -573,6 +573,10 @@ class CudaGraphRunner:
         attn_backend=None,
         speculative_num_steps: Optional[int] = None,
         speculative_num_draft_tokens: Optional[int] = None,
+        force_decode_mode: bool = False,
+        max_bs_override: Optional[int] = None,
+        skip_init_attn_cuda_graph_state: bool = False,
+        attn_max_num_token_override: Optional[int] = None,
     ):
         # Parse args
         self.model_runner = model_runner
@@ -632,10 +636,11 @@ class CudaGraphRunner:
             else speculative_num_draft_tokens
         )
 
+        self.force_decode_mode = bool(force_decode_mode)
         self.capture_forward_mode = ForwardMode.DECODE
         self.capture_hidden_mode = CaptureHiddenMode.NULL
         self.num_tokens_per_bs = 1
-        if model_runner.spec_algorithm.is_speculative():
+        if model_runner.spec_algorithm.is_speculative() and not self.force_decode_mode:
             if self.model_runner.is_draft_worker:
                 # Draft workers can use TARGET_VERIFY mode.
                 if (
@@ -656,8 +661,16 @@ class CudaGraphRunner:
         self.capture_bs, self.compile_bs = get_batch_sizes_to_capture(
             model_runner, self.num_tokens_per_bs
         )
-        exact_capture_bs = _get_safe_dflash_capture_bs(
-            self.capture_bs, model_runner.spec_algorithm, self.attn_backend
+        if max_bs_override is not None and int(max_bs_override) > 0:
+            _cap_lim = int(max_bs_override)
+            self.capture_bs = [b for b in self.capture_bs if b <= _cap_lim] or [min(self.capture_bs)]
+            self.compile_bs = [b for b in self.compile_bs if b <= _cap_lim]
+        exact_capture_bs = (
+            self.capture_bs
+            if self.force_decode_mode
+            else _get_safe_dflash_capture_bs(
+                self.capture_bs, model_runner.spec_algorithm, self.attn_backend
+            )
         )
         if exact_capture_bs != self.capture_bs:
             # DFlash target verification updates recurrent GDN state. Padding a
@@ -690,7 +703,13 @@ class CudaGraphRunner:
         # Attention backend
         self.max_bs = max(self.capture_bs)
         self.max_num_token = self.max_bs * self.num_tokens_per_bs
-        self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
+        if not skip_init_attn_cuda_graph_state:
+            _attn_max_tok = (
+                max(self.max_num_token, int(attn_max_num_token_override))
+                if attn_max_num_token_override is not None
+                else self.max_num_token
+            )
+            self.attn_backend.init_cuda_graph_state(self.max_bs, _attn_max_tok)
 
         # Init PDMux if needed
         self.maybe_init_pdmux()
@@ -774,6 +793,14 @@ class CudaGraphRunner:
     def can_run(self, forward_batch: ForwardBatch):
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
+            return False
+        if self.force_decode_mode and not forward_batch.forward_mode.is_decode():
+            return False
+        if (
+            not self.force_decode_mode
+            and self.capture_forward_mode.is_target_verify()
+            and forward_batch.forward_mode.is_decode()
+        ):
             return False
         if self.require_mlp_tp_gather:
             cuda_graph_bs = (
@@ -1459,6 +1486,8 @@ class CudaGraphRunner:
             return PPProxyTensors({k: v[: self.bs] for k, v in output.tensors.items()})
 
     def get_spec_info(self, num_tokens: int):
+        if self.force_decode_mode:
+            return None
         spec_info = None
         if (
             self.model_runner.spec_algorithm.is_eagle()

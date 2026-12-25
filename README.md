@@ -127,14 +127,14 @@ launch examples are below. Run one server at a time on the GPUs and activate
 
 ### Muse-Glimmer-1.5-30B (W8A16 & Exact FP16, DFlash-2, 1M HBM2 KV)
 
-`meta-models/Muse-Glimmer-1.5-30B` (`30B` dense hybrid 7:1 SWA-2048 + Full-Attention, `52` layers, `1M` native context, Vision encoder, `<|thought|>` reasoning, ATEM tool calling) + official DFlash-2 drafter `meta-models/Muse-Glimmer-1.5-30B-assistant` (`5`-layer all-SWA block-16) ship with zero-spill SM70 W8A16/FP16 HMMA + DirectPush NV2 kernels, native Split-K verify & draft attention (**135×–178×** faster than Triton), and `.v100w` instant warm startup (**`3.63 s` target + `1.07 s` draft**):
+`meta-models/Muse-Glimmer-1.5-30B` (`30B` dense hybrid 7:1 SWA-2048 + Full-Attention, `52` layers, `1M` native context, Vision encoder, `<|thought|>` reasoning, ATEM tool calling) + official DFlash-2 drafter `meta-models/Muse-Glimmer-1.5-30B-assistant` (`5`-layer all-SWA block-16) ship with zero-spill SM70 W8A16/FP16 HMMA + DirectPush NV2 kernels, Volta `hmma.884` Shared-KV Flash-Verify & native Split-K draft attention, adaptive dual-graph batch cutoff (`SGLANG_DFLASH_MAX_BS=4`), and `.v100w` instant warm startup (**`3.63 s` target + `1.07 s` draft**):
 
-- **DFlash-2 Low-Latency (`C=1..4`, default):** **C=1 `265–510 tok/s`** greedy (`146–303 tok/s` sampled, `17.6 ms/step`, ~90–94% of V100 ceiling), **C=4 `454 tok/s`** (`497 peak`), **`4.7K tok/s`** 16K prefill (`4.1K tok/s` 64K NIAH PASS), and **`1.07M` pure-HBM2 FP16 KV** (`>1M` native context, `3.20 GB` free VRAM headroom).
-- **Target-Only High-Concurrency (`--spec none`):** **`2.04M` pure-HBM2 FP16 KV**, **C=1 `89.9` / C=8 `629` / C=16 `1,136` / C=32 `1,737` / C=64 `2,189 tok/s`** (or Exact FP16 `--mode fp16 --spec none`: `C=1 54.5 / C=8 338.6 / C=64 1,836.5 tok/s`).
+- **Unified Adaptive Server (`C=1..64`, default):** DFlash-2 automatically accelerates `C=1..4` (**C=1 `223–806 tok/s`** greedy, `146–303 tok/s` sampled, flat **`18.7 -> 20.35 ms/step`** out to **`35K` context** via `hmma.884` Flash-Verify; **C=4 `390–569 tok/s`**) and seamlessly bypasses to 1-token `DECODE` CUDA graphs at `C >= 8` (**C=8 `623` / C=16 `1,120`** greedy, `1,095` sampled / **C=32 `1,711` / C=64 `2,153 tok/s`**) with instant post-burst `C=1` recovery, **`4.2–4.7K tok/s`** prefill (`64K` NIAH PASS), **`1.07M` pure-HBM2 FP16 KV**, and **`4.53 GB` free VRAM headroom**.
+- **Target-Only Max-KV (`--spec none`):** **`2.04M` pure-HBM2 FP16 KV**, **C=1 `89.9` / C=8 `629` / C=16 `1,136` / C=32 `1,737` / C=64 `2,189 tok/s`** (or Exact FP16 `--mode fp16 --spec none`: `C=1 54.5 / C=8 338.6 / C=64 1,836.5 tok/s`).
 
 ```bash
-bash scripts/muse_glimmer.sh --port 8082                            # W8A16 + DFlash-2 (default, C=1..4)
-bash scripts/muse_glimmer.sh recreate --port 8082 --spec none       # W8A16 target-only (C=8..64, 2.04M KV)
+bash scripts/muse_glimmer.sh --port 8082                            # Unified W8A16 + Adaptive DFlash-2 (default, C=1..64)
+bash scripts/muse_glimmer.sh recreate --port 8082 --spec none       # W8A16 target-only (2.04M KV)
 bash scripts/muse_glimmer.sh recreate --port 8082 --mode fp16 --spec none  # Exact FP16 weights
 ```
 

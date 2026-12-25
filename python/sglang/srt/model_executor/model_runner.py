@@ -3056,6 +3056,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
     def init_device_graphs(self):
         """Capture device graphs."""
         self.graph_runner = None
+        self.decode_graph_runner = None
         self.graph_mem_usage = 0
 
         if not self.is_generation:
@@ -3096,7 +3097,31 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     "npu": NPUGraphRunner,
                 },
             )
-            self.graph_runner = graph_runners[self.device](self)
+            dflash_max_bs = int(os.environ.get("SGLANG_DFLASH_MAX_BS", "0"))
+            if (
+                self.device == "cuda"
+                and self.spec_algorithm.is_dflash_family()
+                and dflash_max_bs > 0
+            ):
+                if not self.is_draft_worker:
+                    _blk = int(self.server_args.speculative_num_draft_tokens or 16)
+                    self.decode_graph_runner = CudaGraphRunner(
+                        self,
+                        force_decode_mode=True,
+                        attn_max_num_token_override=dflash_max_bs * _blk,
+                    )
+                    self.graph_runner = CudaGraphRunner(
+                        self,
+                        max_bs_override=dflash_max_bs,
+                        skip_init_attn_cuda_graph_state=True,
+                    )
+                else:
+                    self.graph_runner = CudaGraphRunner(
+                        self,
+                        max_bs_override=dflash_max_bs,
+                    )
+            else:
+                self.graph_runner = graph_runners[self.device](self)
 
         after_mem = get_available_gpu_memory(self.device, self.gpu_id)
         self.graph_mem_usage = before_mem - after_mem
@@ -3573,10 +3598,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 if self.device == "cpu"
                 else forward_batch.forward_mode.is_cuda_graph
             )
+            active_graph_runner = (
+                self.decode_graph_runner
+                if (
+                    forward_batch.forward_mode.is_decode()
+                    and getattr(self, "decode_graph_runner", None) is not None
+                )
+                else self.graph_runner
+            )
             can_run_graph = bool(
                 mode_check()
-                and self.graph_runner
-                and self.graph_runner.can_run(forward_batch)
+                and active_graph_runner
+                and active_graph_runner.can_run(forward_batch)
             )
 
             # Hisparse coordinator — backends now read it from self.model_runner.
@@ -3592,7 +3625,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
             # Replay cuda graph if applicable
             if can_run_graph:
-                ret = self.graph_runner.replay(
+                ret = active_graph_runner.replay(
                     forward_batch,
                     skip_attn_backend_init=skip_attn_backend_init,
                     pp_proxy_tensors=pp_proxy_tensors,

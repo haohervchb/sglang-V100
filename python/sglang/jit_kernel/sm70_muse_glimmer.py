@@ -22,6 +22,9 @@ _SM70_CACHE: dict[int, bool] = {}
 #   - Shared W8A16 prefill dequant buffer (9984 x 6656 FP16 = 132.9 MB max)
 _ATTN_WS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _DEQUANT_WS: dict[int, torch.Tensor] = {}
+# Keep references to any superseded workspaces so pointers already baked into
+# captured CUDA graphs can never be freed and recycled by the caching allocator.
+_RETIRED_WS: list[object] = []
 
 
 def is_sm70(device: Optional[torch.device] = None) -> bool:
@@ -113,9 +116,14 @@ def load_ext():
 def ensure_workspaces(device: torch.device, max_dequant_elems: int = 9984 * 6656) -> None:
     """Pre-allocate persistent scratch outside CUDA Graph capture."""
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    if idx not in _ATTN_WS:
-        # Up to 128 total (B * num_splits) tiles x 8 heads x 128 dim
-        max_tiles = 256
+    # Cover both 1-token DECODE graphs (up to B=64+) and TARGET_VERIFY graphs
+    # (up to B=32 * 16 * 3 = 1536 tiles) in one static allocation so later
+    # graph captures never grow/reallocate _ATTN_WS after decode graphs bind it.
+    max_tiles = 2048
+    cur_ws = _ATTN_WS.get(idx)
+    if cur_ws is None or cur_ws[0].shape[0] < max_tiles:
+        if cur_ws is not None:
+            _RETIRED_WS.append(cur_ws)
         _ATTN_WS[idx] = (
             torch.empty((max_tiles, 8, 128), dtype=torch.float32, device=device),
             torch.empty((max_tiles, 8), dtype=torch.float32, device=device),
@@ -124,6 +132,8 @@ def ensure_workspaces(device: torch.device, max_dequant_elems: int = 9984 * 6656
     if max_dequant_elems > 0:
         cur = _DEQUANT_WS.get(idx)
         if cur is None or cur.numel() < max_dequant_elems:
+            if cur is not None:
+                _RETIRED_WS.append(cur)
             _DEQUANT_WS[idx] = torch.empty(
                 (max_dequant_elems,), dtype=torch.float16, device=device
             )
@@ -136,7 +146,9 @@ def get_attn_ws(
     needed = max(1, batch_size * num_splits)
     ws = _ATTN_WS.get(idx)
     if ws is None or ws[0].shape[0] < needed:
-        alloc = max(256, needed)
+        if ws is not None:
+            _RETIRED_WS.append(ws)
+        alloc = max(2048, needed)
         ws = (
             torch.empty((alloc, 8, 128), dtype=torch.float32, device=device),
             torch.empty((alloc, 8), dtype=torch.float32, device=device),
@@ -151,6 +163,8 @@ def get_dequant_buf(device: torch.device, n: int, k: int) -> torch.Tensor:
     needed = n * k
     buf = _DEQUANT_WS.get(idx)
     if buf is None or buf.numel() < needed:
+        if buf is not None:
+            _RETIRED_WS.append(buf)
         buf = torch.empty((max(needed, 9984 * 6656),), dtype=torch.float16, device=device)
         _DEQUANT_WS[idx] = buf
     return buf[:needed].view(n, k)
@@ -459,13 +473,16 @@ def can_direct_push(m: int, is_w8a16: bool) -> bool:
 
 
 def choose_verify_splits(total_rows: int, is_swa: bool) -> int:
+    # HMMA Flash-Verify launches B*2*splits CTAs (1 CTA = 8 queries x 8 Q heads = 64 rows).
     if total_rows <= 16:
-        return 5 if is_swa else 10
+        return 16 if is_swa else 40
     if total_rows <= 32:
-        return 3 if is_swa else 5
+        return 8 if is_swa else 20
     if total_rows <= 64:
-        return 2
-    return 1
+        return 4 if is_swa else 10
+    if total_rows <= 128:
+        return 2 if is_swa else 5
+    return 1 if is_swa else 3
 
 
 def paged_verify_gated_attn(
@@ -523,6 +540,8 @@ def _get_draft_attn_ws(
     need_ml = tokens * heads * splits * 2
     buf = _DRAFT_ATTN_WS.get(idx)
     if buf is None or buf[0].numel() < need_o or buf[1].numel() < need_ml:
+        if buf is not None:
+            _RETIRED_WS.append(buf)
         cap_o = max(need_o, 1024 * 8 * 20 * 128)
         cap_ml = max(need_ml, 1024 * 8 * 20 * 2)
         buf = (
