@@ -675,6 +675,161 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
         return StreamingParseResult(reasoning_text=current_text)
 
 
+class MuseGlimmerDetector(BaseReasoningFormatDetector):
+    """Detector for Muse Glimmer recipient-channel format (to=self<|message|>...<|eom|>)."""
+
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = False,
+        continue_final_message: bool = False,
+        previous_content: str = "",
+        force_nonempty_content: bool = False,
+        tool_call_parser_active: bool = False,
+    ):
+        from sglang.srt.function_call.muse_glimmer_format import EOM, MESSAGE
+
+        super().__init__(
+            " to=self" + MESSAGE,
+            EOM,
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            continue_final_message=continue_final_message,
+            previous_content=previous_content,
+        )
+        self._recipient = None
+        self._in_body = False
+        self._at_stream_start = True
+        self._pending_reasoning = ""
+        self._tool_call_parser_active = tool_call_parser_active
+        self._saw_reasoning_block = False
+
+    def _sink(self, recipient):
+        return "reasoning" if recipient == "self" else "normal"
+
+    def _consume(self, flush: bool, preserve_channels: bool = False):
+        from sglang.srt.function_call.muse_glimmer_format import (
+            EOM,
+            EOT,
+            MAX_CHANNEL_MARKER,
+            MESSAGE,
+            RECIPIENT_RE,
+            START,
+            could_start_header,
+            partial_marker_len,
+        )
+
+        reasoning_parts = []
+        normal_parts = []
+        while self._buffer:
+            if not self._in_body:
+                if not (self._at_stream_start and could_start_header(self._buffer)):
+                    ws = len(self._buffer) - len(self._buffer.lstrip())
+                    head = self._buffer[ws : ws + len(START)]
+                    if not START.startswith(head):
+                        self._in_body = True
+                        self._recipient = None
+                        self._at_stream_start = False
+                        continue
+                    if ws:
+                        normal_parts.append(self._buffer[:ws])
+                        self._buffer = self._buffer[ws:]
+                    if len(head) < len(START):
+                        break
+                idx = self._buffer.find(MESSAGE)
+                if idx == -1:
+                    if flush:
+                        normal_parts.append(self._buffer)
+                        self._buffer = ""
+                    break
+                self._at_stream_start = False
+                header = self._buffer[:idx]
+                m = RECIPIENT_RE.search(header)
+                self._recipient = m.group(1) if m else "user"
+                self._buffer = self._buffer[idx + len(MESSAGE) :]
+                self._in_body = True
+                if self._sink(self._recipient) == "reasoning":
+                    if self._saw_reasoning_block:
+                        reasoning_parts.append("\n")
+                    self._saw_reasoning_block = True
+                elif self._recipient not in ("user", "commentary") or preserve_channels:
+                    normal_parts.append(header + MESSAGE)
+                continue
+
+            end_idx, end_tok = -1, ""
+            for tok in (EOM, EOT):
+                i = self._buffer.find(tok)
+                if i != -1 and (end_idx == -1 or i < end_idx):
+                    end_idx, end_tok = i, tok
+
+            if end_idx != -1:
+                body = self._buffer[:end_idx]
+                self._buffer = self._buffer[end_idx + len(end_tok) :]
+                self._in_body = False
+                if self._sink(self._recipient) == "reasoning":
+                    reasoning_parts.append(body)
+                else:
+                    normal_parts.append(body)
+                    if self._recipient not in ("user", "commentary") or preserve_channels:
+                        normal_parts.append(end_tok)
+                self._recipient = None
+                continue
+
+            if flush:
+                body, self._buffer = self._buffer, ""
+            else:
+                keep = partial_marker_len(
+                    self._buffer, (EOM, EOT, START), MAX_CHANNEL_MARKER
+                )
+                if keep == len(self._buffer):
+                    break
+                body = self._buffer[: len(self._buffer) - keep]
+                self._buffer = self._buffer[len(self._buffer) - keep :]
+            if not body:
+                break
+            if self._sink(self._recipient) == "reasoning":
+                reasoning_parts.append(body)
+            else:
+                normal_parts.append(body)
+        return "".join(reasoning_parts), "".join(normal_parts)
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        from sglang.srt.function_call.muse_glimmer_format import has_atem_markers
+
+        self._buffer += text
+        raw = self._buffer
+        reasoning, normal = self._consume(flush=True)
+        if self._tool_call_parser_active and has_atem_markers(normal):
+            self._buffer = raw
+            self._recipient = None
+            self._in_body = False
+            self._at_stream_start = True
+            self._saw_reasoning_block = False
+            reasoning, normal = self._consume(flush=True, preserve_channels=True)
+        return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
+
+    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+        self._buffer += new_text
+        reasoning, normal = self._consume(
+            flush=False, preserve_channels=self._tool_call_parser_active
+        )
+        if not self.stream_reasoning:
+            self._pending_reasoning += reasoning
+            reasoning = ""
+            if not self._in_body and self._pending_reasoning:
+                reasoning, self._pending_reasoning = self._pending_reasoning, ""
+        return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
+
+    def finish(self) -> StreamingParseResult:
+        reasoning, normal = self._consume(
+            flush=True, preserve_channels=self._tool_call_parser_active
+        )
+        if self._pending_reasoning:
+            reasoning = self._pending_reasoning + reasoning
+            self._pending_reasoning = ""
+        return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -705,6 +860,7 @@ class ReasoningParser:
         "step3": DeepSeekR1Detector,
         "step3p5": DeepSeekR1Detector,
         "mistral": MistralDetector,
+        "muse": MuseGlimmerDetector,
         "nemotron_3": Nemotron3Detector,
         "interns1": Qwen3Detector,
         "gemma4": Gemma4Detector,
@@ -751,6 +907,13 @@ class ReasoningParser:
         chat_template_kwargs = getattr(request, "chat_template_kwargs", None) or {}
         if chat_template_kwargs.get("force_nonempty_content") is True:
             kwargs["force_nonempty_content"] = True
+
+        if (
+            model_type.lower() == "muse"
+            and request is not None
+            and getattr(request, "tools", None)
+        ):
+            kwargs["tool_call_parser_active"] = True
 
         self.detector = detector_class(**kwargs)
 

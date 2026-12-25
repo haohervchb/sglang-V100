@@ -39,13 +39,16 @@ Follow startup progress with `bash qwen4_35b.sh logs` (first boot downloads ~59 
 
 ## Current V100 performance
 
-Showing the **4 latest models** on 4× V100 32 GB NVLink (TP4), grouped newest to
+Showing the **5 latest models** on 4× V100 32 GB NVLink (TP4), grouped newest to
 oldest. Older models (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen3.6`, `Laguna-S-2.1`,
 `Qwen3.5-122B`), BF16 Qwen4 rows, and earlier Flash-Next v2/v4 milestones are
 archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
 | Model checkpoint | Mode (`v7`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
 | --- | --- | ---: | ---: | --- | --- |
+| **`meta-models/Muse-Glimmer-1.5-30B`** | **W8A16 + DFlash-2 W8** (`scripts/muse_glimmer.sh`, NV2 P2P) | **4.7K tok/s** 16K (**4.4K** @ 4K, **4.1K** @ 64K NIAH) | **265–510 tok/s** greedy (Code 265 / JSON 305 / Copy 510) · **146–303 tok/s** sampled (`17.6 ms` step) | **1.07M pure-HBM2 FP16 KV** (`>1M` ctx), **`.v100w` `3.6s + 1.1s`**, **C2 354 / C4 454 / C8 420 tok/s** + Vision/Reasoning/ATEM Tools | [Guide](docs/v100/models/muse-glimmer-1.5-30b.md) · [Launcher](#muse-glimmer-15-30b-w8a16--exact-fp16-dflash-2-1m-hbm2-kv) |
+| `meta-models/Muse-Glimmer-1.5-30B` | W8A16 Target only (`--spec none`) | **4.4K tok/s** 19K (**3.7K** @ 75K NIAH) | **89.9 tok/s** (`11.1 ms` step) | **2.04M pure-HBM2 FP16 KV**; **C4 331 / C8 629 / C16 1,136 / C32 1,737 / C64 2,189 tok/s** | [Guide](docs/v100/models/muse-glimmer-1.5-30b.md) |
+| `meta-models/Muse-Glimmer-1.5-30B` | Exact FP16 (`--mode fp16 --spec none`) | **4.4K tok/s** | **54.5 tok/s** | **1.40M+ pure-HBM2 FP16 KV**; **C4 209 / C8 339 / C16 578 / C32 1,052 / C64 1,837 tok/s** | [Guide](docs/v100/models/muse-glimmer-1.5-30b.md) |
 | **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** | **Standalone C++20/CUDA** (`engines/nemochonk_v100`, Adaptive MTP-3/16, DCP4+INT8 KV) | **12.7K tok/s** 16.7K (**12.3K** @ 54K, **11.4K** @ 158K, **8.3K** @ 1M NIAH) | **316.6 tok/s** greedy · **241.2 tok/s** sampled (**301 tok/s** @ 158K in 1M graph) | **2.09M GPU KV + 100 GiB RAM KV Swap (2.30M verified)** + 90 GiB Prefix Cache + Pixtral Vision; **C12 1,322–1,455 / C16 1,613–1,712 / C32 2,162–2,264 / C64 3,125–3,186 tok/s** (`64.0/64`, `19.9 ms` ITL) | [Guide](docs/v100/models/nemochonk-nano-95b.md) · [C++ Engine](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64) |
 | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | SGLang-V100 Python/Docker (`scripts/nemochonk_95b.sh`) | **12K–14K tok/s** (`6K–237K` SP4 prefill) | Built-in MTP-3 | Native SGLang integration with 1M Host-KV offload, MXFP4 MoE + W8A16 Dense + NV2 SP4 | [Guide](docs/v100/models/nemochonk-nano-95b.md) |
 | **`Qwen/Qwen4-35B-A3B-FP8`** | **MTP-3/4, FP8 E5M2 KV** *(default)* | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **247–349 tok/s** greedy · **227–322 tok/s** sampled (`9.4–9.9 ms` step; **2.83s / 3.13s** 26K 5-turn agent) | **2.52M GPU KV (+32%)** (+3.78M HiCache, 1M ctx, zero external draft repo); **C4 624 / C8 1,005 / C16 1,538–1,546 tok/s** greedy (**C8 944–964 / C16 1,399–1,465 tok/s** sampled); **`4×16` 1M Active Host-KV** · **`2×32`** + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
@@ -116,10 +119,26 @@ Docker creates named JIT/cache volumes and downloads missing HuggingFace checkpo
 
 ## Latest model serving guides
 
-The 4 latest models on `main` are **NemoChonk-Nano-95B-A7B (Standalone C++20/CUDA & SGLang)**,
+The 5 latest models on `main` are **Muse-Glimmer-1.5-30B (W8A16 + DFlash-2 & Exact FP16)**,
+**NemoChonk-Nano-95B-A7B (Standalone C++20/CUDA & SGLang)**,
 **Qwen4-35B-A3B (FP8 & BF16)**, **Inkling-2-Mini**, and **Qwen3.8 Flash Next NVFP4**. Their current
 launch examples are below. Run one server at a time on the GPUs and activate
 `sglang-v100` for host commands.
+
+### Muse-Glimmer-1.5-30B (W8A16 & Exact FP16, DFlash-2, 1M HBM2 KV)
+
+`meta-models/Muse-Glimmer-1.5-30B` (`30B` dense hybrid 7:1 SWA-2048 + Full-Attention, `52` layers, `1M` native context, Vision encoder, `<|thought|>` reasoning, ATEM tool calling) + official DFlash-2 drafter `meta-models/Muse-Glimmer-1.5-30B-assistant` (`5`-layer all-SWA block-16) ship with zero-spill SM70 W8A16/FP16 HMMA + DirectPush NV2 kernels, native Split-K verify & draft attention (**135×–178×** faster than Triton), and `.v100w` instant warm startup (**`3.63 s` target + `1.07 s` draft**):
+
+- **DFlash-2 Low-Latency (`C=1..4`, default):** **C=1 `265–510 tok/s`** greedy (`146–303 tok/s` sampled, `17.6 ms/step`, ~90–94% of V100 ceiling), **C=4 `454 tok/s`** (`497 peak`), **`4.7K tok/s`** 16K prefill (`4.1K tok/s` 64K NIAH PASS), and **`1.07M` pure-HBM2 FP16 KV** (`>1M` native context, `3.20 GB` free VRAM headroom).
+- **Target-Only High-Concurrency (`--spec none`):** **`2.04M` pure-HBM2 FP16 KV**, **C=1 `89.9` / C=8 `629` / C=16 `1,136` / C=32 `1,737` / C=64 `2,189 tok/s`** (or Exact FP16 `--mode fp16 --spec none`: `C=1 54.5 / C=8 338.6 / C=64 1,836.5 tok/s`).
+
+```bash
+bash scripts/muse_glimmer.sh --port 8082                            # W8A16 + DFlash-2 (default, C=1..4)
+bash scripts/muse_glimmer.sh recreate --port 8082 --spec none       # W8A16 target-only (C=8..64, 2.04M KV)
+bash scripts/muse_glimmer.sh recreate --port 8082 --mode fp16 --spec none  # Exact FP16 weights
+```
+
+See the [full Muse-Glimmer-1.5-30B V100 guide](docs/v100/models/muse-glimmer-1.5-30b.md) for complete benchmarks, SM70 kernel details, and tuning flags.
 
 ### NemoChonk-Nano-95B-A7B (Standalone C++20/CUDA + SGLang, 1M RAM-KV, C=64)
 
@@ -363,6 +382,7 @@ repository. The relationship column states which kind of use applies.
 | Qwen3.8 DSpark speculative decoding | [RadixArk/Qwen3.8-27B-DSpark](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark) | Draft checkpoint and model configuration used by the DSpark serving path and benchmarks. | See model card |
 | Inkling-2-Mini looped MoE + bundled MTP drafter | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Model checkpoint, vision tower, NVFP4 quantization metadata, and bundled `mtp.safetensors` DSPARK-7 draft checkpoint served on SM70. | Apache-2.0 |
 | Qwen4-35B-A3B hybrid MoE + DFlash2-8 drafter | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | FP8 and BF16 target checkpoints, vision tower, `qwen4` reasoning/tool format, and block-8 DFlash2 draft checkpoint served on SM70. | Apache-2.0 |
+| Muse-Glimmer-1.5-30B + DFlash-2 assistant drafter | [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), [meta-models/Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) | Dense 52-layer hybrid SWA/Full-Attention multimodal checkpoint, reasoning/ATEM tool format, and 5-layer block-16 DFlash-2 draft checkpoint served on SM70. | See model card |
 
 ## License
 

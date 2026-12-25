@@ -210,6 +210,19 @@ def _build_signature(model: nn.Module, model_config: Any) -> dict[str, Any]:
             else {}
         ),
         **({"inkling2_opt": f"v3_w8_{os.environ.get('SGLANG_SM70_INKLING2_W8A16', '1')}"} if model.__class__.__name__.startswith("Inkling2") else {}),
+        **(
+            {
+                "muse_fast": os.environ.get("SGLANG_MUSE_SM70_FAST", "1"),
+                "w8a16_lm_head": os.environ.get("SGLANG_SM70_W8A16_LM_HEAD", "1"),
+            }
+            if model.__class__.__name__.startswith("MuseGlimmer")
+            else {}
+        ),
+        **(
+            {"dflash_w8": os.environ.get("SGLANG_SM70_DFLASH_W8", "1")}
+            if model.__class__.__name__ == "DFlash2DraftModel"
+            else {}
+        ),
     }
 
 
@@ -851,6 +864,10 @@ def try_load_v100w_pack(
         if hasattr(mod, "attn") and hasattr(mod, "conv1d") and hasattr(mod.attn, "conv_weights"):
             w = mod.conv1d.weight
             mod.attn.conv_weights = w.view(w.size(0), w.size(2))
+
+    post_v100w = getattr(model, "_sm70_post_v100w_load", None)
+    if callable(post_v100w):
+        post_v100w(target_device)
 
     torch.cuda.synchronize(target_device)
     dt = time.perf_counter() - t0
