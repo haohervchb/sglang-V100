@@ -447,6 +447,21 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * self._swa_layers_num
             )
 
+        # DFLASH on hybrid SWA targets: account for the draft worker's KV pool
+        # (indexed over the same max_total_num_tokens space) so target KV sizing
+        # leaves exact VRAM headroom for the draft KV pool!
+        if (
+            mr.spec_algorithm.is_dflash_family()
+            and not mr.is_draft_worker
+            and mr.dflash_draft_num_layers
+            and int(mr.dflash_draft_num_layers) > 0
+        ):
+            d_layers = int(mr.dflash_draft_num_layers)
+            d_kvh = int(mr.dflash_draft_num_kv_heads or 1)
+            d_dim = int(mr.dflash_draft_head_dim or model_config.head_dim)
+            d_vdim = int(mr.dflash_draft_v_head_dim or d_dim)
+            self._cell_size += d_layers * d_kvh * (d_dim + d_vdim) * kv_size
+
     def _solve_pool_sizes(
         self, max_total_num_tokens: int, page_size: int
     ) -> MemoryPoolConfig:

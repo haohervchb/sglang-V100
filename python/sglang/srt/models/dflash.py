@@ -17,7 +17,10 @@ from sglang.srt.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.communication_op import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.laguna_rmsnorm import (
     laguna_scale_output_sm70,
@@ -86,6 +89,58 @@ def _use_sm70_bf16_emulation(config) -> bool:
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] < 8
     )
+
+
+def _sm70_nv2_all_reduce(x: torch.Tensor) -> torch.Tensor:
+    """Fast 4x V100 NV2 P2P AllReduce with automatic fallback to NCCL."""
+    if x.is_cuda and x.dtype == torch.float16 and get_tensor_model_parallel_world_size() == 4:
+        from sglang.jit_kernel import sm70_nv2_p2p as _nv2
+
+        if _nv2.can_push_ar(x):
+            return _nv2.push_ar_f16(x)
+        if _nv2.can_all_reduce_2shot(x):
+            return _nv2.all_reduce_2shot_f16(x)
+    return tensor_model_parallel_all_reduce(x)
+
+
+def _sm70_dflash_w8_eligible(config, quant_config=None) -> bool:
+    if quant_config is not None:
+        return False
+    if os.environ.get("SGLANG_SM70_DFLASH_W8", "1") == "0":
+        return False
+    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 7):
+        return False
+    h = int(getattr(config, "hidden_size", 0))
+    inter = int(getattr(config, "intermediate_size", 0))
+    tp = int(get_tensor_model_parallel_world_size())
+    heads = int(getattr(config, "num_attention_heads", 0))
+    head_dim = int(getattr(config, "head_dim", h // max(1, heads)))
+    return (
+        h > 0
+        and (h % 64 == 0)
+        and inter > 0
+        and (inter % tp == 0)
+        and ((inter // tp) % 64 == 0)
+        and heads > 0
+        and (heads % tp == 0)
+        and (((heads // tp) * head_dim) % 64 == 0)
+    )
+
+
+def _sm70_w8_mod_linear(mod: nn.Module, x: torch.Tensor) -> Optional[torch.Tensor]:
+    w8 = getattr(mod, "_sm70_w8", None)
+    if w8 is None or w8.numel() == 0 or not x.is_cuda or x.dtype != torch.float16:
+        return None
+    from sglang.jit_kernel import sm70_muse_glimmer as _mg
+
+    sc = mod._sm70_sc
+    nw = int(getattr(mod, "_sm70_nw", 0) or sc.shape[0])
+    orig_shape = x.shape
+    x_2d = x if x.ndim == 2 else x.reshape(-1, orig_shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    out = _mg.w8a16_linear(x_2d, w8, sc, nw)
+    return out if x.ndim == 2 else out.view(*orig_shape[:-1], nw)
 
 
 def _sm70_fast_linear(
@@ -212,10 +267,18 @@ class DFlashAttention(nn.Module):
             quant_config=quant_config,
             prefix="qkv_proj",
         )
+        self._tp_size = tp_size
+        self._use_nv2_ar = (
+            tp_size == 4
+            and not attention_bias
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 7
+        )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * head_dim,
             hidden_size,
             bias=attention_bias,
+            reduce_results=not self._use_nv2_ar,
             quant_config=quant_config,
             prefix="o_proj",
         )
@@ -281,7 +344,9 @@ class DFlashAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = _sm70_w8_mod_linear(self.qkv_proj, hidden_states)
+        if qkv is None:
+            qkv, _ = self.qkv_proj(hidden_states)
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
@@ -313,7 +378,13 @@ class DFlashAttention(nn.Module):
         attn_output = self.apply_attention_output(attn_output, hidden_states)
         if self.wide_output_scale != 1.0 and not _out_scale_consumed:
             attn_output = attn_output / self.wide_output_scale
-        output, _ = self.o_proj(attn_output)
+        output = _sm70_w8_mod_linear(self.o_proj, attn_output)
+        if output is None:
+            output, _ = self.o_proj(attn_output)
+            if self._use_nv2_ar:
+                output = _sm70_nv2_all_reduce(output)
+        elif self._tp_size > 1:
+            output = _sm70_nv2_all_reduce(output)
         return output
 
     def apply_attention_output(
@@ -375,13 +446,6 @@ class DFlashMLP(nn.Module):
             quant_config=quant_config,
             prefix="gate_up_proj" if not prefix else f"{prefix}.gate_up_proj",
         )
-        self.down_proj = RowParallelLinear(
-            intermediate_size,
-            hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix="down_proj" if not prefix else f"{prefix}.down_proj",
-        )
         hidden_act = getattr(config, "hidden_act", "silu")
         if hidden_act != "silu":
             raise ValueError(
@@ -396,6 +460,23 @@ class DFlashMLP(nn.Module):
             if _use_sm70_bf16_emulation(config)
             else 1.0
         )
+        self._tp_size = int(get_tensor_model_parallel_world_size())
+        self._scale_before_reduce = (
+            self.wide_output_scale != 1.0 and self._tp_size > 1
+        )
+        self._use_nv2_ar = (
+            self._tp_size == 4
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 7
+        )
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            reduce_results=not (self._scale_before_reduce or self._use_nv2_ar),
+            quant_config=quant_config,
+            prefix="down_proj" if not prefix else f"{prefix}.down_proj",
+        )
 
     def forward(
         self,
@@ -407,15 +488,42 @@ class DFlashMLP(nn.Module):
         activation_scales = None
         if self.wide_output_scale != 1.0:
             inp = x if input_prescaled else (x / self.gate_up_input_scale)
-            gate_up, _ = self.gate_up_proj(inp)
+            gate_up = _sm70_w8_mod_linear(self.gate_up_proj, inp)
+            if gate_up is None:
+                gate_up, _ = self.gate_up_proj(inp)
             x, activation_scales = laguna_silu_and_mul_sm70(
                 gate_up,
                 gate_up_scale=self.gate_up_input_scale,
             )
         else:
-            gate_up, _ = self.gate_up_proj(x)
+            gate_up = _sm70_w8_mod_linear(self.gate_up_proj, x)
+            if gate_up is None:
+                gate_up, _ = self.gate_up_proj(x)
             x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+
+        used_w8_down = False
+        down_out = _sm70_w8_mod_linear(self.down_proj, x)
+        if down_out is not None:
+            x = down_out
+            used_w8_down = True
+        else:
+            x, _ = self.down_proj(x)
+
+        if self._scale_before_reduce:
+            # Restore rank-local activation_scales into common 1/wide_output_scale
+            # space BEFORE summing partials across TP ranks!
+            x = laguna_scale_output_sm70(
+                x,
+                activation_scales,
+                residual_scale=self.wide_output_scale,
+            )
+            x = _sm70_nv2_all_reduce(x) if self._use_nv2_ar else tensor_model_parallel_all_reduce(x)
+            if return_row_scales:
+                return x, None
+            return x
+
+        if (used_w8_down and self._tp_size > 1) or self._use_nv2_ar:
+            x = _sm70_nv2_all_reduce(x)
         if return_row_scales:
             return x, activation_scales
         if self.wide_output_scale != 1.0:
@@ -691,7 +799,10 @@ class DFlashGroupedConv(nn.Module):
     def prepare(
         self, hidden_states: torch.Tensor, *, out_scale: float = 1.0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        coefficients = _sm70_fast_linear(hidden_states, self.kernel_projection.weight, self.kernel_projection.bias).reshape(
+        _kp_out = _sm70_w8_mod_linear(self.kernel_projection, hidden_states)
+        if _kp_out is None:
+            _kp_out = _sm70_fast_linear(hidden_states, self.kernel_projection.weight, self.kernel_projection.bias)
+        coefficients = _kp_out.reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
@@ -1492,6 +1603,82 @@ class DFlash2DraftModel(DFlashDraftModel):
         self._sm70_w8_lm_head_u8: Optional[torch.Tensor] = None
         self._sm70_w8_lm_head_scale: Optional[torch.Tensor] = None
         self._sm70_w8_lm_head_src_ptr: int = 0
+        self._sm70_dflash_w8_enabled = _sm70_dflash_w8_eligible(config, quant_config)
+        if self._sm70_dflash_w8_enabled:
+            for layer in self.layers:
+                for mod in self._iter_sm70_w8_modules(layer):
+                    mod.register_buffer("_sm70_w8", None, persistent=True)
+                    mod.register_buffer("_sm70_sc", None, persistent=True)
+                    mod._sm70_nw = 0
+
+    @staticmethod
+    def _iter_sm70_w8_modules(layer: DFlashDecoderLayer):
+        yield layer.self_attn.qkv_proj
+        yield layer.self_attn.o_proj
+        yield layer.mlp.gate_up_proj
+        yield layer.mlp.down_proj
+        if layer.attention_conv is not None:
+            yield layer.attention_conv.kernel_projection
+        if layer.mlp_conv is not None:
+            yield layer.mlp_conv.kernel_projection
+
+    def _pack_sm70_w8(self) -> None:
+        if not self._sm70_dflash_w8_enabled:
+            return
+        from sglang.jit_kernel import sm70_muse_glimmer as _mg
+
+        packed = 0
+        for layer in self.layers:
+            for mod in self._iter_sm70_w8_modules(layer):
+                w = getattr(mod, "weight", None)
+                if w is None or w.numel() == 0 or not w.is_cuda or w.dtype != torch.float16:
+                    continue
+                n_w, k_w = int(w.shape[0]), int(w.shape[1])
+                if (n_w % 32) != 0 or (k_w % 64) != 0:
+                    continue
+                wp, sc, nw = _mg.quantize_and_pack_w8a16(w.data)
+                mod._buffers["_sm70_w8"] = wp
+                mod._buffers["_sm70_sc"] = sc
+                mod._sm70_nw = int(nw)
+                # Keep qkv_proj.weight FP16 so FusedKVMaterializeHelper can slice K/V weights;
+                # free all other FP16 weights (~643 MB/GPU saved!).
+                if mod is not layer.self_attn.qkv_proj:
+                    mod.weight = nn.Parameter(
+                        torch.empty((0, 0), dtype=torch.float16, device=w.device),
+                        requires_grad=False,
+                    )
+                packed += 1
+        if packed > 0:
+            torch.cuda.empty_cache()
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(
+                    "DFlash2DraftModel: packed %d SM70 W8A16 draft linear matrices (zero-spill HMMA + NV2 Push AR).",
+                    packed,
+                )
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        super().load_weights(weights)
+        self._pack_sm70_w8()
+
+    def _sm70_post_v100w_load(self, target_device: torch.device) -> None:
+        if not self._sm70_dflash_w8_enabled:
+            return
+        empty_w = torch.empty((0, 0), dtype=torch.float16, device=target_device)
+        restored = 0
+        for layer in self.layers:
+            for mod in self._iter_sm70_w8_modules(layer):
+                w8 = mod._buffers.get("_sm70_w8", None)
+                sc = mod._buffers.get("_sm70_sc", None)
+                if w8 is not None and w8.numel() > 0 and sc is not None:
+                    mod._sm70_nw = int(sc.shape[0])
+                    if mod is not layer.self_attn.qkv_proj:
+                        mod.weight = nn.Parameter(empty_w, requires_grad=False)
+                    restored += 1
+        if restored > 0 and get_tensor_model_parallel_rank() == 0:
+            logger.info(
+                "DFlash2DraftModel: restored %d SM70 W8A16 draft matrices from .v100w fast-pack.",
+                restored,
+            )
 
     def maybe_init_sm70_w8_lm_head(self) -> bool:
         """Build an INT8 W8A16 copy of the local target lm_head shard on >=24GB SM70 GPUs.
@@ -1503,6 +1690,10 @@ class DFlash2DraftModel(DFlashDraftModel):
             return False
         if self.lm_head is None or torch.cuda.is_current_stream_capturing():
             return False
+        muse_lm = getattr(self.lm_head, "_sm70_muse_lm_head", None)
+        if muse_lm is not None and muse_lm[0] == "w8":
+            self._sm70_w8_lm_head_checked = True
+            return True
         weight = getattr(self.lm_head, "weight", None)
         if (
             weight is None
@@ -1553,6 +1744,13 @@ class DFlash2DraftModel(DFlashDraftModel):
     def _draft_lm_head_logits(
         self, hidden: torch.Tensor, weight: torch.Tensor, nrows: int
     ) -> torch.Tensor:
+        muse_lm = getattr(self.lm_head, "_sm70_muse_lm_head", None)
+        if muse_lm is not None and muse_lm[0] == "w8":
+            from sglang.jit_kernel import sm70_muse_glimmer as _mg
+
+            _, wp, sc, nw = muse_lm
+            out = _mg.w8a16_linear(hidden.contiguous(), wp, sc, nw)
+            return out[:, :nrows] if nw > nrows else out
         if not self._sm70_w8_lm_head_checked:
             self.maybe_init_sm70_w8_lm_head()
         if (
@@ -1576,7 +1774,10 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
-        if self.draft_config.output_multiplier != 1.0:
+        if (
+            self.draft_config.output_multiplier != 1.0
+            and not getattr(self.lm_head, "_output_multiplier_folded", False)
+        ):
             logits.mul_(self.draft_config.output_multiplier)
         softcap = self.draft_config.final_logit_softcapping
         if softcap is not None:
@@ -1589,12 +1790,14 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Compute global top-k candidates without gathering the full TP vocabulary."""
         if self.lm_head is None:
             raise RuntimeError("DFlash2 target lm_head was not attached by the worker.")
+        muse_lm = getattr(self.lm_head, "_sm70_muse_lm_head", None)
+        has_muse_w8 = muse_lm is not None and muse_lm[0] == "w8"
         weight = getattr(self.lm_head, "weight", None)
-        if not is_dense_head_weight(weight):
+        if not has_muse_w8 and not is_dense_head_weight(weight):
             raise RuntimeError(
                 "DFlash2 selector requires a dense FP16/BF16/FP32 target lm_head."
             )
-        hidden = hidden.to(weight.dtype)
+        hidden = hidden.to(torch.float16 if has_muse_w8 else weight.dtype)
         k = self.candidate_selector.top_k
         tp_size = int(get_tensor_model_parallel_world_size())
         if tp_size == 1:

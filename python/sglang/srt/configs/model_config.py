@@ -1550,6 +1550,7 @@ multimodal_model_archs = [
     "Gemma3ForConditionalGeneration",
     "Gemma3nForConditionalGeneration",
     "Gemma4ForConditionalGeneration",
+    "MuseGlimmerForConditionalGeneration",
     "Glm4vForConditionalGeneration",
     "Glm4vMoeForConditionalGeneration",
     "GlmOcrForConditionalGeneration",
@@ -1728,6 +1729,8 @@ def is_hybrid_swa_model(
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "Inkling2ForConditionalGenerationMTP",
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
         return True
@@ -1756,6 +1759,8 @@ def get_hybrid_layer_ids(
             "Inkling2ForConditionalGeneration",
             "Inkling2LoopForConditionalGeneration",
             "Inkling2ForConditionalGenerationMTP",
+            "MuseGlimmerForCausalLM",
+            "MuseGlimmerForConditionalGeneration",
         )
         for arch in model_architectures
     ):

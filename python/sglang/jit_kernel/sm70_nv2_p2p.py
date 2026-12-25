@@ -1003,3 +1003,126 @@ def ar_2shot_rmsnorm_slice_f16(
         partial, norm_w, out, int(slice_start), int(slice_len), float(eps)
     )
     return out
+
+
+def can_sandwich_norm_push(inp: torch.Tensor) -> bool:
+    return (
+        _INITIALIZED
+        and _EXT is not None
+        and hasattr(_EXT, "nv2_push_ar_sandwich_norm_f16")
+        and inp.is_cuda
+        and inp.dtype == torch.float16
+        and inp.ndim == 2
+        and inp.shape[0] >= 1
+        and inp.shape[1] <= 8192
+        and (inp.shape[1] % 8) == 0
+        and inp.is_contiguous()
+        and (inp.data_ptr() % 16) == 0
+        and inp.numel() * 2 <= MAX_PUSH_BYTES
+    )
+
+
+def can_sandwich_norm_2shot_sp4(inp: torch.Tensor) -> bool:
+    if not (
+        _INITIALIZED
+        and _EXT is not None
+        and hasattr(_EXT, "nv2_2shot_sp4_sandwich_norm_f16")
+        and inp.is_cuda
+        and inp.dtype == torch.float16
+        and inp.ndim == 2
+        and inp.shape[0] >= 1
+        and inp.shape[1] <= 8192
+        and (inp.shape[1] % 8) == 0
+        and inp.is_contiguous()
+        and (inp.data_ptr() % 16) == 0
+    ):
+        return False
+    m_shard = (inp.shape[0] + 3) // 4
+    return m_shard * 4 * inp.shape[1] * 2 <= MAX_PULL_BYTES
+
+
+def push_ar_sandwich_norm_f16(
+    inp: torch.Tensor,
+    residual: torch.Tensor,
+    hidden_out: torch.Tensor,
+    post_w: torch.Tensor,
+    next_w: torch.Tensor,
+    post_eps: float,
+    next_eps: float,
+    next_gemma: bool = True,
+) -> None:
+    _EXT.nv2_push_ar_sandwich_norm_f16(
+        inp,
+        residual,
+        hidden_out,
+        post_w,
+        next_w,
+        float(post_eps),
+        float(next_eps),
+        bool(next_gemma),
+    )
+
+
+def sp4_2shot_sandwich_norm_f16(
+    inp: torch.Tensor,
+    residual: torch.Tensor,
+    hidden_out: torch.Tensor,
+    post_w: torch.Tensor,
+    next_w: torch.Tensor,
+    post_eps: float,
+    next_eps: float,
+    next_gemma: bool = True,
+) -> None:
+    m = inp.shape[0]
+    h = inp.shape[1]
+    max_chunk = (MAX_PULL_BYTES // (h * 2)) // 4 * 4
+    if m <= max_chunk:
+        _EXT.nv2_2shot_sp4_sandwich_norm_f16(
+            inp,
+            residual,
+            hidden_out,
+            post_w,
+            next_w,
+            float(post_eps),
+            float(next_eps),
+            bool(next_gemma),
+        )
+    else:
+        for start in range(0, m, max_chunk):
+            end = min(start + max_chunk, m)
+            _EXT.nv2_2shot_sp4_sandwich_norm_f16(
+                inp[start:end].contiguous(),
+                residual[start:end],
+                hidden_out[start:end],
+                post_w,
+                next_w,
+                float(post_eps),
+                float(next_eps),
+                bool(next_gemma),
+            )
+
+
+def get_push_epilogue_ptrs() -> tuple[int, int, int, int, int, int]:
+    """Return (self_ptr, push1, push2, push3, d_epoch_ptr, epoch_stride_bytes)."""
+    ptrs = _EXT.get_push_epilogue_ptrs()
+    return (int(ptrs[0]), int(ptrs[1]), int(ptrs[2]), int(ptrs[3]), int(ptrs[4]), int(ptrs[5]))
+
+
+def recv_ar_sandwich_norm_f16(
+    residual: torch.Tensor,
+    hidden_out: torch.Tensor,
+    post_w: torch.Tensor,
+    next_w: torch.Tensor,
+    post_eps: float,
+    next_eps: float,
+    next_gemma: bool = True,
+) -> None:
+    _EXT.nv2_recv_ar_sandwich_norm_f16(
+        residual,
+        hidden_out,
+        post_w,
+        next_w,
+        float(post_eps),
+        float(next_eps),
+        bool(next_gemma),
+    )

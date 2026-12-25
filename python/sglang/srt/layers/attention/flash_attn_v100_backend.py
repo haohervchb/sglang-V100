@@ -191,7 +191,18 @@ class FlashAttnV100Backend(AttentionBackend):
                 "paged-prefill reads."
             )
 
-        self.max_context_len = model_runner.model_config.context_len
+        req_max_len = int(model_runner.req_to_token_pool.req_to_token.shape[1])
+        self.max_context_len = min(int(model_runner.model_config.context_len), req_max_len)
+        draft_win = getattr(model_runner.server_args, "speculative_draft_window_size", None)
+        if (
+            model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dflash_family()
+            and draft_win is not None
+            and int(draft_win) > 0
+        ):
+            draft_toks = int(getattr(model_runner.server_args, "speculative_num_draft_tokens", 16) or 16)
+            compact_cap = int(draft_win) + draft_toks + max(int(self.page_size), 64)
+            self.max_context_len = min(self.max_context_len, compact_cap)
         self._max_pages = (self.max_context_len + self.page_size - 1) // self.page_size
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.req_to_token = model_runner.req_to_token_pool.req_to_token

@@ -532,7 +532,6 @@ class LogitsProcessor(nn.Module):
             self.use_fp32_lm_head
             or self.return_full_logits
             or self.logit_scale is not None
-            or self.final_logit_softcapping is not None
             or logits_metadata.next_token_logits_buffer is not None
         ):
             return False
@@ -540,6 +539,12 @@ class LogitsProcessor(nn.Module):
             return False
         weight = lm_head.weight
         shard = getattr(lm_head, "shard_indices", None)
+        muse_spec = getattr(lm_head, "_sm70_muse_lm_head", None)
+        eff_rows = (
+            int(muse_spec[3])
+            if (muse_spec is not None and muse_spec[0] == "w8")
+            else (int(weight.shape[0]) if weight.ndim == 2 else 0)
+        )
         return (
             weight.device == hidden_states.device
             and weight.dtype == torch.float16
@@ -547,7 +552,7 @@ class LogitsProcessor(nn.Module):
             and shard is not None
             and getattr(lm_head, "num_added_embeddings", 0) == 0
             and shard.num_org_elements > 0
-            and weight.shape[0] >= shard.num_org_elements
+            and eff_rows >= shard.num_org_elements
         )
 
     def _can_use_defer_tp_logits_gather(
@@ -576,13 +581,18 @@ class LogitsProcessor(nn.Module):
             self.use_fp32_lm_head
             or self.return_full_logits
             or self.logit_scale is not None
-            or self.final_logit_softcapping is not None
         ):
             return False
         if not hasattr(lm_head, "weight") or hasattr(lm_head, "apply_lora"):
             return False
         weight = lm_head.weight
         shard = getattr(lm_head, "shard_indices", None)
+        muse_spec = getattr(lm_head, "_sm70_muse_lm_head", None)
+        eff_rows = (
+            int(muse_spec[3])
+            if (muse_spec is not None and muse_spec[0] == "w8")
+            else (int(weight.shape[0]) if weight.ndim == 2 else 0)
+        )
         return (
             weight.device == hidden_states.device
             and weight.dtype == torch.float16
@@ -590,7 +600,7 @@ class LogitsProcessor(nn.Module):
             and shard is not None
             and getattr(lm_head, "num_added_embeddings", 0) == 0
             and shard.num_org_elements > 0
-            and weight.shape[0] >= shard.num_org_elements
+            and eff_rows >= shard.num_org_elements
         )
 
     def _get_greedy_tp_top1_from_local(
@@ -638,13 +648,21 @@ class LogitsProcessor(nn.Module):
                 from sglang.jit_kernel import sm70_nv2_p2p as _nv2
 
                 if _nv2.can_all_gather_dim1_f16_to_f32(local_logits, self.vocab_size):
-                    return _nv2.all_gather_dim1_f16_to_f32(
+                    out = _nv2.all_gather_dim1_f16_to_f32(
                         local_logits, self.vocab_size
                     )
+                    if self.final_logit_softcapping:
+                        cap = float(self.final_logit_softcapping)
+                        out.div_(cap).tanh_().mul_(cap)
+                    return out
             logits = tensor_model_parallel_all_gather(local_logits)
         else:
             logits = local_logits
-        return logits[:, : self.vocab_size].float()
+        out = logits[:, : self.vocab_size].float()
+        if self.final_logit_softcapping:
+            cap = float(self.final_logit_softcapping)
+            out.div_(cap).tanh_().mul_(cap)
+        return out
 
     def _get_greedy_tp_top1(
         self,
@@ -1130,6 +1148,15 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif getattr(lm_head, "_sm70_muse_lm_head", None) is not None:
+                from sglang.jit_kernel import sm70_muse_glimmer as _mg
+
+                spec = lm_head._sm70_muse_lm_head
+                x_h = hidden_states.to(torch.float16).contiguous()
+                if spec[0] == "w8":
+                    logits = _mg.w8a16_linear(x_h, spec[1], spec[2], spec[3])
+                else:
+                    logits = _mg.fp16_linear(x_h, lm_head.weight)
             elif getattr(lm_head, "_sm70_w8a16_weight", None) is not None:
                 from sglang.jit_kernel.sm70_w8a16_dense import w8a16_linear
 

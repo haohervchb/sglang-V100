@@ -254,6 +254,17 @@ def adjust_config_with_unaligned_cpu_tp(
             model_config, moe_intermediate_attr, intermediate_padding_size
         )
 
+    if getattr(model_config.hf_config, "model_type", None) == "muse_glimmer":
+        projector_hidden_size = getattr(model_config.hf_config, "projector_hidden_size", 4096)
+        padded_projector_hidden_size = projector_hidden_size
+        if projector_hidden_size % tp_size != 0:
+            padded_projector_hidden_size = round_up(projector_hidden_size, tp_size * 32)
+        update_config(
+            model_config.hf_config,
+            "padded_projector_hidden_size",
+            padded_projector_hidden_size,
+        )
+
     multimodal_config = [
         [
             model_config.hf_config,

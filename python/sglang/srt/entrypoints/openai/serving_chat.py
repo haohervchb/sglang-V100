@@ -181,6 +181,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and getattr(self.tokenizer_manager.model_config.hf_config, "model_type", None)
             in ("inkling2", "inkling2_loop")
         )
+        self.is_muse_glimmer = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and getattr(self.tokenizer_manager.model_config.hf_config, "model_type", None)
+            == "muse_glimmer"
+        )
         self.is_mistral_large5 = (
             hasattr(self.tokenizer_manager.model_config, "hf_config")
             and getattr(self.tokenizer_manager.model_config.hf_config, "model_type", None)
@@ -588,7 +593,7 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
         # GptOss model needs to keep special tokens for harmony parsing
-        if self.is_gpt_oss or self.is_gemma4 or self.is_inkling2:
+        if self.is_gpt_oss or self.is_gemma4 or self.is_inkling2 or self.is_muse_glimmer or self.reasoning_parser == "muse":
             request.skip_special_tokens = False
 
         self._patch_mistral_skip_special_tokens(request)

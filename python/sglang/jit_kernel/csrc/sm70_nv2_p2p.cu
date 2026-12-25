@@ -6272,6 +6272,598 @@ void hc_apply_gate_gemma_rmsnorm_f16(
   }
 }
 
+
+// ============================================================================
+// 11. Muse-Glimmer Fused NV2 Sandwich-Norm Collectives (1-Shot Decode & 2-Shot SP4 Prefill)
+//     post_norm(1+post_w, post_eps) -> residual += x -> next_norm(next_gemma?1+next_w:next_w, next_eps)
+// ============================================================================
+__device__ __forceinline__ float nv2_warp_sum_f32(float v) {
+#pragma unroll
+  for (int mask = 16; mask >= 1; mask >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, mask);
+  }
+  return v;
+}
+
+__device__ __forceinline__ float nv2_block_sum_512(float v, float* s_warps) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  v = nv2_warp_sum_f32(v);
+  if (lane == 0) s_warps[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < 16) ? s_warps[lane] : 0.0f;
+    tot = nv2_warp_sum_f32(tot);
+    if (lane == 0) s_warps[0] = tot;
+  }
+  __syncthreads();
+  return s_warps[0];
+}
+
+__device__ __forceinline__ void sum4_u4_to_f32(
+    uint4 a, uint4 b, uint4 c, uint4 d, float out[8]) {
+  const __half2* ah = reinterpret_cast<const __half2*>(&a);
+  const __half2* bh = reinterpret_cast<const __half2*>(&b);
+  const __half2* ch = reinterpret_cast<const __half2*>(&c);
+  const __half2* dh = reinterpret_cast<const __half2*>(&d);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 fa = __half22float2(ah[j]);
+    const float2 fb = __half22float2(bh[j]);
+    const float2 fc = __half22float2(ch[j]);
+    const float2 fd = __half22float2(dh[j]);
+    out[j * 2 + 0] = fa.x + fb.x + fc.x + fd.x;
+    out[j * 2 + 1] = fa.y + fb.y + fc.y + fd.y;
+  }
+}
+
+template <bool NEXT_GEMMA>
+__global__ void __launch_bounds__(512, 2)
+nv2_push_ar_sandwich_norm_f16_kernel(
+    const __half* __restrict__ inp,
+    __half* __restrict__ residual,
+    __half* __restrict__ hidden_out,
+    const __half* __restrict__ post_w,
+    const __half* __restrict__ next_w,
+    PeerPushPtrs ptrs,
+    uint32_t* __restrict__ d_epoch,
+    int M, int H, float post_eps, float next_eps) {
+  __shared__ float s_warps[16];
+  const uint32_t epoch = d_epoch[blockIdx.x];
+  const size_t epoch_off = (size_t)epoch * kNumGPU * kPushRankBytes;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int h_u4 = H >> 3;
+
+  const uint4* src_base = reinterpret_cast<const uint4*>(inp);
+  uint4* res_base = reinterpret_cast<uint4*>(residual);
+  uint4* out_base = reinterpret_cast<uint4*>(hidden_out);
+  const uint4* pw_u4 = reinterpret_cast<const uint4*>(post_w);
+  const uint4* nw_u4 = reinterpret_cast<const uint4*>(next_w);
+  uint4* push1 = reinterpret_cast<uint4*>(ptrs.push1 + epoch_off);
+  uint4* push2 = reinterpret_cast<uint4*>(ptrs.push2 + epoch_off);
+  uint4* push3 = reinterpret_cast<uint4*>(ptrs.push3 + epoch_off);
+  uint4* poll1 = reinterpret_cast<uint4*>(ptrs.poll1 + epoch_off);
+  uint4* poll2 = reinterpret_cast<uint4*>(ptrs.poll2 + epoch_off);
+  uint4* poll3 = reinterpret_cast<uint4*>(ptrs.poll3 + epoch_off);
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  for (int m = static_cast<int>(blockIdx.x); m < M; m += kPushCTAs) {
+    const size_t row_off = static_cast<size_t>(m) * h_u4;
+    float v[16];
+    float ss1 = 0.0f;
+    uint4 my_raw_buf[2];
+
+    // Phase 1: Issue ALL NVLink pushes for both halves BEFORE polling (1 RTT instead of 2!)
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t o = row_off + idx;
+        const uint4 my_raw = src_base[o];
+        my_raw_buf[it] = my_raw;
+        const uint4 my_nz = clear_pos_zero_u4(my_raw);
+        st_vol_u4(push1 + o, my_nz);
+        st_vol_u4(push2 + o, my_nz);
+        st_vol_u4(push3 + o, my_nz);
+      }
+    }
+
+    // Phase 2: Poll peers (both halves arrive pipelined over NVLink), clear, and reduce
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t o = row_off + idx;
+        uint4 v1, v2, v3;
+        while (true) {
+          v1 = ld_vol_u4(poll1 + o);
+          v2 = ld_vol_u4(poll2 + o);
+          v3 = ld_vol_u4(poll3 + o);
+          if (!has_pos_zero_u4(v1) && !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) break;
+        }
+        st_vol_u4(poll1 + o, z4);
+        st_vol_u4(poll2 + o, z4);
+        st_vol_u4(poll3 + o, z4);
+        float tmp[8];
+        sum4_u4_to_f32(my_raw_buf[it], v1, v2, v3, tmp);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          v[it * 8 + j] = tmp[j];
+          ss1 += tmp[j] * tmp[j];
+        }
+      }
+    }
+    const float inv1 = rsqrtf(nv2_block_sum_512(ss1, s_warps) / static_cast<float>(H) + post_eps);
+
+    float ss2 = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t o = row_off + idx;
+        const uint4 ru = res_base[o];
+        const uint4 pwu = __ldg(pw_u4 + idx);
+        const __half2* rp = reinterpret_cast<const __half2*>(&ru);
+        const __half2* wp = reinterpret_cast<const __half2*>(&pwu);
+        __half2 res_h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 rf = __half22float2(rp[j]);
+          const float2 wf = __half22float2(wp[j]);
+          const float a = rf.x + v[it * 8 + j * 2 + 0] * inv1 * (1.0f + wf.x);
+          const float b = rf.y + v[it * 8 + j * 2 + 1] * inv1 * (1.0f + wf.y);
+          res_h2[j] = __floats2half2_rn(a, b);
+          const float2 rq = __half22float2(res_h2[j]);
+          v[it * 8 + j * 2 + 0] = rq.x;
+          v[it * 8 + j * 2 + 1] = rq.y;
+          ss2 += rq.x * rq.x + rq.y * rq.y;
+        }
+        res_base[o] = *reinterpret_cast<const uint4*>(res_h2);
+      }
+    }
+    const float inv2 = rsqrtf(nv2_block_sum_512(ss2, s_warps) / static_cast<float>(H) + next_eps);
+
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t o = row_off + idx;
+        const uint4 nwu = __ldg(nw_u4 + idx);
+        const __half2* wp = reinterpret_cast<const __half2*>(&nwu);
+        __half2 out_h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 wf = __half22float2(wp[j]);
+          const float sx = NEXT_GEMMA ? (1.0f + wf.x) : wf.x;
+          const float sy = NEXT_GEMMA ? (1.0f + wf.y) : wf.y;
+          out_h2[j] = __floats2half2_rn(
+              v[it * 8 + j * 2 + 0] * inv2 * sx,
+              v[it * 8 + j * 2 + 1] * inv2 * sy);
+        }
+        out_base[o] = *reinterpret_cast<const uint4*>(out_h2);
+      }
+    }
+    if (m + kPushCTAs < M) __syncthreads();
+  }
+
+  if (tid == 0) {
+    d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
+template <bool NEXT_GEMMA>
+__global__ void __launch_bounds__(512, 2)
+nv2_2shot_sp4_sandwich_norm_f16_kernel(
+    const __half* __restrict__ inp,
+    __half* __restrict__ residual,
+    __half* __restrict__ hidden_out,
+    const __half* __restrict__ post_w,
+    const __half* __restrict__ next_w,
+    PullPtrs ptrs,
+    uint32_t* __restrict__ d_step,
+    int rank, int M, int M_shard, int H,
+    float post_eps, float next_eps) {
+  __shared__ float s_warps[16];
+  const uint32_t step1 = d_step[blockIdx.x];
+  const uint32_t slot1 = step1 % kPullSlots;
+  const size_t slot1_off = (size_t)slot1 * kPullSlotBytes;
+  const uint32_t step2 = step1 + 1u;
+  const uint32_t slot2 = step2 % kPullSlots;
+  const size_t slot2_off = (size_t)slot2 * kPullSlotBytes;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int h_u4 = H >> 3;
+  const size_t shard_u4 = static_cast<size_t>(M_shard) * h_u4;
+  const int p1 = (rank + 1) & 3;
+  const int p2 = (rank + 2) & 3;
+  const int p3 = (rank + 3) & 3;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  const uint4* src_u4 = reinterpret_cast<const uint4*>(inp);
+  uint4* d1 = reinterpret_cast<uint4*>(ptrs.data[p1] + slot1_off) + static_cast<size_t>(rank) * shard_u4;
+  uint4* d2 = reinterpret_cast<uint4*>(ptrs.data[p2] + slot1_off) + static_cast<size_t>(rank) * shard_u4;
+  uint4* d3 = reinterpret_cast<uint4*>(ptrs.data[p3] + slot1_off) + static_cast<size_t>(rank) * shard_u4;
+
+  // Shot 1: Direct 3-peer NV2 Push Reduce-Scatter
+  for (int r = static_cast<int>(blockIdx.x); r < M_shard; r += kPullCTAs) {
+    const int m1 = p1 * M_shard + r;
+    const int m2 = p2 * M_shard + r;
+    const int m3 = p3 * M_shard + r;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t dst_off = static_cast<size_t>(r) * h_u4 + idx;
+        d1[dst_off] = (m1 < M) ? src_u4[static_cast<size_t>(m1) * h_u4 + idx] : z4;
+        d2[dst_off] = (m2 < M) ? src_u4[static_cast<size_t>(m2) * h_u4 + idx] : z4;
+        d3[dst_off] = (m3 < M) ? src_u4[static_cast<size_t>(m3) * h_u4 + idx] : z4;
+      }
+    }
+  }
+
+  grid_p2p_barrier(ptrs, rank, step1);
+
+  const uint4* s1_base = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot1_off) + static_cast<size_t>(p1) * shard_u4;
+  const uint4* s2_base = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot1_off) + static_cast<size_t>(p2) * shard_u4;
+  const uint4* s3_base = reinterpret_cast<const uint4*>(ptrs.data[rank] + slot1_off) + static_cast<size_t>(p3) * shard_u4;
+  uint4* my_slot2 = reinterpret_cast<uint4*>(ptrs.data[rank] + slot2_off);
+  uint4* res_u4 = reinterpret_cast<uint4*>(residual);
+  uint4* out_u4 = reinterpret_cast<uint4*>(hidden_out);
+  const uint4* pw_u4 = reinterpret_cast<const uint4*>(post_w);
+  const uint4* nw_u4 = reinterpret_cast<const uint4*>(next_w);
+
+  // Local 800 GB/s HBM2: Reduce 4 shards + Post-Norm + Residual Add + Next-Norm on M_shard rows!
+  for (int r = static_cast<int>(blockIdx.x); r < M_shard; r += kPullCTAs) {
+    const int m0 = rank * M_shard + r;
+    const bool valid_row = (m0 < M);
+    float v[16];
+    float ss1 = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (valid_row && idx < h_u4) {
+        const size_t r_off = static_cast<size_t>(r) * h_u4 + idx;
+        const size_t m_off = static_cast<size_t>(m0) * h_u4 + idx;
+        float tmp[8];
+        sum4_u4_to_f32(src_u4[m_off], s1_base[r_off], s2_base[r_off], s3_base[r_off], tmp);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          v[it * 8 + j] = tmp[j];
+          ss1 += tmp[j] * tmp[j];
+        }
+      }
+    }
+    const float inv1 = rsqrtf(nv2_block_sum_512(ss1, s_warps) / static_cast<float>(H) + post_eps);
+
+    float ss2 = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (valid_row && idx < h_u4) {
+        const size_t m_off = static_cast<size_t>(m0) * h_u4 + idx;
+        const uint4 ru = res_u4[m_off];
+        const uint4 pwu = __ldg(pw_u4 + idx);
+        const __half2* rp = reinterpret_cast<const __half2*>(&ru);
+        const __half2* wp = reinterpret_cast<const __half2*>(&pwu);
+        __half2 res_h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 rf = __half22float2(rp[j]);
+          const float2 wf = __half22float2(wp[j]);
+          const float a = rf.x + v[it * 8 + j * 2 + 0] * inv1 * (1.0f + wf.x);
+          const float b = rf.y + v[it * 8 + j * 2 + 1] * inv1 * (1.0f + wf.y);
+          res_h2[j] = __floats2half2_rn(a, b);
+          const float2 rq = __half22float2(res_h2[j]);
+          v[it * 8 + j * 2 + 0] = rq.x;
+          v[it * 8 + j * 2 + 1] = rq.y;
+          ss2 += rq.x * rq.x + rq.y * rq.y;
+        }
+        res_u4[m_off] = *reinterpret_cast<const uint4*>(res_h2);
+      }
+    }
+    const float inv2 = rsqrtf(nv2_block_sum_512(ss2, s_warps) / static_cast<float>(H) + next_eps);
+
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (valid_row && idx < h_u4) {
+        const size_t r_off = static_cast<size_t>(r) * h_u4 + idx;
+        const size_t m_off = static_cast<size_t>(m0) * h_u4 + idx;
+        const uint4 nwu = __ldg(nw_u4 + idx);
+        const __half2* wp = reinterpret_cast<const __half2*>(&nwu);
+        __half2 out_h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 wf = __half22float2(wp[j]);
+          const float sx = NEXT_GEMMA ? (1.0f + wf.x) : wf.x;
+          const float sy = NEXT_GEMMA ? (1.0f + wf.y) : wf.y;
+          out_h2[j] = __floats2half2_rn(
+              v[it * 8 + j * 2 + 0] * inv2 * sx,
+              v[it * 8 + j * 2 + 1] * inv2 * sy);
+        }
+        const uint4 y_u4 = *reinterpret_cast<const uint4*>(out_h2);
+        out_u4[m_off] = y_u4;
+        my_slot2[r_off] = y_u4;
+      }
+    }
+    if (r + kPullCTAs < M_shard) __syncthreads();
+  }
+
+  // Shot 2: 3-peer NV2 Pull AllGather of hidden_out -> full [M, H]!
+  grid_p2p_barrier(ptrs, rank, step2);
+
+  const uint4* ps1 = reinterpret_cast<const uint4*>(ptrs.data[p1] + slot2_off);
+  const uint4* ps2 = reinterpret_cast<const uint4*>(ptrs.data[p2] + slot2_off);
+  const uint4* ps3 = reinterpret_cast<const uint4*>(ptrs.data[p3] + slot2_off);
+  for (int r = static_cast<int>(blockIdx.x); r < M_shard; r += kPullCTAs) {
+    const int m1 = p1 * M_shard + r;
+    const int m2 = p2 * M_shard + r;
+    const int m3 = p3 * M_shard + r;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t r_off = static_cast<size_t>(r) * h_u4 + idx;
+        const uint4 g1 = ps1[r_off];
+        const uint4 g2 = ps2[r_off];
+        const uint4 g3 = ps3[r_off];
+        if (m1 < M) out_u4[static_cast<size_t>(m1) * h_u4 + idx] = g1;
+        if (m2 < M) out_u4[static_cast<size_t>(m2) * h_u4 + idx] = g2;
+        if (m3 < M) out_u4[static_cast<size_t>(m3) * h_u4 + idx] = g3;
+      }
+    }
+  }
+
+  if (tid == 0) {
+    d_step[blockIdx.x] = step1 + 2u;
+  }
+}
+
+
+// Receive-only companion for DirectPush GEMV/HMMA epilogue (o_proj & down_proj write
+// directly into peer push1/2/3 + local push0_self during GEMM across all 80 SMs!).
+template <bool NEXT_GEMMA>
+__global__ void __launch_bounds__(512, 2)
+nv2_recv_ar_sandwich_norm_f16_kernel(
+    __half* __restrict__ residual,
+    __half* __restrict__ hidden_out,
+    const __half* __restrict__ post_w,
+    const __half* __restrict__ next_w,
+    PeerPushPtrs ptrs,
+    const uint8_t* __restrict__ self_push_base,
+    uint32_t* __restrict__ d_epoch,
+    int M, int H,
+    float post_eps, float next_eps) {
+  __shared__ float s_warps[16];
+  const uint32_t epoch = d_epoch[blockIdx.x];
+  const size_t epoch_off = static_cast<size_t>(epoch) * kNumGPU * kPushRankBytes;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int h_u4 = H >> 3;
+
+  const uint4* self_base = reinterpret_cast<const uint4*>(self_push_base + epoch_off);
+  uint4* res_base = reinterpret_cast<uint4*>(residual);
+  uint4* out_base = reinterpret_cast<uint4*>(hidden_out);
+  const uint4* pw_u4 = reinterpret_cast<const uint4*>(post_w);
+  const uint4* nw_u4 = reinterpret_cast<const uint4*>(next_w);
+  uint4* poll1 = reinterpret_cast<uint4*>(ptrs.poll1 + epoch_off);
+  uint4* poll2 = reinterpret_cast<uint4*>(ptrs.poll2 + epoch_off);
+  uint4* poll3 = reinterpret_cast<uint4*>(ptrs.poll3 + epoch_off);
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  for (int m = static_cast<int>(blockIdx.x); m < M; m += kPushCTAs) {
+    const size_t row_off = static_cast<size_t>(m) * h_u4;
+    float v[16];
+    float ss1 = 0.0f;
+
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t o = row_off + idx;
+        const uint4 my_raw = self_base[o];
+        uint4 v1, v2, v3;
+        while (true) {
+          v1 = ld_vol_u4(poll1 + o);
+          v2 = ld_vol_u4(poll2 + o);
+          v3 = ld_vol_u4(poll3 + o);
+          if (!has_pos_zero_u4(v1) && !has_pos_zero_u4(v2) && !has_pos_zero_u4(v3)) break;
+        }
+        st_vol_u4(poll1 + o, z4);
+        st_vol_u4(poll2 + o, z4);
+        st_vol_u4(poll3 + o, z4);
+        float tmp[8];
+        sum4_u4_to_f32(my_raw, v1, v2, v3, tmp);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          v[it * 8 + j] = tmp[j];
+          ss1 += tmp[j] * tmp[j];
+        }
+      }
+    }
+    const float inv1 = rsqrtf(nv2_block_sum_512(ss1, s_warps) / static_cast<float>(H) + post_eps);
+
+    float ss2 = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t o = row_off + idx;
+        const uint4 ru = res_base[o];
+        const uint4 pwu = __ldg(pw_u4 + idx);
+        const __half2* rp = reinterpret_cast<const __half2*>(&ru);
+        const __half2* wp = reinterpret_cast<const __half2*>(&pwu);
+        __half2 res_h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 rf = __half22float2(rp[j]);
+          const float2 wf = __half22float2(wp[j]);
+          const float a = rf.x + v[it * 8 + j * 2 + 0] * inv1 * (1.0f + wf.x);
+          const float b = rf.y + v[it * 8 + j * 2 + 1] * inv1 * (1.0f + wf.y);
+          res_h2[j] = __floats2half2_rn(a, b);
+          const float2 rq = __half22float2(res_h2[j]);
+          v[it * 8 + j * 2 + 0] = rq.x;
+          v[it * 8 + j * 2 + 1] = rq.y;
+          ss2 += rq.x * rq.x + rq.y * rq.y;
+        }
+        res_base[o] = *reinterpret_cast<const uint4*>(res_h2);
+      }
+    }
+    const float inv2 = rsqrtf(nv2_block_sum_512(ss2, s_warps) / static_cast<float>(H) + next_eps);
+
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 512 + tid;
+      if (idx < h_u4) {
+        const size_t o = row_off + idx;
+        const uint4 nwu = __ldg(nw_u4 + idx);
+        const __half2* wp = reinterpret_cast<const __half2*>(&nwu);
+        __half2 out_h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 wf = __half22float2(wp[j]);
+          const float sx = NEXT_GEMMA ? (1.0f + wf.x) : wf.x;
+          const float sy = NEXT_GEMMA ? (1.0f + wf.y) : wf.y;
+          out_h2[j] = __floats2half2_rn(
+              v[it * 8 + j * 2 + 0] * inv2 * sx,
+              v[it * 8 + j * 2 + 1] * inv2 * sy);
+        }
+        out_base[o] = *reinterpret_cast<const uint4*>(out_h2);
+      }
+    }
+    if (m + kPushCTAs < M) __syncthreads();
+  }
+
+  if (tid == 0) {
+    d_epoch[blockIdx.x] = (epoch + 1u == (uint32_t)kPushEpochs) ? 0u : (epoch + 1u);
+  }
+}
+
+std::vector<int64_t> get_push_epilogue_ptrs() {
+  TORCH_CHECK(g_ctx.initialized, "NV2 P2P not initialized");
+  auto ptrs = make_peer_push_ptrs();
+  const size_t my_off = static_cast<size_t>(g_ctx.rank) * kPushRankBytes;
+  uint8_t* self_base = static_cast<uint8_t*>(g_ctx.local_push_data) + my_off;
+  return {
+      reinterpret_cast<int64_t>(self_base),
+      reinterpret_cast<int64_t>(ptrs.push1),
+      reinterpret_cast<int64_t>(ptrs.push2),
+      reinterpret_cast<int64_t>(ptrs.push3),
+      reinterpret_cast<int64_t>(g_ctx.d_push_epoch),
+      static_cast<int64_t>(kNumGPU * kPushRankBytes),
+  };
+}
+
+void nv2_recv_ar_sandwich_norm_f16(
+    torch::Tensor residual,
+    torch::Tensor hidden_out,
+    torch::Tensor post_w,
+    torch::Tensor next_w,
+    double post_eps,
+    double next_eps,
+    bool next_gemma) {
+  c10::cuda::CUDAGuard guard(residual.device());
+  const int M = static_cast<int>(residual.size(0));
+  const int H = static_cast<int>(residual.size(1));
+  TORCH_CHECK(H <= 8192 && (H & 7) == 0, "nv2_recv_ar_sandwich_norm_f16: H must be <=8192 and %8==0");
+  TORCH_CHECK((size_t)M * (size_t)H * 2ull <= kPushRankBytes, "M exceeds NV2 push buffer");
+  if (M <= 0) return;
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  const size_t my_off = static_cast<size_t>(g_ctx.rank) * kPushRankBytes;
+  const uint8_t* self_base = static_cast<const uint8_t*>(g_ctx.local_push_data) + my_off;
+  if (next_gemma) {
+    nv2_recv_ar_sandwich_norm_f16_kernel<true><<<kPushCTAs, 512, 0, stream>>>(
+        reinterpret_cast<__half*>(residual.data_ptr()),
+        reinterpret_cast<__half*>(hidden_out.data_ptr()),
+        reinterpret_cast<const __half*>(post_w.data_ptr()),
+        reinterpret_cast<const __half*>(next_w.data_ptr()),
+        make_peer_push_ptrs(), self_base, g_ctx.d_push_epoch, M, H,
+        static_cast<float>(post_eps), static_cast<float>(next_eps));
+  } else {
+    nv2_recv_ar_sandwich_norm_f16_kernel<false><<<kPushCTAs, 512, 0, stream>>>(
+        reinterpret_cast<__half*>(residual.data_ptr()),
+        reinterpret_cast<__half*>(hidden_out.data_ptr()),
+        reinterpret_cast<const __half*>(post_w.data_ptr()),
+        reinterpret_cast<const __half*>(next_w.data_ptr()),
+        make_peer_push_ptrs(), self_base, g_ctx.d_push_epoch, M, H,
+        static_cast<float>(post_eps), static_cast<float>(next_eps));
+  }
+}
+
+void nv2_push_ar_sandwich_norm_f16(
+    torch::Tensor inp,
+    torch::Tensor residual,
+    torch::Tensor hidden_out,
+    torch::Tensor post_w,
+    torch::Tensor next_w,
+    double post_eps,
+    double next_eps,
+    bool next_gemma) {
+  c10::cuda::CUDAGuard guard(inp.device());
+  const int M = static_cast<int>(inp.size(0));
+  const int H = static_cast<int>(inp.size(1));
+  TORCH_CHECK(H <= 8192 && (H & 7) == 0, "nv2_push_ar_sandwich_norm_f16: H must be <=8192 and %8==0");
+  TORCH_CHECK((size_t)M * (size_t)H * 2ull <= kPushRankBytes, "M exceeds NV2 push buffer");
+  if (M <= 0) return;
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  if (next_gemma) {
+    nv2_push_ar_sandwich_norm_f16_kernel<true><<<kPushCTAs, 512, 0, stream>>>(
+        reinterpret_cast<const __half*>(inp.data_ptr()),
+        reinterpret_cast<__half*>(residual.data_ptr()),
+        reinterpret_cast<__half*>(hidden_out.data_ptr()),
+        reinterpret_cast<const __half*>(post_w.data_ptr()),
+        reinterpret_cast<const __half*>(next_w.data_ptr()),
+        make_peer_push_ptrs(), g_ctx.d_push_epoch, M, H,
+        static_cast<float>(post_eps), static_cast<float>(next_eps));
+  } else {
+    nv2_push_ar_sandwich_norm_f16_kernel<false><<<kPushCTAs, 512, 0, stream>>>(
+        reinterpret_cast<const __half*>(inp.data_ptr()),
+        reinterpret_cast<__half*>(residual.data_ptr()),
+        reinterpret_cast<__half*>(hidden_out.data_ptr()),
+        reinterpret_cast<const __half*>(post_w.data_ptr()),
+        reinterpret_cast<const __half*>(next_w.data_ptr()),
+        make_peer_push_ptrs(), g_ctx.d_push_epoch, M, H,
+        static_cast<float>(post_eps), static_cast<float>(next_eps));
+  }
+}
+
+void nv2_2shot_sp4_sandwich_norm_f16(
+    torch::Tensor inp,
+    torch::Tensor residual,
+    torch::Tensor hidden_out,
+    torch::Tensor post_w,
+    torch::Tensor next_w,
+    double post_eps,
+    double next_eps,
+    bool next_gemma) {
+  c10::cuda::CUDAGuard guard(inp.device());
+  const int M = static_cast<int>(inp.size(0));
+  const int H = static_cast<int>(inp.size(1));
+  const int M_shard = (M + 3) / 4;
+  TORCH_CHECK(H <= 8192 && (H & 7) == 0, "nv2_2shot_sp4_sandwich_norm_f16: H must be <=8192 and %8==0");
+  TORCH_CHECK((size_t)(M_shard * 4) * (size_t)H * 2ull <= kPullSlotBytes, "M exceeds NV2 pull slot");
+  if (M <= 0) return;
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  if (next_gemma) {
+    nv2_2shot_sp4_sandwich_norm_f16_kernel<true><<<kPullCTAs, 512, 0, stream>>>(
+        reinterpret_cast<const __half*>(inp.data_ptr()),
+        reinterpret_cast<__half*>(residual.data_ptr()),
+        reinterpret_cast<__half*>(hidden_out.data_ptr()),
+        reinterpret_cast<const __half*>(post_w.data_ptr()),
+        reinterpret_cast<const __half*>(next_w.data_ptr()),
+        make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M, M_shard, H,
+        static_cast<float>(post_eps), static_cast<float>(next_eps));
+  } else {
+    nv2_2shot_sp4_sandwich_norm_f16_kernel<false><<<kPullCTAs, 512, 0, stream>>>(
+        reinterpret_cast<const __half*>(inp.data_ptr()),
+        reinterpret_cast<__half*>(residual.data_ptr()),
+        reinterpret_cast<__half*>(hidden_out.data_ptr()),
+        reinterpret_cast<const __half*>(post_w.data_ptr()),
+        reinterpret_cast<const __half*>(next_w.data_ptr()),
+        make_pull_ptrs(), g_ctx.d_pull_step, g_ctx.rank, M, M_shard, H,
+        static_cast<float>(post_eps), static_cast<float>(next_eps));
+  }
+}
+
 }  // namespace sglang::sm70_nv2_p2p
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -6312,4 +6904,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nv2_hc_sig_mul_mean_push_ag_gate_zc_f16", &sglang::sm70_nv2_p2p::nv2_hc_sig_mul_mean_push_ag_gate_zc_f16, "Zero-copy ring-view NV2 HC sig_mul_mean push-AG fused with gate_dot4");
   m.def("hc_combine_norm_precomputed_gate_f16", &sglang::sm70_nv2_p2p::hc_combine_norm_precomputed_gate_f16, "HC 4-branch single-read-y combine+norm with precomputed gate");
   m.def("hc_combine_norm_large_m_f16", &sglang::sm70_nv2_p2p::hc_combine_norm_large_m_f16);
+  m.def("nv2_push_ar_sandwich_norm_f16", &sglang::sm70_nv2_p2p::nv2_push_ar_sandwich_norm_f16);
+  m.def("nv2_2shot_sp4_sandwich_norm_f16", &sglang::sm70_nv2_p2p::nv2_2shot_sp4_sandwich_norm_f16);
+  m.def("get_push_epilogue_ptrs", &sglang::sm70_nv2_p2p::get_push_epilogue_ptrs);
+  m.def("nv2_recv_ar_sandwich_norm_f16", &sglang::sm70_nv2_p2p::nv2_recv_ar_sandwich_norm_f16);
 }

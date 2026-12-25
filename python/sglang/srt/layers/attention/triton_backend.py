@@ -147,6 +147,16 @@ class TritonAttnBackend(AttentionBackend):
         self.token_to_kv_pool_allocator = model_runner.token_to_kv_pool_allocator
         self.num_draft_tokens = model_runner.server_args.speculative_num_draft_tokens
         self.speculative_num_steps = model_runner.server_args.speculative_num_steps
+        self.is_dflash_family = bool(model_runner.spec_algorithm.is_dflash_family())
+        _lt = getattr(getattr(model_runner.model_config, 'hf_config', None), 'layer_types', None)
+        self.is_all_swa_dflash_draft = bool(
+            self.is_dflash_family
+            and getattr(model_runner, 'is_draft_worker', False)
+            and self.sliding_window_size is not None
+            and self.sliding_window_size > 0
+            and _lt
+            and all(t == 'sliding_attention' for t in _lt)
+        )
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         # Decode scratch buffers are shared by every layer.  Models such as
         # Laguna use more query heads in SWA layers than in full-attention
@@ -435,9 +445,12 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.device,
         )
-        kv_indptr = self._fill_kv_indptr_and_indices(
-            bs, seq_lens, req_pool_indices, self.cuda_graph_kv_indices
-        )
+        if self.is_all_swa_dflash_draft:
+            kv_indptr = self.kv_indptr[: bs + 1]
+        else:
+            kv_indptr = self._fill_kv_indptr_and_indices(
+                bs, seq_lens, req_pool_indices, self.cuda_graph_kv_indices
+            )
         window_kv_indptr = self.window_kv_indptr
         window_kv_indices = None
         window_num_kv_splits = None
@@ -797,8 +810,18 @@ class TritonAttnBackend(AttentionBackend):
             self.cuda_graph_num_kv_splits = cuda_graph_num_kv_splits_buf
 
         if kv_indices_buf is None:
+            # kv_indices holds sum(seq_lens[:bs]) entries (<= max_bs * max_context_len, NOT
+            # max_num_tokens * max_context_len which overflows 8+ GiB at 1M context with DFLASH!).
+            kv_indices_cap = (
+                1
+                if self.is_all_swa_dflash_draft
+                else min(
+                    max_bs * self.max_context_len,
+                    max(self.max_context_len + max_num_tokens, 4 * 1024 * 1024),
+                )
+            )
             self.cuda_graph_kv_indices = torch.zeros(
-                (max_num_tokens * self.max_context_len),
+                (kv_indices_cap,),
                 dtype=torch.int64,
                 device=self.device,
             )
@@ -806,16 +829,19 @@ class TritonAttnBackend(AttentionBackend):
             self.cuda_graph_kv_indices = kv_indices_buf
 
         if not self.skip_prefill:
+            # DFLASH TARGET_VERIFY uses causal attention (custom_mask=None); avoid 1+ GiB mask alloc!
+            mask_cap = 1 if self.is_dflash_family else (max_num_tokens * self.max_context_len)
             self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_context_len),
+                (mask_cap,),
                 dtype=torch.uint8,
                 device=self.device,
             )
 
         if self.sliding_window_size is not None and self.sliding_window_size > 0:
             if kv_indices_buf is None:
+                win_cap = max_bs * (self.sliding_window_size + int(self.num_draft_tokens or 1))
                 self.cuda_graph_window_kv_indices = torch.zeros(
-                    (max_num_tokens * self.sliding_window_size),
+                    (win_cap,),
                     dtype=torch.int64,
                     device=self.device,
                 )
@@ -1114,6 +1140,48 @@ class TritonAttnBackend(AttentionBackend):
         o_3d = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
         kb = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
         vb = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+        if (
+            self.is_dflash_family
+            and 1 <= self.forward_metadata.max_extend_len <= 32
+            and self.forward_metadata.custom_mask is None
+            and sinks is None
+            and logits_soft_cap == 0.0
+            and layer.xai_temperature_len <= 0
+            and layer.qk_head_dim == 128
+            and layer.v_head_dim == 128
+            and q_3d.dtype == torch.float16
+            and kb.dtype == torch.float16
+            and k_descale == 1.0
+            and v_descale == 1.0
+            and torch.cuda.get_device_capability(q_3d.device)[0] == 7
+        ):
+            from sglang.jit_kernel.sm70_muse_glimmer import dflash_draft_attention_sm70
+            from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
+                mark_dflash_output_scale_consumed,
+                pop_pending_dflash_output_scale,
+            )
+            _p_scale = pop_pending_dflash_output_scale()
+            _out_scale = float(_p_scale) if _p_scale is not None else 1.0
+            if dflash_draft_attention_sm70(
+                q_3d,
+                k.contiguous(),
+                v.contiguous(),
+                o_3d,
+                kb,
+                vb,
+                self.forward_metadata.qo_indptr,
+                kv_indptr,
+                kv_indices,
+                self.forward_metadata.max_extend_len,
+                layer.scaling,
+                window=sliding_window_size,
+                is_causal=causal,
+                out_scale=_out_scale,
+            ):
+                if _p_scale is not None:
+                    mark_dflash_output_scale_consumed()
+                return o
+
         if (
             self.forward_metadata.max_extend_len <= 8
             and self.forward_metadata.custom_mask is None
