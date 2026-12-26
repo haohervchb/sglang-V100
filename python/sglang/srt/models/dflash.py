@@ -1147,8 +1147,7 @@ class DFlashDraftModel(nn.Module):
         target_hidden = self._to_runtime_dtype(target_hidden)
         m = int(target_hidden.shape[0])
         if (
-            m >= 1024
-            and (m % 4 == 0)
+            m >= 256
             and target_hidden.is_cuda
             and target_hidden.dtype == torch.float16
             and not torch.cuda.is_current_stream_capturing()
@@ -1156,18 +1155,60 @@ class DFlashDraftModel(nn.Module):
         ):
             from sglang.jit_kernel import sm70_nv2_p2p as _nv2
 
-            tp_rank = get_tensor_model_parallel_rank()
-            m_loc = m // 4
-            out_dim = int(self.fc.weight.shape[0])
-            out = torch.empty((m, out_dim), dtype=torch.float16, device=target_hidden.device)
-            if _nv2.can_all_gather(out, out[:m_loc]):
-                x_loc = target_hidden[tp_rank * m_loc : (tp_rank + 1) * m_loc]
-                out_loc = self.hidden_norm(
-                    _sm70_fast_linear(x_loc, self.fc.weight, self.fc.bias)
-                ).contiguous()
-                if _nv2.can_all_gather(out, out_loc):
-                    _nv2.all_gather_f16(out, out_loc)
-                    return out
+            if _nv2.is_initialized():
+                tp_rank = get_tensor_model_parallel_rank()
+                out_dim = int(self.fc.weight.shape[0])
+                max_chunk = min(4096, (_nv2.MAX_PULL_BYTES // (out_dim * 2)) // 4 * 4)
+                if max_chunk >= 64:
+                    out = torch.empty(
+                        (m, out_dim), dtype=torch.float16, device=target_hidden.device
+                    )
+                    ok_all = True
+                    for start in range(0, m, max_chunk):
+                        end = min(start + max_chunk, m)
+                        cm = end - start
+                        m_loc = (cm + 3) // 4
+                        r0 = start + tp_rank * m_loc
+                        r1 = min(r0 + m_loc, end)
+                        valid = max(0, r1 - r0)
+                        if valid == m_loc:
+                            x_loc = target_hidden[r0:r1]
+                            out_loc = self.hidden_norm(
+                                _sm70_fast_linear(x_loc, self.fc.weight, self.fc.bias)
+                            ).contiguous()
+                        else:
+                            out_loc = torch.zeros(
+                                (m_loc, out_dim),
+                                dtype=torch.float16,
+                                device=target_hidden.device,
+                            )
+                            if valid > 0:
+                                x_loc = target_hidden[r0:r1]
+                                out_loc[:valid].copy_(
+                                    self.hidden_norm(
+                                        _sm70_fast_linear(
+                                            x_loc, self.fc.weight, self.fc.bias
+                                        )
+                                    )
+                                )
+                        if cm == 4 * m_loc and _nv2.can_all_gather(
+                            out[start:end], out_loc
+                        ):
+                            _nv2.all_gather_f16(out[start:end], out_loc)
+                        else:
+                            gathered = torch.empty(
+                                (4 * m_loc, out_dim),
+                                dtype=torch.float16,
+                                device=target_hidden.device,
+                            )
+                            if _nv2.can_all_gather(gathered, out_loc):
+                                _nv2.all_gather_f16(gathered, out_loc)
+                                out[start:end].copy_(gathered[:cm])
+                            else:
+                                ok_all = False
+                                break
+                    if ok_all:
+                        return out
         if (
             1 <= m <= 512
             and self.fc.bias is None

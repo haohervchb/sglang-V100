@@ -3057,6 +3057,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         """Capture device graphs."""
         self.graph_runner = None
         self.decode_graph_runner = None
+        self.verify_graph_runners = {}
         self.graph_mem_usage = 0
 
         if not self.is_generation:
@@ -3098,23 +3099,61 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 },
             )
             dflash_max_bs = int(os.environ.get("SGLANG_DFLASH_MAX_BS", "0"))
+            dflash_tiered = os.environ.get("SGLANG_DFLASH_TIERED", "0") == "1"
             if (
                 self.device == "cuda"
                 and self.spec_algorithm.is_dflash_family()
                 and dflash_max_bs > 0
             ):
+                _blk = int(self.server_args.speculative_num_draft_tokens or 16)
                 if not self.is_draft_worker:
-                    _blk = int(self.server_args.speculative_num_draft_tokens or 16)
-                    self.decode_graph_runner = CudaGraphRunner(
-                        self,
-                        force_decode_mode=True,
-                        attn_max_num_token_override=dflash_max_bs * _blk,
-                    )
-                    self.graph_runner = CudaGraphRunner(
-                        self,
-                        max_bs_override=dflash_max_bs,
-                        skip_init_attn_cuda_graph_state=True,
-                    )
+                    if dflash_tiered and _blk == 16 and dflash_max_bs >= 8:
+                        self.decode_graph_runner = CudaGraphRunner(
+                            self,
+                            force_decode_mode=True,
+                            attn_max_num_token_override=64,
+                        )
+                        _t4 = [b for b in (5, 6, 8) if b <= dflash_max_bs]
+                        _t3 = [b for b in (10, 12, 14, 16) if b <= dflash_max_bs]
+                        self.verify_graph_runners = {}
+                        self.graph_runner = CudaGraphRunner(
+                            self,
+                            speculative_num_draft_tokens=16,
+                            capture_bs_override=[1, 2],
+                            skip_init_attn_cuda_graph_state=True,
+                        )
+                        self.verify_graph_runners[16] = self.graph_runner
+                        self.verify_graph_runners[8] = CudaGraphRunner(
+                            self,
+                            speculative_num_draft_tokens=8,
+                            capture_bs_override=[3, 4],
+                            skip_init_attn_cuda_graph_state=True,
+                        )
+                        if _t4:
+                            self.verify_graph_runners[4] = CudaGraphRunner(
+                                self,
+                                speculative_num_draft_tokens=4,
+                                capture_bs_override=_t4,
+                                skip_init_attn_cuda_graph_state=True,
+                            )
+                        if _t3:
+                            self.verify_graph_runners[3] = CudaGraphRunner(
+                                self,
+                                speculative_num_draft_tokens=3,
+                                capture_bs_override=_t3,
+                                skip_init_attn_cuda_graph_state=True,
+                            )
+                    else:
+                        self.decode_graph_runner = CudaGraphRunner(
+                            self,
+                            force_decode_mode=True,
+                            attn_max_num_token_override=dflash_max_bs * _blk,
+                        )
+                        self.graph_runner = CudaGraphRunner(
+                            self,
+                            max_bs_override=dflash_max_bs,
+                            skip_init_attn_cuda_graph_state=True,
+                        )
                 else:
                     self.graph_runner = CudaGraphRunner(
                         self,
@@ -3598,14 +3637,20 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 if self.device == "cpu"
                 else forward_batch.forward_mode.is_cuda_graph
             )
-            active_graph_runner = (
-                self.decode_graph_runner
-                if (
-                    forward_batch.forward_mode.is_decode()
-                    and getattr(self, "decode_graph_runner", None) is not None
-                )
-                else self.graph_runner
-            )
+            if (
+                forward_batch.forward_mode.is_decode()
+                and getattr(self, "decode_graph_runner", None) is not None
+            ):
+                active_graph_runner = self.decode_graph_runner
+            elif (
+                forward_batch.forward_mode.is_target_verify()
+                and getattr(self, "verify_graph_runners", None)
+                and forward_batch.batch_size > 0
+            ):
+                _qlen = int(forward_batch.input_ids.shape[0]) // int(forward_batch.batch_size)
+                active_graph_runner = self.verify_graph_runners.get(_qlen, self.graph_runner)
+            else:
+                active_graph_runner = self.graph_runner
             can_run_graph = bool(
                 mode_check()
                 and active_graph_runner

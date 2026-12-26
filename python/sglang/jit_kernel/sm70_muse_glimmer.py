@@ -104,6 +104,7 @@ def load_ext():
                     "-gencode=arch=compute_70,code=sm_70",
                     "-std=c++17",
                 ],
+                extra_ldflags=["-lcublasLt"],
                 verbose=False,
             )
     except Exception as exc:
@@ -183,7 +184,7 @@ def choose_decode_splits(batch_size: int, is_swa: bool) -> int:
         if batch_size <= 16:
             return 5
         if batch_size <= 32:
-            return 3
+            return 2
         if batch_size <= 64:
             return 2
         return 1
@@ -198,7 +199,7 @@ def choose_decode_splits(batch_size: int, is_swa: bool) -> int:
     if batch_size <= 16:
         return 5
     if batch_size <= 32:
-        return 3
+        return 2
     if batch_size <= 64:
         return 2
     return 1
@@ -324,18 +325,43 @@ def w8a16_linear(
     if m <= 192:
         ext.w8a16_decode_linear(x, w_pack, scales, out, int(n_w), bool(fuse_silu_mul), False)
         return out
-    # Chunk large matrices (e.g. 50512-row lm_head at m>64 during TARGET_VERIFY) through the
-    # pre-allocated 133 MB _DEQUANT_WS so CUDA graphs never allocate extra VRAM!
+    # Transposed [K, N] W8 dequant + cuBLASLt(OP_N, OP_N) 256x128 s884gemm (~108 TFLOPs on V100!)
+    use_nn = (n_w & 31) == 0 and (k & 15) == 0 and x.is_contiguous()
+    # Chunk large matrices (e.g. 50512-row lm_head at m>64) through pre-allocated 133 MB _DEQUANT_WS.
     if not fuse_silu_mul and n_w * k > 9984 * 6656:
-        chunk_tiles = 256  # 8192 rows -> 109 MB <= 133 MB _DEQUANT_WS
-        chunk_rows = chunk_tiles * 32
+        chunk_rows = 8192  # 256 tiles -> 109 MB <= 133 MB _DEQUANT_WS
         for r0 in range(0, n_w, chunk_rows):
             r1 = min(r0 + chunk_rows, n_w)
-            t0 = r0 // 32
-            t1 = (r1 + 31) // 32
-            w_f16 = get_dequant_buf(x.device, r1 - r0, k)
-            ext.dequant_packed_u8(w_pack[t0:t1], scales[r0:r1], w_f16)
-            torch.mm(x, w_f16.t(), out=out[:, r0:r1])
+            nc = r1 - r0
+            if use_nn and (nc & 31) == 0:
+                w_kn = get_dequant_buf(x.device, k, nc)
+                ext.dequant_packed_u8_kn(w_pack, scales, w_kn, r0, nc)
+                ext.cublaslt_matmul_nn_f16(x, w_kn, out[:, r0:r1])
+            else:
+                t0 = r0 // 32
+                t1 = (r1 + 31) // 32
+                w_f16 = get_dequant_buf(x.device, nc, k)
+                ext.dequant_packed_u8(w_pack[t0:t1], scales[r0:r1], w_f16)
+                torch.mm(x, w_f16.t(), out=out[:, r0:r1])
+        return out
+    if use_nn:
+        w_kn = get_dequant_buf(x.device, k, n_w)
+        ext.dequant_packed_u8_kn(w_pack, scales, w_kn, 0, n_w)
+        if not fuse_silu_mul:
+            ext.cublaslt_matmul_nn_f16(x, w_kn, out)
+            return out
+        if m <= 2048:
+            tmp = torch.empty((m, n_w), dtype=torch.float16, device=x.device)
+            ext.cublaslt_matmul_nn_f16(x, w_kn, tmp)
+            ext.silu_mul_interleaved32_f16(tmp, out)
+            return out
+        # Strip-mine M in 2048-row slices so 4K/8K prefill peaks at ~39 MiB instead of 156+ MiB.
+        tmp = torch.empty((2048, n_w), dtype=torch.float16, device=x.device)
+        for m0 in range(0, m, 2048):
+            m1 = min(m0 + 2048, m)
+            cur = tmp[: m1 - m0]
+            ext.cublaslt_matmul_nn_f16(x[m0:m1], w_kn, cur)
+            ext.silu_mul_interleaved32_f16(cur, out[m0:m1])
         return out
     w_f16 = get_dequant_buf(x.device, n_w, k)
     ext.dequant_packed_u8(w_pack, scales, w_f16)
@@ -346,7 +372,6 @@ def w8a16_linear(
         tmp = torch.mm(x, w_f16.t())
         ext.silu_mul_interleaved32_f16(tmp, out)
         return out
-    # Strip-mine M in 2048-row slices so 8K/16K prefill peaks at ~39 MiB instead of 156+ MiB.
     for m0 in range(0, m, 2048):
         m1 = min(m0 + 2048, m)
         tmp = torch.mm(x[m0:m1], w_f16.t())
@@ -625,3 +650,47 @@ def dflash_draft_attention_sm70(
         float(out_scale),
     )
     return True
+
+
+_PREFILL_ATTN_WS: dict[int, torch.Tensor] = {}
+
+
+def _get_prefill_attn_ws(device: torch.device) -> torch.Tensor:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    ws = _PREFILL_ATTN_WS.get(idx)
+    if ws is None:
+        # 32 MiB FP32 split-K workspace for direct-paged prefill attention.
+        ws = torch.empty((8 * 1024 * 1024,), dtype=torch.float32, device=device)
+        _PREFILL_ATTN_WS[idx] = ws
+    return ws
+
+
+def paged_prefill_gated_attn_d128(
+    q: torch.Tensor,
+    qkvg: Optional[torch.Tensor],
+    out: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    r2t_row: torch.Tensor,
+    full_to_swa_map: Optional[torch.Tensor],
+    q_len: int,
+    kv_len: int,
+    sliding_window: int,
+    softmax_scale: float,
+) -> None:
+    ext = load_ext()
+    ws = _get_prefill_attn_ws(q.device)
+    ext.paged_prefill_gated_attn_d128(
+        q,
+        qkvg,
+        out,
+        k_cache,
+        v_cache,
+        r2t_row,
+        full_to_swa_map,
+        ws,
+        int(q_len),
+        int(kv_len),
+        int(sliding_window),
+        float(softmax_scale),
+    )

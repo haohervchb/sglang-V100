@@ -176,7 +176,16 @@ class DFlashWorkerV2(DFlashWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._selector_graph_sampler: Optional[_DFlash2GraphSampler] = None
+        self._selector_graph_samplers: dict[int, _DFlash2GraphSampler] = {}
+        self._active_capture_sampler: Optional[_DFlash2GraphSampler] = None
+        self._tier_block_bufs: dict[int, tuple] = {}
+        self._tier_spec_infos: dict[int, DFlashVerifyInput] = {}
         self.max_spec_bs: int = int(os.environ.get("SGLANG_DFLASH_MAX_BS", "0"))
+        self._tiered_blocks: bool = (
+            os.environ.get("SGLANG_DFLASH_TIERED", "0") == "1"
+            and int(self.block_size) == 16
+            and self.max_spec_bs >= 8
+        )
         self._bypass_ones_buf: Optional[torch.Tensor] = None
 
         if (
@@ -193,18 +202,6 @@ class DFlashWorkerV2(DFlashWorker):
                 self.draft_model.lm_head = lm_head
                 if hasattr(self.draft_model, "maybe_init_sm70_w8_lm_head"):
                     self.draft_model.maybe_init_sm70_w8_lm_head()
-                graph_bs = server_args.cuda_graph_bs or [
-                    server_args.cuda_graph_max_bs or 1
-                ]
-                _sel_max_bs = max(int(value) for value in graph_bs)
-                if self.max_spec_bs > 0:
-                    _sel_max_bs = min(_sel_max_bs, self.max_spec_bs)
-                self._selector_graph_sampler = _DFlash2GraphSampler(
-                    draft_model=self.draft_model,
-                    block_size=self.block_size,
-                    max_bs=_sel_max_bs,
-                    device=self.device,
-                )
 
                 def _capture_selector(_runner, out, forward_batch, _num_tokens):
                     hidden_states = getattr(out, "hidden_states", None)
@@ -212,21 +209,84 @@ class DFlashWorkerV2(DFlashWorker):
                         raise RuntimeError(
                             "DFlash2 graph selector requires draft hidden states."
                         )
-                    assert self._selector_graph_sampler is not None
-                    self._selector_graph_sampler(hidden_states, forward_batch.input_ids)
+                    _samp = self._active_capture_sampler or self._selector_graph_sampler
+                    assert _samp is not None
+                    _samp(hidden_states, forward_batch.input_ids)
 
                 self.draft_model_runner.capture_tail_hooks.append(_capture_selector)
 
             self.draft_model_runner.server_args.disable_cuda_graph = False
             self.draft_worker.server_args.disable_cuda_graph = False
-            self.draft_model_runner.init_device_graphs()
-            if self.tp_rank == 0:
-                message = (
-                    "DFlash2 selector folded into the draft CUDA graph."
-                    if self._selector_graph_sampler is not None
-                    else "DFLASH draft CUDA graph initialized after worker setup."
-                )
-                logger.info(message)
+            if self._tiered_blocks:
+                from sglang.srt.model_executor.cuda_graph_runner import CudaGraphRunner
+
+                _t3 = [b for b in (10, 12, 14, 16) if b <= self.max_spec_bs]
+                _t4 = [b for b in (5, 6, 8) if b <= self.max_spec_bs]
+                tiers = []
+                if _t3:
+                    tiers.append((3, _t3))
+                if _t4:
+                    tiers.append((4, _t4))
+                tiers.append((8, [3, 4]))
+                tiers.append((16, [1, 2]))
+                self.draft_model_runner.verify_graph_runners = {}
+                for ti, (blk, bs_list) in enumerate(tiers):
+                    if hasattr(self.draft_model, "set_block_size"):
+                        self.draft_model.set_block_size(blk)
+                    if self.selector is not None:
+                        _samp = _DFlash2GraphSampler(
+                            draft_model=self.draft_model,
+                            block_size=blk,
+                            max_bs=max(bs_list),
+                            device=self.device,
+                        )
+                        self._selector_graph_samplers[blk] = _samp
+                        self._active_capture_sampler = _samp
+                        if blk == int(self.block_size):
+                            self._selector_graph_sampler = _samp
+                    runner = CudaGraphRunner(
+                        self.draft_model_runner,
+                        speculative_num_draft_tokens=blk,
+                        capture_bs_override=bs_list,
+                        skip_init_attn_cuda_graph_state=(ti > 0),
+                        attn_max_bs_override=self.max_spec_bs,
+                        attn_max_num_token_override=64,
+                    )
+                    self.draft_model_runner.verify_graph_runners[blk] = runner
+                    if blk == int(self.block_size):
+                        self.draft_model_runner.graph_runner = runner
+                if hasattr(self.draft_model, "set_block_size"):
+                    self.draft_model.set_block_size(int(self.block_size))
+                self._active_capture_sampler = None
+                if self.tp_rank == 0:
+                    logger.info(
+                        "DFlash2 tiered CUDA graphs captured: %s (selector folded).",
+                        [(b, l) for b, l in tiers],
+                    )
+            else:
+                if self.selector is not None:
+                    graph_bs = server_args.cuda_graph_bs or [
+                        server_args.cuda_graph_max_bs or 1
+                    ]
+                    _sel_max_bs = max(int(value) for value in graph_bs)
+                    if self.max_spec_bs > 0:
+                        _sel_max_bs = min(_sel_max_bs, self.max_spec_bs)
+                    self._selector_graph_sampler = _DFlash2GraphSampler(
+                        draft_model=self.draft_model,
+                        block_size=self.block_size,
+                        max_bs=_sel_max_bs,
+                        device=self.device,
+                    )
+                    self._active_capture_sampler = self._selector_graph_sampler
+                self.draft_model_runner.init_device_graphs()
+                self._active_capture_sampler = None
+                if self.tp_rank == 0:
+                    message = (
+                        "DFlash2 selector folded into the draft CUDA graph."
+                        if self._selector_graph_sampler is not None
+                        else "DFLASH draft CUDA graph initialized after worker setup."
+                    )
+                    logger.info(message)
 
     @property
     def spec_v2_attn_backends(self) -> tuple:
@@ -308,6 +368,51 @@ class DFlashWorkerV2(DFlashWorker):
             )
             self._warned_sampling_fallback = True
 
+    def _select_eff_block(self, bs: int) -> int:
+        if not self._tiered_blocks:
+            return int(self.block_size)
+        if bs <= 2:
+            return 16
+        if bs <= 4:
+            return 8
+        if bs <= 8:
+            return 4
+        return 3
+
+    def _get_tier_block_buffers(self, bs: int, eff_block: int):
+        entry = self._tier_block_bufs.get(eff_block)
+        if entry is None or entry[0].shape[0] < bs:
+            cap = max(bs, self.max_spec_bs if self.max_spec_bs > 0 else 16)
+            dev = self.device
+            entry = (
+                torch.empty((cap, eff_block), dtype=torch.int64, device=dev),
+                torch.empty((cap, eff_block), dtype=torch.int64, device=dev),
+                torch.empty((cap, eff_block), dtype=torch.int64, device=dev),
+                torch.empty((cap, eff_block), dtype=torch.int64, device=dev),
+                torch.arange(eff_block, dtype=torch.int64, device=dev).unsqueeze(0),
+            )
+            self._tier_block_bufs[eff_block] = entry
+        return (
+            entry[0][:bs],
+            entry[1][:bs],
+            entry[2][:bs],
+            entry[3][:bs],
+            entry[4],
+        )
+
+    def _get_tier_draft_spec_info(self, eff_block: int) -> DFlashVerifyInput:
+        info = self._tier_spec_infos.get(eff_block)
+        if info is None:
+            info = DFlashVerifyInput(
+                draft_token=None,
+                positions=None,
+                draft_token_num=eff_block,
+                custom_mask=None,
+                capture_hidden_mode=CaptureHiddenMode.NULL,
+            )
+            self._tier_spec_infos[eff_block] = info
+        return info
+
     def _populate_draft_tokens(
         self,
         *,
@@ -317,24 +422,23 @@ class DFlashWorkerV2(DFlashWorker):
         draft_tokens: torch.Tensor,
         can_run_graph: bool = False,
         sampling_info=None,
+        eff_block: Optional[int] = None,
+        active_sampler: Optional[_DFlash2GraphSampler] = None,
     ) -> None:
-        """Populate the target verification chain from draft hidden states.
-
-        Plain DFlash predicts positions 1..N from the preceding masked block.
-        DSpark overrides this hook because its Markov head predicts gamma tokens
-        from all gamma draft positions.
-        """
-        if int(draft_hidden.shape[1]) != int(self.block_size):
+        """Populate the target verification chain from draft hidden states."""
+        _eb = int(eff_block) if eff_block is not None else int(self.block_size)
+        if int(draft_hidden.shape[1]) != _eb:
             raise ValueError(
                 "DFLASH draft forward width must match its verify width, got "
-                f"{draft_hidden.shape[1]} and {self.block_size}."
+                f"{draft_hidden.shape[1]} and {_eb}."
             )
-        if self._selector_graph_sampler is not None and can_run_graph:
-            draft_next = self._selector_graph_sampler.out[: draft_hidden.shape[0]]
+        _samp = active_sampler if active_sampler is not None else self._selector_graph_sampler
+        if _samp is not None and can_run_graph:
+            draft_next = _samp.out[: draft_hidden.shape[0]]
             if sampling_info is not None and not sampling_info.is_all_greedy:
                 self._selector_sample = (
-                    self._selector_graph_sampler.candidate_out[: draft_hidden.shape[0]],
-                    self._selector_graph_sampler.q_out[: draft_hidden.shape[0]],
+                    _samp.candidate_out[: draft_hidden.shape[0]],
+                    _samp.q_out[: draft_hidden.shape[0]],
                 )
             else:
                 self._selector_sample = None
@@ -499,8 +603,15 @@ class DFlashWorkerV2(DFlashWorker):
         # Adaptive high-concurrency bypass: on dense models where M = bs * block_size
         # crosses the GPU compute wall (e.g. C >= 8 on V100), bypass DFlash draft+verify
         # and run a 1-token target-only ForwardMode.DECODE CUDA graph step instead.
+        _non_greedy_high_bs = (
+            self._tiered_blocks
+            and bs >= 9
+            and batch.sampling_info is not None
+            and not batch.sampling_info.is_all_greedy
+        )
         if self.max_spec_bs > 0 and (
             bs > self.max_spec_bs
+            or _non_greedy_high_bs
             or any(getattr(_r, "_dflash_bypass_dirty", False) for _r in batch.reqs)
         ):
             for _r in batch.reqs:
@@ -580,20 +691,29 @@ class DFlashWorkerV2(DFlashWorker):
                 "DFLASH requires the target model to expose `lm_head` with `weight`."
             )
 
-        block_size = int(self.block_size)
-        draft_forward_size = int(getattr(self, "draft_forward_size", block_size))
+        eff_block = self._select_eff_block(bs)
+        block_size = eff_block
+        draft_forward_size = (
+            eff_block if self._tiered_blocks else int(getattr(self, "draft_forward_size", block_size))
+        )
         self._ensure_draft_block_buffers(bs)
-        assert self._draft_block_ids_buf is not None
-        assert self._draft_block_positions_buf is not None
-        assert self._draft_block_tokens_buf is not None
-        assert self._draft_verify_out_cache_loc_buf is not None
-        assert self._draft_block_end_buf is not None
         assert self._draft_seq_lens_cpu_buf is not None
 
-        block_ids = self._draft_block_ids_buf[:bs]
         prefix_lens = batch.seq_lens
-        positions_2d = self._draft_block_positions_buf[:bs]
-        verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+        if eff_block != int(self.block_size):
+            block_ids, positions_2d, draft_tokens_tier, verify_out_cache_loc_2d, _pos_off = (
+                self._get_tier_block_buffers(bs, eff_block)
+            )
+        else:
+            assert self._draft_block_ids_buf is not None
+            assert self._draft_block_positions_buf is not None
+            assert self._draft_block_tokens_buf is not None
+            assert self._draft_verify_out_cache_loc_buf is not None
+            block_ids = self._draft_block_ids_buf[:bs]
+            positions_2d = self._draft_block_positions_buf[:bs]
+            draft_tokens_tier = self._draft_block_tokens_buf[:bs]
+            verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+            _pos_off = self._block_pos_offsets
         if self._use_triton_prepare_block:
             try:
                 _prepare_dflash_draft_block_unchecked(
@@ -616,7 +736,7 @@ class DFlashWorkerV2(DFlashWorker):
                 block_ids[:, 0].copy_(draft_input.bonus_tokens)
                 torch.add(
                     prefix_lens.unsqueeze(1),
-                    self._block_pos_offsets,
+                    _pos_off,
                     out=positions_2d,
                 )
                 end_offset = prefix_lens + block_size
@@ -729,12 +849,23 @@ class DFlashWorkerV2(DFlashWorker):
             positions=draft_positions,
             input_embeds=input_embeds,
             spec_algorithm=self.model_runner.spec_algorithm,
-            spec_info=self._draft_block_spec_info,
+            spec_info=(
+                self._get_tier_draft_spec_info(eff_block)
+                if eff_block != int(self.block_size)
+                else self._draft_block_spec_info
+            ),
             capture_hidden_mode=CaptureHiddenMode.NULL,
         )
 
-        if self._selector_graph_sampler is not None:
-            self._selector_graph_sampler.stage_sampling_params(
+        if self._tiered_blocks and hasattr(self.draft_model, "set_block_size"):
+            self.draft_model.set_block_size(eff_block)
+        _active_sampler = (
+            self._selector_graph_samplers.get(eff_block)
+            if self._tiered_blocks
+            else self._selector_graph_sampler
+        )
+        if _active_sampler is not None:
+            _active_sampler.stage_sampling_params(
                 bs=bs, sampling_info=batch.sampling_info
             )
 
@@ -747,7 +878,7 @@ class DFlashWorkerV2(DFlashWorker):
             raise RuntimeError("DFLASH draft model returned no hidden states.")
         draft_hidden = draft_hidden.view(bs, draft_forward_size, -1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
+        draft_tokens = draft_tokens_tier
         self._populate_draft_tokens(
             draft_hidden=draft_hidden,
             block_ids=block_ids,
@@ -755,6 +886,8 @@ class DFlashWorkerV2(DFlashWorker):
             draft_tokens=draft_tokens,
             can_run_graph=draft_out.can_run_graph,
             sampling_info=batch.sampling_info,
+            eff_block=eff_block,
+            active_sampler=_active_sampler,
         )
 
         # --- 2) Target verify.
@@ -765,7 +898,7 @@ class DFlashWorkerV2(DFlashWorker):
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
             positions=positions,
-            draft_token_num=int(self.block_size),
+            draft_token_num=eff_block,
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
@@ -841,7 +974,7 @@ class DFlashWorkerV2(DFlashWorker):
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
                 sampling_info=sampling_info,
-                draft_token_num=int(self.block_size),
+                draft_token_num=eff_block,
             )
 
         candidates = draft_tokens
@@ -897,22 +1030,19 @@ class DFlashWorkerV2(DFlashWorker):
                 tp_group=get_tp_group(),
             )
             commit_lens = accept_len.to(torch.int32) + 1  # [bs]
-            out_tokens = torch.empty(
+            out_tokens = torch.zeros(
                 (bs, int(self.block_size)), dtype=torch.int64, device=device
             )
-            if int(self.block_size) > 1:
-                out_tokens[:, : int(self.block_size) - 1].copy_(candidates[:, 1:])
-            out_tokens[:, int(self.block_size) - 1].fill_(0)
+            if eff_block > 1:
+                out_tokens[:, : eff_block - 1].copy_(candidates[:, 1:])
             out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus[:, None])
         else:
             if logits_output.greedy_token_ids is not None:
-                target_predict = logits_output.greedy_token_ids.view(
-                    bs, int(self.block_size)
-                )
+                target_predict = logits_output.greedy_token_ids.view(bs, eff_block)
             else:
                 target_predict = torch.argmax(
                     logits_output.next_token_logits, dim=-1
-                ).view(bs, int(self.block_size))
+                ).view(bs, eff_block)
             if self._use_triton_accept_bonus:
                 try:
                     (
@@ -943,16 +1073,13 @@ class DFlashWorkerV2(DFlashWorker):
                         target_predict=target_predict,
                     )
                     commit_lens = accept_len.to(torch.int32) + 1  # [bs]
-                    out_tokens = torch.empty(
+                    out_tokens = torch.zeros(
                         (bs, int(self.block_size)),
                         dtype=torch.int64,
                         device=device,
                     )
-                    if int(self.block_size) > 1:
-                        out_tokens[:, : int(self.block_size) - 1].copy_(
-                            candidates[:, 1:]
-                        )
-                    out_tokens[:, int(self.block_size) - 1].fill_(0)
+                    if eff_block > 1:
+                        out_tokens[:, : eff_block - 1].copy_(candidates[:, 1:])
                     out_tokens.scatter_(
                         1, accept_len.to(torch.int64)[:, None], bonus[:, None]
                     )
@@ -962,12 +1089,11 @@ class DFlashWorkerV2(DFlashWorker):
                     target_predict=target_predict,
                 )
                 commit_lens = accept_len.to(torch.int32) + 1  # [bs]
-                out_tokens = torch.empty(
+                out_tokens = torch.zeros(
                     (bs, int(self.block_size)), dtype=torch.int64, device=device
                 )
-                if int(self.block_size) > 1:
-                    out_tokens[:, : int(self.block_size) - 1].copy_(candidates[:, 1:])
-                out_tokens[:, int(self.block_size) - 1].fill_(0)
+                if eff_block > 1:
+                    out_tokens[:, : eff_block - 1].copy_(candidates[:, 1:])
                 out_tokens.scatter_(
                     1, accept_len.to(torch.int64)[:, None], bonus[:, None]
                 )
@@ -993,7 +1119,7 @@ class DFlashWorkerV2(DFlashWorker):
             raise RuntimeError(
                 "DFLASH verify requires target hidden states, but got None."
             )
-        hidden = hidden.view(bs, int(self.block_size), -1)
+        hidden = hidden.view(bs, eff_block, -1)
 
         self._append_target_hidden_to_draft_kv_by_loc(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
@@ -1007,7 +1133,7 @@ class DFlashWorkerV2(DFlashWorker):
                 req_pool_indices=batch.req_pool_indices,
                 verify_hidden=hidden,
                 commit_lens=commit_lens,
-                stride=int(self.block_size),
+                stride=eff_block,
             )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
