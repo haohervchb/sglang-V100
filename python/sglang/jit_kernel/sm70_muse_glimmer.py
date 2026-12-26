@@ -532,6 +532,12 @@ def paged_verify_gated_attn(
     split_o, split_m, split_l = get_attn_ws(
         q.device, total_rows if num_splits > 1 else 1, max(1, num_splits)
     )
+    if req_pool_indices.dtype != torch.int64:
+        req_pool_indices = req_pool_indices.to(torch.int64)
+    if prefix_lens.dtype != torch.int32:
+        prefix_lens = prefix_lens.to(torch.int32)
+    if out_cache_loc.dtype != torch.int64:
+        out_cache_loc = out_cache_loc.to(torch.int64)
     ext.paged_verify_gated_attn(
         q,
         qkvg,

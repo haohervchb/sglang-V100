@@ -1452,6 +1452,7 @@ class MuseGlimmerForCausalLM(nn.Module):
         self.lm_head.register_buffer("_sm70_muse_lm_w8", None, persistent=True)
         self.lm_head.register_buffer("_sm70_muse_lm_sc", None, persistent=True)
         self.lm_head._output_multiplier_folded = False
+        self.lm_head._folded_output_multiplier = 1.0
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
 
@@ -1608,8 +1609,10 @@ class MuseGlimmerForCausalLM(nn.Module):
         if abs(mult - 1.0) > 1e-7:
             self.lm_head.weight.data.mul_(mult)
             self.lm_head._output_multiplier_folded = True
+            self.lm_head._folded_output_multiplier = mult
         else:
             self.lm_head._output_multiplier_folded = False
+            self.lm_head._folded_output_multiplier = 1.0
 
         # Drop local parameter references BEFORE packing so freed FP16 weights reclaim VRAM!
         del params_dict
@@ -1670,7 +1673,9 @@ class MuseGlimmerForCausalLM(nn.Module):
                 layer._is_w8a16 = False
 
         mult = float(getattr(self.config, "output_multiplier", 1.0))
-        self.lm_head._output_multiplier_folded = abs(mult - 1.0) > 1e-7
+        _folded = abs(mult - 1.0) > 1e-7
+        self.lm_head._output_multiplier_folded = _folded
+        self.lm_head._folded_output_multiplier = mult if _folded else 1.0
         lm_w8 = getattr(self.lm_head, "_sm70_muse_lm_w8", None)
         lm_sc = getattr(self.lm_head, "_sm70_muse_lm_sc", None)
         if lm_w8 is not None and lm_w8.numel() > 0 and lm_sc is not None:
