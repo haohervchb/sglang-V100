@@ -575,7 +575,9 @@ class CudaGraphRunner:
         speculative_num_draft_tokens: Optional[int] = None,
         force_decode_mode: bool = False,
         max_bs_override: Optional[int] = None,
+        capture_bs_override: Optional[List[int]] = None,
         skip_init_attn_cuda_graph_state: bool = False,
+        attn_max_bs_override: Optional[int] = None,
         attn_max_num_token_override: Optional[int] = None,
     ):
         # Parse args
@@ -661,7 +663,10 @@ class CudaGraphRunner:
         self.capture_bs, self.compile_bs = get_batch_sizes_to_capture(
             model_runner, self.num_tokens_per_bs
         )
-        if max_bs_override is not None and int(max_bs_override) > 0:
+        if capture_bs_override is not None and len(capture_bs_override) > 0:
+            self.capture_bs = sorted(set(int(b) for b in capture_bs_override))
+            self.compile_bs = [b for b in self.compile_bs if b in self.capture_bs]
+        elif max_bs_override is not None and int(max_bs_override) > 0:
             _cap_lim = int(max_bs_override)
             self.capture_bs = [b for b in self.capture_bs if b <= _cap_lim] or [min(self.capture_bs)]
             self.compile_bs = [b for b in self.compile_bs if b <= _cap_lim]
@@ -704,12 +709,17 @@ class CudaGraphRunner:
         self.max_bs = max(self.capture_bs)
         self.max_num_token = self.max_bs * self.num_tokens_per_bs
         if not skip_init_attn_cuda_graph_state:
+            _attn_max_bs = (
+                max(self.max_bs, int(attn_max_bs_override))
+                if attn_max_bs_override is not None
+                else self.max_bs
+            )
             _attn_max_tok = (
                 max(self.max_num_token, int(attn_max_num_token_override))
                 if attn_max_num_token_override is not None
                 else self.max_num_token
             )
-            self.attn_backend.init_cuda_graph_state(self.max_bs, _attn_max_tok)
+            self.attn_backend.init_cuda_graph_state(_attn_max_bs, _attn_max_tok)
 
         # Init PDMux if needed
         self.maybe_init_pdmux()
@@ -1535,7 +1545,7 @@ class CudaGraphRunner:
                 positions=None,
                 draft_token_num=(
                     self.model_runner.spec_algorithm.get_num_tokens_per_bs_for_target_verify(
-                        self.model_runner.server_args.speculative_num_draft_tokens,
+                        self.speculative_num_draft_tokens,
                         self.model_runner.is_draft_worker,
                         model=self.model_runner.model,
                     )

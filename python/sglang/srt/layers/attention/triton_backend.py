@@ -437,11 +437,12 @@ class TritonAttnBackend(AttentionBackend):
         ``(qo_indptr, kv_indptr, custom_mask, mask_indptr,
           window_kv_indptr, window_kv_indices, window_num_kv_splits, window_kv_offsets)``
         """
+        _dtok = int(getattr(spec_info, "draft_token_num", 0) or self.num_draft_tokens)
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
             0,
-            (1 + bs) * self.num_draft_tokens,
-            step=self.num_draft_tokens,
+            (1 + bs) * _dtok,
+            step=_dtok,
             dtype=torch.int32,
             device=self.device,
         )
@@ -479,7 +480,7 @@ class TritonAttnBackend(AttentionBackend):
             custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
         else:
             custom_mask = None
-        seq_mask_len = self.num_draft_tokens * (seq_lens + self.num_draft_tokens)
+        seq_mask_len = _dtok * (seq_lens + _dtok)
         mask_indptr = self.mask_indptr[: bs + 1]
         mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
         return (
@@ -619,10 +620,11 @@ class TritonAttnBackend(AttentionBackend):
             max_extend_len = None
         elif forward_batch.forward_mode.is_target_verify():
             bs = len(forward_batch.req_pool_indices)
+            _dtok = int(getattr(spec_info, "draft_token_num", 0) or self.num_draft_tokens)
             qo_indptr = torch.arange(
                 0,
-                (1 + bs) * self.num_draft_tokens,
-                step=self.num_draft_tokens,
+                (1 + bs) * _dtok,
+                step=_dtok,
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -660,13 +662,13 @@ class TritonAttnBackend(AttentionBackend):
                 )
 
             custom_mask = spec_info.custom_mask
-            seq_mask_len = self.num_draft_tokens * (
-                forward_batch.seq_lens + self.num_draft_tokens
+            seq_mask_len = _dtok * (
+                forward_batch.seq_lens + _dtok
             )
             mask_indptr = self.mask_indptr
             mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
             mask_indptr = mask_indptr[: bs + 1]
-            max_extend_len = self.num_draft_tokens
+            max_extend_len = _dtok
             num_kv_splits = None
             attn_logits = None
             attn_lse = None
@@ -902,10 +904,11 @@ class TritonAttnBackend(AttentionBackend):
                 and getattr(spec_info, "custom_mask", None) is not None
                 else None
             )
+            _dtok = int(getattr(spec_info, "draft_token_num", 0) or self.num_draft_tokens)
             return ForwardMetadata(
                 attn_logits=None,
                 attn_lse=None,
-                max_extend_len=self.num_draft_tokens,
+                max_extend_len=_dtok,
                 num_kv_splits=None,
                 kv_indptr=self.kv_indptr[: bs + 1],
                 kv_indices=self.cuda_graph_kv_indices,

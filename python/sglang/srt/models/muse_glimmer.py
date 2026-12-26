@@ -601,6 +601,26 @@ class MuseGlimmerDecoderLayer(nn.Module):
                 self.scaling,
                 kv_is_fp8,
             )
+        elif fa2_ctx is not None and isinstance(fa2_ctx, tuple) and fa2_ctx[0] == "paged_d128" and self.num_heads == 8 and self.num_kv_heads == 1:
+            _, seq_specs, r2t = fa2_ctx
+            attn_out = torch.empty(
+                (m, self.q_dim), dtype=torch.float16, device=hidden_states.device
+            )
+            sw_win = self.sliding_window if self.is_sliding else 0
+            for qs, qe, ql, kl, ridx in seq_specs:
+                mg.paged_prefill_gated_attn_d128(
+                    q_out[qs:qe],
+                    qkvg[qs:qe],
+                    attn_out[qs:qe],
+                    k_cache,
+                    v_cache,
+                    r2t[ridx],
+                    full_to_swa_map,
+                    ql,
+                    kl,
+                    sw_win,
+                    self.scaling,
+                )
         elif fa2_ctx is not None:
             from flash_attn import flash_attn_varlen_func
 
@@ -911,63 +931,79 @@ class MuseGlimmerModel(nn.Module):
                 bs = len(seq_lens_q)
                 req_ids = forward_batch.req_pool_indices.tolist()
                 r2t = attn_backend.req_to_token
-                swa_win = int(self.config.sliding_window) - 1
-                cu_q = [0]
-                cu_k_full = [0]
-                cu_k_swa = [0]
-                full_slices = []
-                swa_slices = []
-                max_q = 0
-                max_k_full = 0
-                max_k_swa = 0
-                for bi in range(bs):
-                    ql = int(seq_lens_q[bi])
-                    pl = int(prefix_lens[bi])
-                    kl = pl + ql
-                    if ql > max_q:
-                        max_q = ql
-                    if kl > max_k_full:
-                        max_k_full = kl
-                    cu_q.append(cu_q[-1] + ql)
-                    cu_k_full.append(cu_k_full[-1] + kl)
-                    ridx = req_ids[bi]
-                    full_slices.append(r2t[ridx, :kl])
-                    swa_start = max(0, pl - swa_win)
-                    kl_swa = kl - swa_start
-                    if kl_swa > max_k_swa:
-                        max_k_swa = kl_swa
-                    cu_k_swa.append(cu_k_swa[-1] + kl_swa)
-                    swa_slices.append(r2t[ridx, swa_start:kl])
-                if cu_k_full[-1] <= 1048576 and cu_q[-1] == m:
-                    kv_idx_full = torch.cat(full_slices, dim=0).to(torch.int64)
-                    kv_idx_swa_raw = torch.cat(swa_slices, dim=0).to(torch.int64)
-                    if isinstance(kv_pool, SWAKVPool):
-                        kv_idx_swa = kv_pool.full_to_swa_index_mapping[kv_idx_swa_raw]
-                    else:
-                        kv_idx_swa = kv_idx_swa_raw
-                    full_range = None
-                    n_full = kv_idx_full.numel()
-                    if n_full > 0 and (n_full == 1 or bool((kv_idx_full[1:] - kv_idx_full[:-1]).eq(1).all().item())):
-                        full_range = (int(kv_idx_full[0].item()), n_full)
-                    swa_range = None
-                    n_swa = kv_idx_swa.numel()
-                    if n_swa > 0 and (n_swa == 1 or bool((kv_idx_swa[1:] - kv_idx_swa[:-1]).eq(1).all().item())):
-                        swa_range = (int(kv_idx_swa[0].item()), n_swa)
-                    fa2_ctx = (
-                        torch.tensor(cu_q, dtype=torch.int32, device=dev),
-                        torch.tensor(cu_k_full, dtype=torch.int32, device=dev),
-                        torch.tensor(cu_k_swa, dtype=torch.int32, device=dev),
-                        max_q,
-                        max_k_full,
-                        max_k_swa,
-                        kv_idx_full,
-                        kv_idx_swa,
-                        full_range,
-                        swa_range,
-                        cu_q,
-                        cu_k_full,
-                        swa_win,
-                    )
+                if (
+                    bs <= 16
+                    and all(int(q) > 8 for q in seq_lens_q)
+                    and sum(int(q) for q in seq_lens_q) == m
+                    and self.layers[0].num_heads == 8
+                    and self.layers[0].num_kv_heads == 1
+                ):
+                    seq_specs = []
+                    off_q = 0
+                    for bi in range(bs):
+                        ql = int(seq_lens_q[bi])
+                        kl = int(prefix_lens[bi]) + ql
+                        seq_specs.append((off_q, off_q + ql, ql, kl, int(req_ids[bi])))
+                        off_q += ql
+                    fa2_ctx = ("paged_d128", seq_specs, r2t)
+                else:
+                    swa_win = int(self.config.sliding_window) - 1
+                    cu_q = [0]
+                    cu_k_full = [0]
+                    cu_k_swa = [0]
+                    full_slices = []
+                    swa_slices = []
+                    max_q = 0
+                    max_k_full = 0
+                    max_k_swa = 0
+                    for bi in range(bs):
+                        ql = int(seq_lens_q[bi])
+                        pl = int(prefix_lens[bi])
+                        kl = pl + ql
+                        if ql > max_q:
+                            max_q = ql
+                        if kl > max_k_full:
+                            max_k_full = kl
+                        cu_q.append(cu_q[-1] + ql)
+                        cu_k_full.append(cu_k_full[-1] + kl)
+                        ridx = req_ids[bi]
+                        full_slices.append(r2t[ridx, :kl])
+                        swa_start = max(0, pl - swa_win)
+                        kl_swa = kl - swa_start
+                        if kl_swa > max_k_swa:
+                            max_k_swa = kl_swa
+                        cu_k_swa.append(cu_k_swa[-1] + kl_swa)
+                        swa_slices.append(r2t[ridx, swa_start:kl])
+                    if cu_k_full[-1] <= 1048576 and cu_q[-1] == m:
+                        kv_idx_full = torch.cat(full_slices, dim=0).to(torch.int64)
+                        kv_idx_swa_raw = torch.cat(swa_slices, dim=0).to(torch.int64)
+                        if isinstance(kv_pool, SWAKVPool):
+                            kv_idx_swa = kv_pool.full_to_swa_index_mapping[kv_idx_swa_raw]
+                        else:
+                            kv_idx_swa = kv_idx_swa_raw
+                        full_range = None
+                        n_full = kv_idx_full.numel()
+                        if n_full > 0 and (n_full == 1 or bool((kv_idx_full[1:] - kv_idx_full[:-1]).eq(1).all().item())):
+                            full_range = (int(kv_idx_full[0].item()), n_full)
+                        swa_range = None
+                        n_swa = kv_idx_swa.numel()
+                        if n_swa > 0 and (n_swa == 1 or bool((kv_idx_swa[1:] - kv_idx_swa[:-1]).eq(1).all().item())):
+                            swa_range = (int(kv_idx_swa[0].item()), n_swa)
+                        fa2_ctx = (
+                            torch.tensor(cu_q, dtype=torch.int32, device=dev),
+                            torch.tensor(cu_k_full, dtype=torch.int32, device=dev),
+                            torch.tensor(cu_k_swa, dtype=torch.int32, device=dev),
+                            max_q,
+                            max_k_full,
+                            max_k_swa,
+                            kv_idx_full,
+                            kv_idx_swa,
+                            full_range,
+                            swa_range,
+                            cu_q,
+                            cu_k_full,
+                            swa_win,
+                        )
 
         num_layers = len(self.layers)
         capture_set = (

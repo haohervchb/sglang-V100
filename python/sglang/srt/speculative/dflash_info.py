@@ -287,7 +287,11 @@ class DFlashVerifyInput(SpecInput):
         batch.capture_hidden_mode = self.capture_hidden_mode
         verify_forward_batch = ForwardBatch.init_new(batch, target_worker.model_runner)
 
-        graph_runner = target_worker.model_runner.graph_runner
+        _vr = getattr(target_worker.model_runner, "verify_graph_runners", None)
+        if _vr and self.draft_token_num in _vr:
+            graph_runner = _vr[self.draft_token_num]
+        else:
+            graph_runner = target_worker.model_runner.graph_runner
         can_run_cuda_graph = bool(
             graph_runner and graph_runner.can_run(verify_forward_batch)
         )
