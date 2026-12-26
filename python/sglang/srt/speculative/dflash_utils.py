@@ -1087,6 +1087,7 @@ def compute_dflash_sparse_tp_sampling_correct_drafts_and_bonus(
     selector_candidate_ids: torch.Tensor,
     selector_q_rows: torch.Tensor,
     tp_group: Any,
+    final_logit_softcapping: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Distributed sparse top-k + sparse speculative sampling without full-vocab AllGather.
 
@@ -1170,6 +1171,10 @@ def compute_dflash_sparse_tp_sampling_correct_drafts_and_bonus(
             gathered_ids = tp_group.all_gather(global_ids, dim=-1)
             topk_vals, sel = torch.topk(gathered_vals, k=k, dim=-1)
             topk_ids = torch.gather(gathered_ids, -1, sel)
+
+    if final_logit_softcapping is not None and float(final_logit_softcapping) > 0.0:
+        _cap = float(final_logit_softcapping)
+        topk_vals = topk_vals.div(_cap).tanh().mul(_cap)
 
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0

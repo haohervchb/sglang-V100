@@ -3113,22 +3113,31 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                             force_decode_mode=True,
                             attn_max_num_token_override=64,
                         )
-                        _t4 = [b for b in (5, 6, 8) if b <= dflash_max_bs]
-                        _t3 = [b for b in (10, 12, 14, 16) if b <= dflash_max_bs]
+                        _adaptive_c1 = os.environ.get("SGLANG_DFLASH_ADAPTIVE_C1", "0") == "1"
+                        _cg_bs = self.server_args.cuda_graph_bs
+                        _cg_max = max(_cg_bs) if _cg_bs else dflash_max_bs
+                        _bs_cap = min(dflash_max_bs, _cg_max)
+                        _t16 = [b for b in (1, 2) if b <= _bs_cap]
+                        _t8_base = (1, 2, 3, 4) if _adaptive_c1 else (3, 4)
+                        _t4_base = (1, 2, 3, 4, 5, 6, 8) if _adaptive_c1 else (5, 6, 8)
+                        _t8 = [b for b in _t8_base if b <= _bs_cap]
+                        _t4 = [b for b in _t4_base if b <= _bs_cap]
+                        _t3 = [b for b in (10, 12, 14, 16) if b <= _bs_cap]
                         self.verify_graph_runners = {}
                         self.graph_runner = CudaGraphRunner(
                             self,
                             speculative_num_draft_tokens=16,
-                            capture_bs_override=[1, 2],
+                            capture_bs_override=_t16 or [1],
                             skip_init_attn_cuda_graph_state=True,
                         )
                         self.verify_graph_runners[16] = self.graph_runner
-                        self.verify_graph_runners[8] = CudaGraphRunner(
-                            self,
-                            speculative_num_draft_tokens=8,
-                            capture_bs_override=[3, 4],
-                            skip_init_attn_cuda_graph_state=True,
-                        )
+                        if _t8:
+                            self.verify_graph_runners[8] = CudaGraphRunner(
+                                self,
+                                speculative_num_draft_tokens=8,
+                                capture_bs_override=_t8,
+                                skip_init_attn_cuda_graph_state=True,
+                            )
                         if _t4:
                             self.verify_graph_runners[4] = CudaGraphRunner(
                                 self,

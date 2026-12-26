@@ -1,6 +1,7 @@
 import os
 import logging
-from typing import List, Optional
+from collections import deque
+from typing import Deque, List, Optional, Tuple
 
 import torch
 
@@ -186,6 +187,18 @@ class DFlashWorkerV2(DFlashWorker):
             and int(self.block_size) == 16
             and self.max_spec_bs >= 8
         )
+        self._adaptive_c1_enabled: bool = (
+            self._tiered_blocks
+            and os.environ.get("SGLANG_DFLASH_ADAPTIVE_C1", "0") == "1"
+        )
+        self._bypass_stochastic_bs: int = int(
+            os.environ.get("SGLANG_DFLASH_BYPASS_STOCHASTIC_BS", "0")
+        )
+        self._c1_eff_block: int = 8
+        self._c1_ema: float = 4.0
+        self._c1_steps_in_block: int = 0
+        self._c1_last_bs: int = 0
+        self._c1_pending_steps: Deque[Tuple[int, int]] = deque(maxlen=8)
         self._bypass_ones_buf: Optional[torch.Tensor] = None
 
         if (
@@ -220,15 +233,23 @@ class DFlashWorkerV2(DFlashWorker):
             if self._tiered_blocks:
                 from sglang.srt.model_executor.cuda_graph_runner import CudaGraphRunner
 
-                _t3 = [b for b in (10, 12, 14, 16) if b <= self.max_spec_bs]
-                _t4 = [b for b in (5, 6, 8) if b <= self.max_spec_bs]
+                _cg_bs = server_args.cuda_graph_bs
+                _cg_max = max(_cg_bs) if _cg_bs else self.max_spec_bs
+                _bs_cap = min(self.max_spec_bs, _cg_max)
+                _t3 = [b for b in (10, 12, 14, 16) if b <= _bs_cap]
+                _t4_base = (1, 2, 3, 4, 5, 6, 8) if self._adaptive_c1_enabled else (5, 6, 8)
+                _t8_base = (1, 2, 3, 4) if self._adaptive_c1_enabled else (3, 4)
+                _t4 = [b for b in _t4_base if b <= _bs_cap]
+                _t8 = [b for b in _t8_base if b <= _bs_cap]
+                _t16 = [b for b in (1, 2) if b <= _bs_cap] or [1]
                 tiers = []
                 if _t3:
                     tiers.append((3, _t3))
                 if _t4:
                     tiers.append((4, _t4))
-                tiers.append((8, [3, 4]))
-                tiers.append((16, [1, 2]))
+                if _t8:
+                    tiers.append((8, _t8))
+                tiers.append((16, _t16))
                 self.draft_model_runner.verify_graph_runners = {}
                 for ti, (blk, bs_list) in enumerate(tiers):
                     if hasattr(self.draft_model, "set_block_size"):
@@ -368,13 +389,62 @@ class DFlashWorkerV2(DFlashWorker):
             )
             self._warned_sampling_fallback = True
 
+    def _reset_adaptive_c1(self) -> None:
+        self._c1_eff_block = 8
+        self._c1_ema = 4.0
+        self._c1_steps_in_block = 0
+
+    def on_verify_complete_cpu(
+        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+    ) -> None:
+        if not self._adaptive_c1_enabled or not num_correct_drafts_per_req:
+            return
+        if not self._c1_pending_steps:
+            return
+        step_bs, step_blk = self._c1_pending_steps.popleft()
+        if step_bs <= 0 or step_bs > 4 or step_blk <= 1:
+            return
+        avg_commit = 1.0 + (sum(num_correct_drafts_per_req) / len(num_correct_drafts_per_req))
+        obs = avg_commit
+        if step_blk == 4 and avg_commit >= 3.5:
+            obs = max(obs, 5.2)
+        elif step_blk == 8 and avg_commit >= 6.5:
+            obs = max(obs, 8.5)
+        self._c1_ema = 0.65 * self._c1_ema + 0.35 * obs
+        self._c1_steps_in_block += 1
+        cur = self._c1_eff_block
+        if cur == 16:
+            if self._c1_steps_in_block >= 3 and self._c1_ema < 4.4:
+                self._c1_eff_block = 8
+                self._c1_steps_in_block = 0
+        elif cur == 8:
+            if self._c1_steps_in_block >= 2 and self._c1_ema >= 5.1:
+                self._c1_eff_block = 16
+                self._c1_steps_in_block = 0
+            elif self._c1_steps_in_block >= 4 and self._c1_ema < 2.25:
+                self._c1_eff_block = 4
+                self._c1_steps_in_block = 0
+        elif cur == 4:
+            if self._c1_steps_in_block >= 2 and self._c1_ema >= 2.75:
+                self._c1_eff_block = 8
+                self._c1_steps_in_block = 0
+
     def _select_eff_block(self, bs: int) -> int:
         if not self._tiered_blocks:
             return int(self.block_size)
         if bs <= 2:
+            if self._adaptive_c1_enabled:
+                if self._c1_last_bs > 2:
+                    self._reset_adaptive_c1()
+                self._c1_last_bs = bs
+                return self._c1_eff_block
             return 16
         if bs <= 4:
+            if self._adaptive_c1_enabled:
+                self._c1_last_bs = bs
+                return 4 if self._c1_eff_block == 4 else 8
             return 8
+        self._c1_last_bs = bs
         if bs <= 8:
             return 4
         return 3
@@ -556,6 +626,8 @@ class DFlashWorkerV2(DFlashWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if self._adaptive_c1_enabled:
+                self._reset_adaptive_c1()
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=batch.seq_lens,
@@ -605,7 +677,8 @@ class DFlashWorkerV2(DFlashWorker):
         # and run a 1-token target-only ForwardMode.DECODE CUDA graph step instead.
         _non_greedy_high_bs = (
             self._tiered_blocks
-            and bs >= 9
+            and self._bypass_stochastic_bs > 0
+            and bs >= self._bypass_stochastic_bs
             and batch.sampling_info is not None
             and not batch.sampling_info.is_all_greedy
         )
@@ -657,6 +730,8 @@ class DFlashWorkerV2(DFlashWorker):
             logits_output = target_out.logits_output
             can_run_cuda_graph = target_out.can_run_cuda_graph
 
+            if self._adaptive_c1_enabled:
+                self._c1_pending_steps.append((bs, 1))
             if on_publish is not None:
                 on_publish(new_seq_lens)
 
@@ -692,6 +767,8 @@ class DFlashWorkerV2(DFlashWorker):
             )
 
         eff_block = self._select_eff_block(bs)
+        if self._adaptive_c1_enabled:
+            self._c1_pending_steps.append((bs, eff_block))
         block_size = eff_block
         draft_forward_size = (
             eff_block if self._tiered_blocks else int(getattr(self, "draft_forward_size", block_size))
@@ -1003,6 +1080,11 @@ class DFlashWorkerV2(DFlashWorker):
                         selector_candidate_ids=self._selector_sample[0],
                         selector_q_rows=self._selector_sample[1],
                         tp_group=get_tp_group(),
+                        final_logit_softcapping=getattr(
+                            getattr(target_model, "logits_processor", None),
+                            "final_logit_softcapping",
+                            None,
+                        ),
                     )
                 )
             else:

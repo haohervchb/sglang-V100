@@ -6,7 +6,7 @@ Full SM70 Volta integration and optimization guide for [`meta-models/Muse-Glimme
 
 ### 1. Default — Unified W8A16 + 4-Tier DFlash-2 (`C=1..64` Single Server, `1.07M` HBM2 KV)
 
-Automatically scales DFlash-2 speculative block width across concurrency (`C=1..2: block=16`, `C=3..4: block=8`, `C=5..8: block=4`, `C=9..16 greedy: block=3`) while routing `C=9..16` stochastic (`temp > 0`) and `C=17..64` seamlessly to 1-token `DECODE` CUDA graphs (`SGLANG_DFLASH_TIERED=1`, `SGLANG_DFLASH_MAX_BS=16`, `CHUNKED_PREFILL_SIZE=8192`) on one live server with instant post-burst recovery:
+Automatically scales DFlash-2 speculative block width across concurrency (`C=1..2: block=16`, `C=3..4: block=8`, `C=5..8: block=4`, `C=9..16: block=3` for both greedy and stochastic `t=1.0, top_k=64, top_p=0.95`) while routing `C=17..64` seamlessly to 1-token `DECODE` CUDA graphs (`SGLANG_DFLASH_TIERED=1`, `SGLANG_DFLASH_MAX_BS=16`, `CHUNKED_PREFILL_SIZE=8192`) on one live server with instant post-burst recovery:
 
 ```bash
 bash scripts/muse_glimmer.sh --port 8082
@@ -47,15 +47,14 @@ All measurements taken live over HTTP (`/v1/chat/completions`, streaming with `i
 | Concurrency | Mode (Automatic) | Steady Aggregate Decode | Server Peak | Per-User Decode | E2E Throughput | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | `C=1` (Copy, `low` / default) | DFlash-2 (`block=16`) | **`687.3 tok/s`** | — | `687.3 tok/s` | `390.7–473.9 tok/s` | `16.3 ms/step`; post-burst recovery instant |
-| `C=1` (JSON, `low`) | DFlash-2 (`block=16`) | **`328.2 tok/s`** | `406 tok/s` | `327.9 tok/s` | `321.1 tok/s` | `acc=5.35` (`16.3 ms/step`) |
-| `C=1` (Code, `low`) | DFlash-2 (`block=16`) | **`207.1 tok/s`** | `286 tok/s` | `206.9 tok/s` | `204.1 tok/s` | `acc=3.33` |
-| `C=2` (6-Scen Mix, greedy) | DFlash-2 (`block=16`) | **`272.8 tok/s`** | `274 tok/s` | `162.6 tok/s` | `237.9 tok/s` | `acc=3.13` |
-| `C=4` (6-Scen Mix, greedy) | DFlash-2 (`block=8`) | **`533.7 tok/s`** | `788–1,164 tok/s` | `166.6 tok/s` | `501.6 tok/s` | Post-burst recovery: **`545.4 tok/s`** (`1,164` peak) |
-| `C=8` (6-Scen Mix, greedy) | DFlash-2 (`block=4`) | **`968.6 tok/s`** | `1,132 tok/s` | `141.8 tok/s` | `897.3 tok/s` | `acc=2.70` (**+55%** vs 1-tok decode) |
-| `C=16` (6-Scen Mix, greedy) | DFlash-2 (`block=3`) | **`1,577.0 tok/s`** | `1,791 tok/s` | `109.4 tok/s` | `1,426.2 tok/s` | Post-burst recovery: **`1,517.5 tok/s`** (`1,934` peak) |
-| `C=16` (6-Scen, `temp=0.7`) | Auto 1-tok `DECODE` (`M=16`) | **`1,173–1,176 tok/s`** | `1,182 tok/s` | `73.4 tok/s` | `1,061–1,089 tok/s` | Flat across all 6 scenarios (`top_p=0.95`) |
-| `C=32` (6-Scen Mix, greedy) | Auto 1-tok `DECODE` (`M=32`) | **`2,041.9 tok/s`** | `2,082 tok/s` | `64.0 tok/s` | `1,822.6 tok/s` | **+19%** vs previous W8A16 `1,711 tok/s` |
-| `C=64` (6-Scen Mix, greedy) | Auto 1-tok `DECODE` (`M=64`) | **`2,876.7 tok/s`** | **`2,926 tok/s`** | **`45.2 tok/s`** | `2,545.9 tok/s` | **+34%** vs previous W8A16 `2,153 tok/s` (`21.8 ms/step`) |
+| `C=1` (Code AVL, `low`, `t=0` / `t=1.0`) | DFlash-2 (`block=16`) | **`471.8` / `322–424 tok/s`** | **`559 tok/s`** | `471.8 tok/s` | `461 tok/s` | `acc=6.3–9.5` after un-folded draft unary logits fix |
+| `C=1` (JSON Schema, `low`, `t=0` / `t=1.0`) | DFlash-2 (`block=16`) | **`438.7` / `375.1 tok/s`** | `436 tok/s` | `438.7 tok/s` | `428 tok/s` | `acc=6.0–7.2` (`t=0` & default `t=1.0, k=64, p=0.95`) |
+| `C=1` (Technical Prose, `low`, `t=0` / `t=1.0`) | DFlash-2 (`block=16`) | **`170.9` / `208.4 tok/s`** | `238 tok/s` | `170.9 tok/s` | `168 tok/s` | Non-repeating prose essay (`500` tok) |
+| `C=4` (Mixed, `t=0` / `t=1.0`) | DFlash-2 (`block=8`) | **`667.1` / `665.8 tok/s`** | `788–1,164 tok/s` | `166.8 tok/s` | `517–567 tok/s` | Greedy & default stochastic match within 0.2% |
+| `C=8` (Mixed, `t=0` / `t=1.0`) | DFlash-2 (`block=4`) | **`1,093.3` / `1,066.4 tok/s`** | `1,132 tok/s` | `136.7 tok/s` | `885–899 tok/s` | **+74%** vs 1-tok decode |
+| `C=16` (Mixed, `t=0` / `t=1.0`) | DFlash-2 (`block=3`) | **`1,660.7` / `1,635–1,703 tok/s`** | **`2,039 tok/s`** | **`103.8` / `102.2–106.5 tok/s`** | `1,338–1,405 tok/s` | Sparse-TP verify with `final_logit_softcapping=20.0` |
+| `C=32` (Mixed) | Auto 1-tok `DECODE` (`M=32`) | **`2,059.9 tok/s`** | `2,089 tok/s` | `64.4 tok/s` | `1,864.7 tok/s` | **+20%** vs previous W8A16 `1,711 tok/s` |
+| `C=64` (Mixed) | Auto 1-tok `DECODE` (`M=64`) | **`2,889.9 tok/s`** | **`2,919 tok/s`** | **`45.2 tok/s`** | `2,614.4 tok/s` | **+34%** vs previous W8A16 `2,153 tok/s` (`21.8 ms/step`) |
 
 #### `C=16` 6-Scenario Breakdown (`eff_block=3` Greedy vs Auto 1-tok `DECODE` Stochastic)
 
@@ -78,6 +77,16 @@ All measurements taken live over HTTP (`/v1/chat/completions`, streaming with `i
 | `32K` | 34,066 | `7.17 s` | **`4,753 tok/s`** | **`5,723 tok/s`** | **`198.2 tok/s`** | `3.92` | **PASS** |
 | `64K` | 69,977 | `16.02 s` | **`4,368 tok/s`** | **`5,073 tok/s`** | **`171.7 tok/s`** | `3.69` | **PASS** |
 | `100K` | 110,406 | `27.53 s` | **`4,010 tok/s`** | **`5,145 tok/s`** | **`151.1 tok/s`** | `3.49` | **PASS** |
+
+#### Realistic Non-Repeating Long-Context `C=1` Sweep (`1K -> 48K`, `max_tokens=500`, Greedy vs Default Stochastic `t=1.0, top_k=64, top_p=0.95`)
+
+| Context | Prompt Tokens | Cold Prefill | `C=1` Greedy (`t=0`) | `C=1` Default Stochastic (`t=1.0, k=64, p=0.95`) |
+| --- | ---: | ---: | ---: | ---: |
+| `1K` | `1,305` | `4,028 tok/s` | **`179.6 tok/s`** | **`157.5 tok/s`** |
+| `6K` | `7,924` | **`5,237 tok/s`** | **`151.0 tok/s`** | **`150.6 tok/s`** |
+| `16K` | `21,160` | **`5,029 tok/s`** | **`145.3 tok/s`** | **`148.8 tok/s`** |
+| `36K` | `47,563` | **`4,708 tok/s`** | **`154.8 tok/s`** | **`143.1 tok/s`** |
+| `53K` NIAH | `53,493` | **`4,643 tok/s`** | — | **`143.2 tok/s`** (**PASS**) |
 
 ### Target-Only Reference (`--spec none`)
 
@@ -114,7 +123,8 @@ Every CUDA kernel in `python/sglang/jit_kernel/csrc/sm70_muse_glimmer.cu` (**`12
    - 52L W8A16 GEMMs drop to **`8.71 ms` (`M=16`, `810 GB/s`)**, **`9.46 ms` (`M=32`, `746 GB/s`)**, **`11.56 ms` (`M=48`)**, **`14.15 ms` (`M=64`, 1.80× faster)**; `lm_head` `[50528×6656]` drops to **`0.419 ms` (`M=16`) / `0.689 ms` (`M=64`)**; single-wave `DirectPush` cuts `104× DP+RecvNorm` from `5.52 -> 3.24 ms` (`M=64`) and `3.14 -> 1.30 ms` (`M=32`).
 4. **4-Tier DFlash-2 Multi-Block-Size CUDA Graphs (`SGLANG_DFLASH_TIERED=1`, `SGLANG_DFLASH_MAX_BS=16`):**
    - Captures 4 contiguous target + draft verify tiers (`(3, [10,12,14,16])`, `(4, [5,6,8])`, `(8, [3,4])`, `(16, [1,2])`) with folded per-tier `_DFlash2GraphSampler` alongside full `DECODE [1..64]` graphs in `4.28 GB` free VRAM headroom.
-   - Delivers up to **`2,009 tok/s`** at `C=16` greedy (`block=3`, `M=48`) while automatically routing `C=9..16` stochastic (`temp > 0`) and `C >= 17` to 1-token `DECODE` (`1,175 tok/s` flat at `C=16 t=0.7`, `2,042 tok/s` at `C=32`, `2,877 tok/s` steady / `2,926` peak at `C=64`).
+   - Delivers **`1,635–2,009 tok/s`** at `C=16` (`block=3`, `M=48`) for **both** greedy and default stochastic (`t=1.0, top_k=64, top_p=0.95`) while routing `C >= 17` to 1-token `DECODE` (`2,060 tok/s` at `C=32`, `2,890 tok/s` steady / `2,919` peak at `C=64`).
+   - **Exact Draft Unary-Logit Un-Folding + Sparse-TP Softcap (`models/dflash.py`, `models/muse_glimmer.py`, `speculative/dflash_utils.py`):** Compensates target `lm_head._folded_output_multiplier` (`0.196116135` -> `5.099x` on `[M, 16]` FP32 top-k unary logits) so `DFlash2DraftModel` + `CandidateSelector` match upstream raw-head logit scales (`+40–315%` stochastic/code `accept len`), and applies target `final_logit_softcapping=20.0` directly on `[M, k]` FP32 top-k logits in sparse-TP verification.
 5. **Volta `hmma.884` Shared-KV Flash-Verify & DFlash-2 Draft Attention:**
    - `muse_paged_verify_shared_kv_kernel` packs 8 Q heads × 8 queries = 64 rows/CTA (`0` spills), keeping `C=1` decode fast all the way to **`110K` context** (`151–220 tok/s`).
    - `dflash_draft_attn` (`0.155–0.619 ms` for all 5 draft layers, **178× faster** than Triton) + `is_all_swa_dflash_draft` for 1M-context safety.

@@ -1815,11 +1815,13 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
-        if (
-            self.draft_config.output_multiplier != 1.0
-            and not getattr(self.lm_head, "_output_multiplier_folded", False)
-        ):
-            logits.mul_(self.draft_config.output_multiplier)
+        folded_mult = float(getattr(self.lm_head, "_folded_output_multiplier", 1.0))
+        if folded_mult == 1.0 and getattr(self.lm_head, "_output_multiplier_folded", False):
+            eff_mult = 1.0
+        else:
+            eff_mult = float(self.draft_config.output_multiplier) / folded_mult
+        if abs(eff_mult - 1.0) > 1e-6:
+            logits.mul_(eff_mult)
         softcap = self.draft_config.final_logit_softcapping
         if softcap is not None:
             logits.div_(softcap).tanh_().mul_(softcap)
