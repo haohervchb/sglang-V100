@@ -9,29 +9,39 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 
 **License:** [`MITNC-1.0`](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) for all V100 / SM70 kernels, scripts, docs, benchmarks, and modifications in this fork (upstream SGLang remains [Apache-2.0](LICENSE-APACHE)).
 
-**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v7`)
+**Docker image:** [geesegeesegeese/sglang-v100](https://hub.docker.com/r/geesegeesegeese/sglang-v100/tags) (`:latest` / `:v8`)
 
 ### Quick Start
 
-#### 1. NemoChonk-Nano-95B-A7B — Pull Docker `:v7` and Play (No Repo Needed, ~24 s Boot)
+#### 1. Muse-Glimmer-1.5-30B — Pull Docker `:v8` and Play (No Repo Needed, ~56 s Warm Boot)
 
-Pre-compiled standalone zero-Python C++20/CUDA SM70 engine (`100% STACK:0 LOCAL:0`) + prebuilt SGLang SM70 kernels are baked inside `:v7`. Auto-downloads weights from HuggingFace into `$HF_HOME/hub` and boots all 4× V100s in **`~24 s`**:
+Pre-compiled zero-spill SM70 Muse-Glimmer W8A16 + 4-Tier DFlash-2 kernels (`120/120` kernels, `100% STACK:0 LOCAL:0`), NV2 DirectPush P2P, and `.v100w` fast-pack loader are baked inside `:v8`. Auto-downloads `meta-models/Muse-Glimmer-1.5-30B` + `Muse-Glimmer-1.5-30B-assistant` into `$HF_HOME/hub` with `1.07M` pure-HBM2 FP16 KV (`1M` native ctx), Vision, `<|thought|>` reasoning, and ATEM tool calling:
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v7
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v7 /usr/local/bin/nemochonk.sh > nemochonk.sh
+docker pull geesegeesegeese/sglang-v100:v8
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
+bash muse_glimmer.sh --port 8082
+```
+
+#### 2. NemoChonk-Nano-95B-A7B — Pull Docker `:v8` and Play (No Repo Needed, ~24 s Boot)
+
+Pre-compiled standalone zero-Python C++20/CUDA SM70 engine (`100% STACK:0 LOCAL:0`) + prebuilt SGLang SM70 kernels are baked inside `:v8`. Auto-downloads weights from HuggingFace into `$HF_HOME/hub` and boots all 4× V100s in **`~24 s`**:
+
+```bash
+docker pull geesegeesegeese/sglang-v100:v8
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/nemochonk.sh > nemochonk.sh
 bash nemochonk.sh --port 8082
 ```
 
 Pass `--backend sglang` to run SGLang's Python runtime instead (all NemoChonk SM70 kernels & `mistral-common==2.0.0rc1` pre-installed), or build natively on bare metal without Docker (`git clone ... && bash scripts/nemochonk_cpp.sh --port 8082`).
 
-#### 2. Qwen4-35B-A3B-FP8 — Pull Docker `:v7` and Play (No Repo Needed)
+#### 3. Qwen4-35B-A3B-FP8 — Pull Docker `:v8` and Play (No Repo Needed)
 
-Everything is pre-compiled inside the container (all 15 SM70 CUDA/C++ extensions + standalone NemoChonk C++ engine, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-enables Active QSA Host-KV on `4×16` or HiCache on `4×32`/`2×32`, and auto-downloads weights from HuggingFace):
+Everything is pre-compiled inside the container (all 16 SM70 CUDA/C++ extensions + standalone NemoChonk C++ engine, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-enables Active QSA Host-KV on `4×16` or HiCache on `4×32`/`2×32`, and auto-downloads weights from HuggingFace):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v7
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v7 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+docker pull geesegeesegeese/sglang-v100:v8
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
 ```
 
@@ -39,25 +49,20 @@ Follow startup progress with `bash qwen4_35b.sh logs` (first boot downloads ~59 
 
 ## Current V100 performance
 
-Showing the **5 latest models** on 4× V100 32 GB NVLink (TP4), grouped newest to
-oldest. Older models (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen3.6`, `Laguna-S-2.1`,
-`Qwen3.5-122B`), BF16 Qwen4 rows, and earlier Flash-Next v2/v4 milestones are
-archived in **[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
+Showing the **best configuration for each of the 5 latest models** on 4× V100
+32 GB NVLink (TP4), ordered newest to oldest (alternative target-only, exact
+FP16, and Python modes are documented in each model's guide). Older models
+(`Qwen3.8-27B`, `MiniMax-H3`, `Qwen3.6`, `Laguna-S-2.1`, `Qwen3.5-122B`), BF16
+Qwen4 rows, and earlier Flash-Next v2/v4 milestones are archived in
+**[docs/v100/legacy-models.md](docs/v100/legacy-models.md)**.
 
-| Model checkpoint | Mode (`v7`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
+| Model checkpoint | Best Mode (`v8`) | Prefill | C1 Decode | Long-Ctx / Concurrency Highlights | Guide & Docker |
 | --- | --- | ---: | ---: | --- | --- |
-| **`meta-models/Muse-Glimmer-1.5-30B`** | **W8A16 + Tiered DFlash-2 W8** (`scripts/muse_glimmer.sh`, NV2 P2P) | **5.2K tok/s** 6K (**6.3K** chunk peak, **4.6K** @ 53K, **4.0K** @ 110K NIAH) | **171–687 tok/s** greedy (Prose 171 / JSON 439 / Code 472 / Copy 687) · **157–424 tok/s** `t=1.0` · **143–180 tok/s** @ 1K–48K (`t=0` & `t=1.0`) | **1.07M pure-HBM2 FP16 KV** (`>1M` ctx), 4-tier DFlash-2 (`16/8/4/3`): **C4 667 / C8 1,093 / C16 1,661** greedy (**1,635–1,703** `t=1.0`) / **C32 2,060 / C64 2,890 tok/s** (`2,919` peak) + Vision/Reasoning/ATEM Tools | [Guide](docs/v100/models/muse-glimmer-1.5-30b.md) · [Launcher](#muse-glimmer-15-30b-w8a16--exact-fp16-dflash-2-1m-hbm2-kv) |
-| `meta-models/Muse-Glimmer-1.5-30B` | W8A16 Target only (`--spec none`) | **4.4K tok/s** 19K (**3.7K** @ 75K NIAH) | **89.9 tok/s** (`11.1 ms` step) | **2.04M pure-HBM2 FP16 KV**; **C4 331 / C8 629 / C16 1,136 / C32 1,737 / C64 2,189 tok/s** | [Guide](docs/v100/models/muse-glimmer-1.5-30b.md) |
-| `meta-models/Muse-Glimmer-1.5-30B` | Exact FP16 (`--mode fp16 --spec none`) | **4.4K tok/s** | **54.5 tok/s** | **1.40M+ pure-HBM2 FP16 KV**; **C4 209 / C8 339 / C16 578 / C32 1,052 / C64 1,837 tok/s** | [Guide](docs/v100/models/muse-glimmer-1.5-30b.md) |
-| **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** | **Standalone C++20/CUDA** (`engines/nemochonk_v100`, Adaptive MTP-3/16, DCP4+INT8 KV) | **12.7K tok/s** 16.7K (**12.3K** @ 54K, **11.4K** @ 158K, **8.3K** @ 1M NIAH) | **316.6 tok/s** greedy · **241.2 tok/s** sampled (**301 tok/s** @ 158K in 1M graph) | **2.09M GPU KV + 100 GiB RAM KV Swap (2.30M verified)** + 90 GiB Prefix Cache + Pixtral Vision; **C12 1,322–1,455 / C16 1,613–1,712 / C32 2,162–2,264 / C64 3,125–3,186 tok/s** (`64.0/64`, `19.9 ms` ITL) | [Guide](docs/v100/models/nemochonk-nano-95b.md) · [C++ Engine](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64) |
-| `mistralai/NemoChonk-Nano-95B-A7B-Preview` | SGLang-V100 Python/Docker (`scripts/nemochonk_95b.sh`) | **12K–14K tok/s** (`6K–237K` SP4 prefill) | Built-in MTP-3 | Native SGLang integration with 1M Host-KV offload, MXFP4 MoE + W8A16 Dense + NV2 SP4 | [Guide](docs/v100/models/nemochonk-nano-95b.md) |
-| **`Qwen/Qwen4-35B-A3B-FP8`** | **MTP-3/4, FP8 E5M2 KV** *(default)* | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **247–349 tok/s** greedy · **227–322 tok/s** sampled (`9.4–9.9 ms` step; **2.83s / 3.13s** 26K 5-turn agent) | **2.52M GPU KV (+32%)** (+3.78M HiCache, 1M ctx, zero external draft repo); **C4 624 / C8 1,005 / C16 1,538–1,546 tok/s** greedy (**C8 944–964 / C16 1,399–1,465 tok/s** sampled); **`4×16` 1M Active Host-KV** · **`2×32`** + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
-| `Qwen/Qwen4-35B-A3B-FP8` | DFlash2-4 (`--spec dflash2`), FP8 E5M2 KV | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **250–318 tok/s** greedy · **228–310 tok/s** sampled (`8.18 ms` step) | **1.91M GPU KV** (+2.87M HiCache); **C4 577 / C8 913 / C16 1,348 tok/s** greedy (**C8 798 / C16 1,254 tok/s** sampled) on identical B2B suite | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
-| `Qwen/Qwen4-35B-A3B-FP8` | Target only (`--spec none`) | **15.0K tok/s** (`14.0K` @ 153K) | **155 tok/s** *(150 non-greedy)* | `9.57 GB/GPU`; **145 tok/s** @ 52.5K; **C4 503 / C8 790 / C16 1,132 tok/s** | [Guide](docs/v100/models/qwen4-35b-a3b.md) |
-| **`thinkingmachines/Inkling-2-Mini`** | **DSPARK-7**, FP16 KV | 10.5K tok/s (8K/25K) | **233.6 tok/s** (Math) | **C8 472 / C16 768 tok/s**; 7 V100 profiles (`4×32` down to `1×32` & `2×16`) | [Guide](docs/v100/models/inkling-2-mini.md) · [Docker](#serve-inkling-2-mini-from-docker) |
-| `thinkingmachines/Inkling-2-Mini` | Target only, FP16 KV | **10.7K tok/s** (8K/25K) | **130–140 tok/s** | **C4 429 / C8 640 / C16 1,133 tok/s** steady; `4×16`: 1,121 tok/s | [Guide](docs/v100/models/inkling-2-mini.md) |
-| **`RadixArk/Qwen3.8-Flash-Next-NVFP4`** | **MTP-3/4**, FP16 KV | 7.5K–8.1K tok/s | **149.2 tok/s** | **C4 449 / C8 701 / C16 938 tok/s** (1,065 peak); 160K TTFT `20.2s` | [Guide](docs/v100/models/qwen38-flash-next-nvfp4.md) · [Docker](#serve-qwen38-flash-next-nvfp4-from-docker) |
-| `RadixArk/Qwen3.8-Flash-Next-NVFP4` | Target only, FP16 KV | 7.5K–8.1K tok/s | **96.1 tok/s** | **C4 278 / C8 499 / C16 770 / C64 1,452 tok/s** | [Guide](docs/v100/models/qwen38-flash-next-nvfp4.md) |
+| **`meta-models/Muse-Glimmer-1.5-30B`** | **W8A16 + 4-Tier DFlash-2 W8** (`muse_glimmer.sh`, NV2 P2P) | **5.2K tok/s** 6K (**6.3K** chunk peak, **4.6K** @ 53K, **4.0K** @ 110K NIAH) | **171–687 tok/s** greedy (Prose 171 / JSON 439 / Code 472 / Copy 687) · **157–424 tok/s** `t=1.0` · **143–180 tok/s** @ 1K–48K (`t=0` & `t=1.0`) | **1.07M pure-HBM2 FP16 KV** (`>1M` ctx), 4-tier DFlash-2 (`16/8/4/3`): **C4 667 / C8 1,093 / C16 1,661** greedy (**1,635–1,703** `t=1.0`) / **C32 2,060 / C64 2,890 tok/s** (`2,919` peak) + Vision/Reasoning/ATEM Tools | [Guide](docs/v100/models/muse-glimmer-1.5-30b.md) · [Docker](#muse-glimmer-15-30b-w8a16--exact-fp16-dflash-2-1m-hbm2-kv) |
+| **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** | **Standalone C++20/CUDA** (`nemochonk.sh`, Adaptive MTP-3/16, DCP4+INT8 KV) | **12.7K tok/s** 16.7K (**12.3K** @ 54K, **11.4K** @ 158K, **8.3K** @ 1M NIAH) | **316.6 tok/s** greedy · **241.2 tok/s** sampled (**301 tok/s** @ 158K in 1M graph) | **2.09M GPU KV + 100 GiB RAM KV Swap (2.30M verified)** + 90 GiB Prefix Cache + Pixtral Vision; **C12 1,322–1,455 / C16 1,613–1,712 / C32 2,162–2,264 / C64 3,125–3,186 tok/s** (`64.0/64`, `19.9 ms` ITL) | [Guide](docs/v100/models/nemochonk-nano-95b.md) · [Docker](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64) |
+| **`Qwen/Qwen4-35B-A3B-FP8`** | **MTP-3/4, FP8 E5M2 KV** (`qwen4_35b.sh`) | **21.7K tok/s** 8K peak (**`19.6K` E2E @ 446K NIAH**) | **247–349 tok/s** greedy · **227–322 tok/s** sampled (`9.4–9.9 ms` step; **2.83s / 3.13s** 26K 5-turn agent) | **2.52M GPU KV (+32%)** (+3.78M HiCache, 1M ctx, zero external draft repo); **C4 624 / C8 1,005 / C16 1,538–1,546 tok/s** greedy (**C8 944–964 / C16 1,399–1,465 tok/s** sampled); **`4×16` 1M Active Host-KV** · **`2×32`** + Vision | [Guide](docs/v100/models/qwen4-35b-a3b.md) · [Docker](#serve-qwen4-35b-a3b-from-docker) |
+| **`thinkingmachines/Inkling-2-Mini`** | **DSPARK-7**, FP16 KV (`inkling2.sh`) | 10.5K tok/s (8K/25K) | **233.6 tok/s** (Math) | **C8 472 / C16 768 tok/s** *(target-only `--spec none`: C16 1,133 tok/s)*; 7 V100 profiles (`4×32` down to `1×32` & `2×16`) | [Guide](docs/v100/models/inkling-2-mini.md) · [Docker](#serve-inkling-2-mini-from-docker) |
+| **`RadixArk/Qwen3.8-Flash-Next-NVFP4`** | **MTP-3/4**, FP16 KV (`qwen38.sh`) | 7.5K–8.1K tok/s | **149.2 tok/s** | **C4 449 / C8 701 / C16 938 tok/s** (1,065 peak); 160K TTFT `20.2s` | [Guide](docs/v100/models/qwen38-flash-next-nvfp4.md) · [Docker](#serve-qwen38-flash-next-nvfp4-from-docker) |
 
 *Older models & full historical sweeps (`Qwen3.8-27B`, `MiniMax-H3`, `Qwen4` BF16, `Qwen3.6`, `Laguna-S-2.1`, `Qwen3.5-122B`): see [Archived V100 models & benchmarks](docs/v100/legacy-models.md).*
 
@@ -94,13 +99,13 @@ or pull the current image directly:
 docker pull geesegeesegeese/sglang-v100:latest
 ```
 
-For a reproducible deployment, pin the tested `v7` release (includes NemoChonk-Nano-95B pre-compiled C++20/CUDA engine + SGLang kernels, Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 15 SM70 C++/CUDA extensions pre-compiled):
+For a reproducible deployment, pin the tested `v8` release (includes Muse-Glimmer-1.5-30B W8A16 + 4-Tier DFlash-2, NemoChonk-Nano-95B pre-compiled C++20/CUDA engine + SGLang kernels, Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 16 SM70 C++/CUDA extensions pre-compiled):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v7
+docker pull geesegeesegeese/sglang-v100:v8
 ```
 
-Build the Docker image from source (see [Build from source](docs/v100/build-from-source.md#option-b-build-the-docker-image-from-source) for both the clean `v100.Dockerfile` base build and the full `v6` serving image):
+Build the Docker image from source (see [Build from source](docs/v100/build-from-source.md#option-b-build-the-docker-image-from-source) for both the clean `v100.Dockerfile` base build and the full `v8` serving image):
 
 ```bash
 cd "$HOME/sglang-V100"
@@ -110,7 +115,8 @@ DOCKER_BUILDKIT=1 docker build --network=host \
 ```
 
 No repository checkout is needed — extract the launcher straight from the image and run:
-- **NemoChonk-Nano-95B-A7B (recommended for 95B / C=64):** [Serve NemoChonk-Nano-95B from Docker (`:v7`)](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64)
+- **Muse-Glimmer-1.5-30B (30B Dense + 4-Tier DFlash-2, 1M HBM2 KV):** [Serve Muse-Glimmer-1.5-30B from Docker (`:v8`)](#muse-glimmer-15-30b-w8a16--exact-fp16-dflash-2-1m-hbm2-kv)
+- **NemoChonk-Nano-95B-A7B (recommended for 95B / C=64):** [Serve NemoChonk-Nano-95B from Docker (`:v8`)](#nemochonk-nano-95b-a7b-standalone-c20cuda-sglang-1m-ram-kv-c64)
 - **Qwen4-35B-A3B (recommended):** [Serve Qwen4-35B-A3B from Docker](#serve-qwen4-35b-a3b-from-docker)
 - **Inkling-2-Mini:** [Serve Inkling-2-Mini from Docker](#serve-inkling-2-mini-from-docker)
 - **Qwen3.8 Flash Next:** [Serve Qwen3.8 Flash Next from Docker](#serve-qwen38-flash-next-nvfp4-from-docker)
@@ -129,13 +135,16 @@ launch examples are below. Run one server at a time on the GPUs and activate
 
 `meta-models/Muse-Glimmer-1.5-30B` (`30B` dense 3:1 iRoPE hybrid: `39` SWA-2048 + `13` Full-Attention = `52` layers, `1M` native context, Vision encoder, `<|thought|>` reasoning, ATEM tool calling) + official DFlash-2 drafter `meta-models/Muse-Glimmer-1.5-30B-assistant` (`5`-layer all-SWA) ship with `120/120` zero-spill SM70 kernels (`STACK:0 LOCAL:0`): transposed `[K, N]` W8A16 dequant + cached Volta `(OP_N, OP_N)` `s884gemm` prefill (`101+ TFLOPs`), native `hmma.884` GQA-8 direct-paged prefill attention (`BM=128×BN=96`, fused `sigmoid(gate)`), row-streamed W8A16 `muse_w8a16_rows_sm70` (`M=9..192`) with single-wave `Units=3` 3-way peer-rotated DirectPush NV2 epilogue, Volta `hmma.884` Shared-KV Flash-Verify, 4-tier DFlash-2 CUDA graphs (`SGLANG_DFLASH_TIERED=1`, `SGLANG_DFLASH_MAX_BS=16`), and `.v100w` instant warm startup:
 
-- **Unified Tiered Server (`C=1..64`, default):** Automatically scales DFlash-2 block width across concurrency (`C=1..2: block=16`, `C=3..4: block=8`, `C=5..8: block=4`, `C=9..16 greedy: block=3`) while routing `C=9..16` stochastic (`temp>0`) and `C=17..64` directly to 1-token `DECODE` CUDA graphs (**C=1 `207–687 tok/s`** greedy, `16.3 ms/step`; **C=4 `534 tok/s`** (`788–1,164` peak); **C=8 `969 tok/s`** (`1,132` peak); **C=16 `1,408–2,009 tok/s`** greedy (`2,039` peak) / **`1,175 tok/s`** `temp=0.7`; **C=32 `2,042 tok/s`** (`2,082` peak); **C=64 `2,877 tok/s`** (`2,926` peak, `45.2 tok/s/user`)), with **`5.1K tok/s`** 6K prefill (**`6.2K` chunk peak**, **`4.4K` @ 70K**, **`4.0K` @ 110K**, 6/6 NIAH PASS), **`1.07M` pure-HBM2 FP16 KV**, and **`4.28 GB` free VRAM headroom**.
+- **Unified Tiered Server (`C=1..64`, default):** Automatically scales DFlash-2 block width across concurrency (`C=1..2: block=16`, `C=3..4: block=8`, `C=5..8: block=4`, `C=9..16: block=3` for both greedy and stochastic `t=1.0, top_k=64, top_p=0.95` via un-folded draft unary logits + sparse-TP `final_logit_softcapping=20.0`) while routing `C=17..64` directly to 1-token `DECODE` CUDA graphs (**C=1 `171–687 tok/s`** greedy / **`157–424 tok/s`** `t=1.0` / **`143–180 tok/s`** non-repeating `1K–48K`; **C=4 `667` / `666 tok/s`**; **C=8 `1,093` / `1,066 tok/s`**; **C=16 `1,661 tok/s`** greedy / **`1,635–1,703 tok/s`** `t=1.0` (`2,039` peak); **C=32 `2,060 tok/s`**; **C=64 `2,890 tok/s`** (`2,919` peak, `45.2 tok/s/user`)), with **`5.2K tok/s`** 6K prefill (**`6.3K` chunk peak**, **`4.6K` @ 53K**, **`4.0K` @ 110K**, NIAH PASS), **`1.07M` pure-HBM2 FP16 KV**, and **`4.28 GB` free VRAM headroom**.
 - **Target-Only Max-KV (`--spec none`):** **`2.04M` pure-HBM2 FP16 KV**, **C=1 `89.9` / C=8 `629` / C=16 `1,136` / C=32 `1,737` / C=64 `2,189 tok/s`** (or Exact FP16 `--mode fp16 --spec none`: `C=1 54.5 / C=8 338.6 / C=64 1,836.5 tok/s`).
+- **Pull Docker `:v8` and play (no repo needed, ~56 s warm boot):**
 
 ```bash
-bash scripts/muse_glimmer.sh --port 8082                            # Unified W8A16 + Adaptive DFlash-2 (default, C=1..64)
-bash scripts/muse_glimmer.sh recreate --port 8082 --spec none       # W8A16 target-only (2.04M KV)
-bash scripts/muse_glimmer.sh recreate --port 8082 --mode fp16 --spec none  # Exact FP16 weights
+docker pull geesegeesegeese/sglang-v100:v8
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
+bash muse_glimmer.sh --port 8082                            # Unified W8A16 + 4-Tier DFlash-2 (default, C=1..64)
+bash muse_glimmer.sh recreate --port 8082 --spec none       # W8A16 target-only (2.04M KV)
+bash muse_glimmer.sh recreate --port 8082 --mode fp16 --spec none  # Exact FP16 weights
 ```
 
 See the [full Muse-Glimmer-1.5-30B V100 guide](docs/v100/models/muse-glimmer-1.5-30b.md) for complete benchmarks, SM70 kernel details, and tuning flags.
@@ -145,11 +154,11 @@ See the [full Muse-Glimmer-1.5-30B V100 guide](docs/v100/models/muse-glimmer-1.5
 `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95B-A7B` hybrid GDP-SSM + DeepSeek Sparse Attention + 512-expert MXFP4 MoE + Pixtral-30L Vision + built-in MTP-3) ships with both a **zero-Python standalone C++20/CUDA engine** (`engines/nemochonk_v100/`, 100% `STACK:0 LOCAL:0` SM70 kernels) and full SGLang-V100 Python/Docker support (`scripts/nemochonk_95b.sh`):
 
 - **Standalone C++20/CUDA throughput (`4× V100-SXM2-32GB`):** **C=1 `241–317 tok/s`**, **C=16 `1,613–1,712 tok/s`** (adaptive MTP-16), **C=32 `2,162–2,264 tok/s`**, **C=64 `3,125–3,186 tok/s`** (`64.0/64` eff. concurrency, `19.9–20.1 ms` ITL, `842 ms` TTFT P50), **`12.7K tok/s`** cold 16.7K prefill, **`301 tok/s`** decode at 158K context inside full `{2K, 16K, 131K, 1M}` CUDA Graphs, and **`998K` 1M NIAH + `2.30M` concurrent Host-RAM KV swap** verified with 0 leaks.
-- **Pull Docker `:v7` and play (no repo needed, ~24 s boot):**
+- **Pull Docker `:v8` and play (no repo needed, ~24 s boot):**
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v7
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v7 /usr/local/bin/nemochonk.sh > nemochonk.sh
+docker pull geesegeesegeese/sglang-v100:v8
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/nemochonk.sh > nemochonk.sh
 bash nemochonk.sh --port 8082                   # standalone C++20/CUDA (default, fastest)
 bash nemochonk.sh recreate --backend sglang     # or SGLang Python runtime (all kernels prebuilt)
 ```
@@ -165,7 +174,7 @@ See the [full NemoChonk-Nano-95B V100 guide](docs/v100/models/nemochonk-nano-95b
 ### Qwen4-35B-A3B (FP8 & BF16, Auto-Detect NVLink/PCIe, 1M HiCache, MTP-3/4 & DFlash2-4, Multimodal)
 
 `Qwen/Qwen4-35B-A3B-FP8` (**default**, `9.82 GB/GPU` on TP4 with built-in MTP-3/4; `10.48 GB/GPU` with `--spec dflash2`) and
-`Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in **`v6`** with **100% lossless Volta SM70
+`Qwen/Qwen4-35B-A3B` (BF16→FP16) ship in **`v8`** with **100% lossless Volta SM70
 silicon-wall prefill (`21.7K tok/s` peak 8K chunks, `19.6K tok/s` E2E at 446K NIAH)
 and fused decode (`8.18 / 8.29 ms` BS=1 @ 1K, `9.21 / 9.27 ms` @ 446K, `10.80 ms` BS=4,
 `12.57 ms` BS=8, `15.91 / 16.77 ms` BS=16)** powered by native Volta `hmma.884` GDN prefill
@@ -186,7 +195,7 @@ vision (`fa2_v100`), `.v100w` fast-pack, and automatic HuggingFace Hub downloads
 **No repository checkout is needed.** Extract `qwen4_35b.sh` from the image and pass your port:
 
 ```bash
-export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v7
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v8
 docker pull "$QWEN4_IMAGE"
 docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
@@ -261,7 +270,7 @@ multimodal vision, and tool-calling examples.
 
 ### Qwen3.8 Flash Next NVFP4
 
-The current image (`v5.6`) contains the validated MTP-3/4 throughput profile for
+The current image (`v8`) contains the validated MTP-3/4 throughput profile for
 four V100 32 GB GPUs with NVLink: FP16 KV, up to 16 concurrent request slots,
 8K macro-chunk prefill with fused 3-peer NV2 MoE ReduceScatter, Branch-Sharded
 FP16 HyperConnection, pre-compiled SM70 CUDA/C++ kernels, `.v100w` instant warm
@@ -284,7 +293,7 @@ bash qwen38.sh
 This starts port **8082**, model name **qwen**, and keeps downloaded model
 weights, `.v100w` pre-packed rank files (`~/.cache/huggingface/v100w-packs`),
 and runtime Triton/TileLang caches in persistent host volumes. The current
-release tag is `v6`; replace `latest` above with that
+release tag is `v8`; replace `latest` above with that
 tag to pin it. No Conda, host CUDA compiler or systemd setup is required: all
 native SM70 C++/CUDA extensions are pre-compiled inside the image, and on first
 startup (when sufficient disk space is available under `HF_HOME`) the server
