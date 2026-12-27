@@ -2503,13 +2503,24 @@ nv2_dcp4_bulk_combine_sp1_f16_kernel(
     const uint4 v2 = s2[ro + tid];
     const uint4 v3 = s3[ro + tid];
     auto blend = [&](uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3) -> uint32_t {
-      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u0));
-      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u1));
-      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u2));
-      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u3));
-      const __half2 res = __floats2half2_rn(
-          fmaf(c3, f3.x, fmaf(c2, f2.x, fmaf(c1, f1.x, c0 * f0.x))),
-          fmaf(c3, f3.y, fmaf(c2, f2.y, fmaf(c1, f1.y, c0 * f0.y))));
+      float rx = 0.0f, ry = 0.0f;
+      if (c0 > 0.0f) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u0));
+        rx = fmaf(c0, f0.x, rx); ry = fmaf(c0, f0.y, ry);
+      }
+      if (c1 > 0.0f) {
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u1));
+        rx = fmaf(c1, f1.x, rx); ry = fmaf(c1, f1.y, ry);
+      }
+      if (c2 > 0.0f) {
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u2));
+        rx = fmaf(c2, f2.x, rx); ry = fmaf(c2, f2.y, ry);
+      }
+      if (c3 > 0.0f) {
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u3));
+        rx = fmaf(c3, f3.x, rx); ry = fmaf(c3, f3.y, ry);
+      }
+      const __half2 res = __floats2half2_rn(rx, ry);
       return *reinterpret_cast<const uint32_t*>(&res);
     };
     dst_u4[static_cast<size_t>(tok) * 128u + tid] = make_uint4(

@@ -1148,6 +1148,9 @@ dcp4_qsa_decode_mqa16_e5m2_kernel(
 
   const int64_t out_base = (static_cast<int64_t>(b) * max_splits + split_id) * 16;
   if (beg >= end) {
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    reinterpret_cast<uint4*>(split_o + (out_base + h0) * 256)[lane] = z4;
+    reinterpret_cast<uint4*>(split_o + (out_base + h1) * 256)[lane] = z4;
     if (lane == 0) {
       split_lse[out_base + h0] = -1.0e30f;
       split_lse[out_base + h1] = -1.0e30f;
@@ -1356,9 +1359,19 @@ dcp4_qsa_verify_rt4_hmma_e5m2_kernel(
 
   const int tid = static_cast<int>(threadIdx.x);
   if (u_beg >= u_end || rem <= 0) {
-    if (tid < rem * 4) {
-      const int t = tid >> 2, hl = tid & 3;
-      split_lse[(static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + hg * 4 + hl] = -1.0e30f;
+    if (rem > 0) {
+      const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+      const int hl = (tid >> 5) & 3;
+      const int sub = tid & 31;
+      const int t_half = tid >> 7;  // 0 or 1
+      for (int t = t_half; t < rem; t += 2) {
+        const int64_t idx = (static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + hg * 4 + hl;
+        reinterpret_cast<uint4*>(split_o + idx * kDim)[sub] = z4;
+      }
+      if (tid < rem * 4) {
+        const int t = tid >> 2, hhl = tid & 3;
+        split_lse[(static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + hg * 4 + hhl] = -1.0e30f;
+      }
     }
     return;
   }
@@ -1715,9 +1728,18 @@ dcp4_qsa_prefill_mqa16_rt2_hmma_e5m2_kernel(
 
   const int tid = static_cast<int>(threadIdx.x);
   if (u_beg >= u_end || rem <= 0) {
-    if (tid < rem * 16) {
-      const int t = tid >> 4, h = tid & 15;
-      split_lse[(static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + h] = -1.0e30f;
+    if (rem > 0) {
+      const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+      const int h = tid >> 5;
+      const int sub = tid & 31;
+      for (int t = 0; t < rem; ++t) {
+        const int64_t idx = (static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + h;
+        reinterpret_cast<uint4*>(split_o + idx * kDim)[sub] = z4;
+      }
+      if (tid < rem * 16) {
+        const int t = tid >> 4, hh = tid & 15;
+        split_lse[(static_cast<int64_t>(q_base + t) * max_splits + split_id) * 16 + hh] = -1.0e30f;
+      }
     }
     return;
   }
