@@ -26,7 +26,7 @@ nc_host=${HOST:-0.0.0.0}
 nc_port=${PORT:-8082}
 nc_backend=${NEMOCHONK_BACKEND:-cpp}
 nc_model=${NEMOCHONK_MODEL:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
-nc_served_name=${NEMOCHONK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
+nc_served_name=${NEMOCHONK_SERVED_NAME:-}
 nc_spec=${NEMOCHONK_SPEC:-mtp}
 nc_mtp_max_batch=${NEMOCHONK_MTP_MAX_BATCH:-16}
 nc_max_kv=${NEMOCHONK_MAX_KV_TOKENS:-2097152}
@@ -100,6 +100,8 @@ while (( $# )); do
             ;;
     esac
 done
+
+: "${nc_served_name:=${nc_model}}"
 
 case "$nc_action" in
     help|-h|--help) usage; exit 0 ;;
@@ -198,7 +200,8 @@ case "$nc_action" in
                     resolve_snap() {
                         if [[ -f "$MODEL_ARG/tekken.json" ]]; then echo "$MODEL_ARG"; return 0; fi
                         if [[ -f "/models/tekken.json" ]]; then echo "/models"; return 0; fi
-                        local root="/root/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots"
+                        local slug="${MODEL_ARG//\//--}"
+                        local root="/root/.cache/huggingface/hub/models--${slug}/snapshots"
                         if [[ -d "$root" ]]; then
                             for d in $(ls -1dt "$root"/* 2>/dev/null || true); do
                                 [[ -f "$d/tekken.json" ]] && { echo "$d"; return 0; }
@@ -232,6 +235,14 @@ case "$nc_action" in
                 "${spec_flag[@]}" \
                 "${NC_EXTRA_ARGS[@]}"
         elif [[ "$nc_backend" == "sglang" ]]; then
+            sgl_model="$nc_model"
+            if [[ ! -d "$sgl_model" && "$sgl_model" == */* ]]; then
+                _slug="${sgl_model//\//--}"
+                _snap_host=$(ls -1dt "${nc_hf_home}/hub/models--${_slug}/snapshots"/* 2>/dev/null | head -n1 || true)
+                if [[ -n "$_snap_host" && -f "$_snap_host/tekken.json" ]]; then
+                    sgl_model="/root/.cache/huggingface${_snap_host#${nc_hf_home}}"
+                fi
+            fi
             sgl_spec=()
             if [[ "$nc_spec" == "mtp" ]]; then
                 sgl_spec+=(--speculative-algorithm EAGLE --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
@@ -266,7 +277,7 @@ case "$nc_action" in
                 -e "PYTORCH_ALLOC_CONF=expandable_segments:True" \
                 "$nc_image" \
                 /opt/venv/bin/python -m sglang.launch_server \
-                    --model-path "$nc_model" \
+                    --model-path "$sgl_model" \
                     --served-model-name "$nc_served_name" \
                     --host "$nc_host" \
                     --port "$nc_port" \

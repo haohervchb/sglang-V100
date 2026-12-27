@@ -22,7 +22,7 @@ nc_extra_py=${NEMOCHONK_EXTRA_PY:-$HOME/v100-extra-py}
 nc_host=${HOST:-0.0.0.0}
 nc_port=${PORT:-8082}
 nc_model=${NEMOCHONK_MODEL:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
-nc_served_name=${NEMOCHONK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}
+nc_served_name=${NEMOCHONK_SERVED_NAME:-}
 nc_spec=${NEMOCHONK_SPEC:-mtp}
 nc_ctx=${NEMOCHONK_CONTEXT_LENGTH:-1048576}
 nc_mem_frac=${NEMOCHONK_MEM_FRACTION:-0.78}
@@ -63,6 +63,8 @@ while (( $# )); do
             ;;
     esac
 done
+
+: "${nc_served_name:=${nc_model}}"
 
 usage() {
     cat <<'USAGE'
@@ -106,9 +108,10 @@ resolve_model_path() {
         echo "$m"
         return
     fi
-    if [[ "$m" == "mistralai/NemoChonk-Nano-95B-A7B-Preview" ]]; then
+    if [[ "$m" == */* ]]; then
+        local slug="${m//\//--}"
         local snap_host
-        snap_host=$(ls -1dt "$base_hf"/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/* 2>/dev/null | head -n1 || true)
+        snap_host=$(ls -1dt "$base_hf"/hub/models--"${slug}"/snapshots/* 2>/dev/null | head -n1 || true)
         if [[ -n "$snap_host" && -d "$snap_host" ]]; then
             local rel="${snap_host#$base_hf}"
             echo "${container_hf}${rel}"

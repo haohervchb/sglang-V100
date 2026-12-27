@@ -58,8 +58,8 @@ fi
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8082}"
-MODEL_OVERRIDE="${NEMOCHONK_MODEL:-}"
-SERVED_NAME="${NEMOCHONK_SERVED_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+MODEL_OVERRIDE="${NEMOCHONK_MODEL:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+SERVED_NAME="${NEMOCHONK_SERVED_NAME:-}"
 MAX_KV_TOKENS="${NEMOCHONK_MAX_KV_TOKENS:-2097152}"
 MAX_REQS="${NEMOCHONK_MAX_REQS:-128}"
 MAX_TOTAL_REQS="${NEMOCHONK_MAX_TOTAL_REQS:-256}"
@@ -91,6 +91,8 @@ while (( $# )); do
   esac
 done
 
+: "${SERVED_NAME:=${MODEL_OVERRIDE}}"
+
 check_build_deps() {
   local missing=()
   command -v cmake >/dev/null 2>&1 || missing+=(cmake)
@@ -113,7 +115,8 @@ resolve_model_dir() {
     echo "$MODEL_OVERRIDE"
     return 0
   fi
-  local hf_root="${HF_HOME:-$HOME/.cache/huggingface}/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots"
+  local slug="${MODEL_OVERRIDE//\//--}"
+  local hf_root="${HF_HOME:-$HOME/.cache/huggingface}/hub/models--${slug}/snapshots"
   if [[ -d "$hf_root" ]]; then
     local d
     for d in $(ls -1dt "$hf_root"/* 2>/dev/null || true); do
@@ -134,19 +137,19 @@ ensure_model_dir() {
     return 0
   fi
   if [[ "${HF_HUB_OFFLINE:-0}" == "1" ]]; then
-    echo "ERROR: HF_HUB_OFFLINE=1 and NemoChonk snapshot not found under \${HF_HOME:-~/.cache/huggingface}." >&2
+    echo "ERROR: HF_HUB_OFFLINE=1 and ${MODEL_OVERRIDE} snapshot not found under \${HF_HOME:-~/.cache/huggingface}." >&2
     exit 1
   fi
-  echo "[Download] Fetching mistralai/NemoChonk-Nano-95B-A7B-Preview into \${HF_HOME:-~/.cache/huggingface}..." >&2
+  echo "[Download] Fetching ${MODEL_OVERRIDE} into \${HF_HOME:-~/.cache/huggingface}..." >&2
   if command -v hf >/dev/null 2>&1; then
-    hf download mistralai/NemoChonk-Nano-95B-A7B-Preview >&2
+    hf download "$MODEL_OVERRIDE" >&2
   elif command -v huggingface-cli >/dev/null 2>&1; then
-    huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview >&2
+    huggingface-cli download "$MODEL_OVERRIDE" >&2
   elif command -v python3 >/dev/null 2>&1 && python3 -c "import huggingface_hub" >/dev/null 2>&1; then
-    python3 -c "from huggingface_hub import snapshot_download; snapshot_download('mistralai/NemoChonk-Nano-95B-A7B-Preview')" >&2
+    python3 -c "from huggingface_hub import snapshot_download; import sys; snapshot_download(sys.argv[1])" "$MODEL_OVERRIDE" >&2
   else
     echo "ERROR: Checkpoint not found locally and no HuggingFace CLI found." >&2
-    echo "Install & download: pip install -U huggingface_hub && huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview" >&2
+    echo "Install & download: pip install -U huggingface_hub && huggingface-cli download ${MODEL_OVERRIDE}" >&2
     echo "Or pass --model /path/to/local/snapshot" >&2
     exit 1
   fi
