@@ -4,24 +4,28 @@ Full SM70 Volta integration and optimization guide for [`meta-models/Muse-Glimme
 
 ## Quick Start
 
-### 1. Default — Unified W8A16 + 4-Tier DFlash-2 (`C=1..64` Single Server, `1.07M` HBM2 KV)
+### 1. Default — Pull Docker `:v8` and Play (No Repo Needed, Unified `C=1..64`, `1.07M` HBM2 KV)
 
-Automatically scales DFlash-2 speculative block width across concurrency (`C=1..2: block=16`, `C=3..4: block=8`, `C=5..8: block=4`, `C=9..16: block=3` for both greedy and stochastic `t=1.0, top_k=64, top_p=0.95`) while routing `C=17..64` seamlessly to 1-token `DECODE` CUDA graphs (`SGLANG_DFLASH_TIERED=1`, `SGLANG_DFLASH_MAX_BS=16`, `CHUNKED_PREFILL_SIZE=8192`) on one live server with instant post-burst recovery:
+All SM70 Muse-Glimmer, NV2 P2P, and `.v100w` fast-pack extensions (`120/120` kernels, `100% STACK:0 LOCAL:0`) are pre-compiled inside `geesegeesegeese/sglang-v100:v8`. Automatically scales DFlash-2 speculative block width across concurrency (`C=1..2: block=16`, `C=3..4: block=8`, `C=5..8: block=4`, `C=9..16: block=3` for both greedy and stochastic `t=1.0, top_k=64, top_p=0.95`) while routing `C=17..64` seamlessly to 1-token `DECODE` CUDA graphs (`SGLANG_DFLASH_TIERED=1`, `SGLANG_DFLASH_MAX_BS=16`, `CHUNKED_PREFILL_SIZE=8192`) on one live server with instant post-burst recovery:
 
 ```bash
-bash scripts/muse_glimmer.sh --port 8082
+docker pull geesegeesegeese/sglang-v100:v8
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
+bash muse_glimmer.sh --port 8082
 ```
+
+*(From a local git checkout, `bash scripts/muse_glimmer.sh --port 8082` runs the same launcher.)*
 
 ### 2. Target-Only Max-KV Mode (`--spec none`, `2.04M` Pure-HBM2 FP16 KV)
 
 ```bash
-bash scripts/muse_glimmer.sh recreate --port 8082 --spec none
+bash muse_glimmer.sh recreate --port 8082 --spec none
 ```
 
 ### 3. Exact FP16 Weights (Zero Weight Quantization)
 
 ```bash
-bash scripts/muse_glimmer.sh recreate --port 8082 --mode fp16 --spec none
+bash muse_glimmer.sh recreate --port 8082 --mode fp16 --spec none
 ```
 
 ### 4. Host / Foreground Launch (Prepared Python Environment)
