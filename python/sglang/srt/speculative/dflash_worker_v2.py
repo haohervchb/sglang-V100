@@ -28,7 +28,10 @@ from sglang.srt.speculative.dflash_utils import (
 )
 from sglang.srt.speculative.dflash_worker import DFlashWorker
 from sglang.srt.speculative.eagle_info_v2 import assign_extend_cache_locs_func
-from sglang.srt.speculative.spec_utils import assign_req_to_token_pool_func
+from sglang.srt.speculative.spec_utils import (
+    assign_req_to_token_pool_func,
+    generate_token_bitmask,
+)
 from sglang.srt.speculative.triton_ops.dflash_accept_bonus import (
     _compute_dflash_accept_bonus_triton_unchecked,
 )
@@ -705,6 +708,8 @@ class DFlashWorkerV2(DFlashWorker):
                 decode_seq_lens_cpu = None
                 decode_seq_lens_sum = int(new_seq_lens.sum().item())
 
+            if batch.has_grammar and batch.sampling_info is not None:
+                batch.sampling_info.update_regex_vocab_mask()
             decode_forward_batch = ForwardBatch(
                 forward_mode=ForwardMode.DECODE,
                 batch_size=bs,
@@ -1014,8 +1019,27 @@ class DFlashWorkerV2(DFlashWorker):
             if sampling_info is not None
             else None
         )
+        # Prepare grammar data on CPU if needed (mirrors EAGLE v2). DFLASH verify
+        # is a linear chain of length eff_block (supports both fixed and tiered blocks).
+        retrieve_next_token_cpu = None
+        retrieve_next_sibling_cpu = None
+        draft_tokens_cpu = None
+        if batch.has_grammar:
+            retrieve_next_token_cpu = torch.full(
+                (bs, eff_block), -1, dtype=torch.int64
+            )
+            if eff_block > 1:
+                retrieve_next_token_cpu[:, :-1] = torch.arange(
+                    1, eff_block, dtype=torch.int64
+                )
+            retrieve_next_sibling_cpu = torch.full(
+                (bs, eff_block), -1, dtype=torch.int64
+            )
+            draft_tokens_cpu = draft_tokens.cpu()
+
         can_use_sparse_tp_verify = (
-            sampling_info is not None
+            not batch.has_grammar
+            and sampling_info is not None
             and not sampling_info.is_all_greedy
             and is_dflash_sampling_verify_available()
             and self._selector_sample is not None
@@ -1047,11 +1071,36 @@ class DFlashWorkerV2(DFlashWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
 
+        # Generate vocab mask for grammar-constrained decoding
+        vocab_mask = None
+        if batch.has_grammar and logits_output.next_token_logits is not None:
+            vocab_mask = generate_token_bitmask(
+                batch.reqs,
+                verify_input,
+                retrieve_next_token_cpu,
+                retrieve_next_sibling_cpu,
+                draft_tokens_cpu,
+                batch.sampling_info.vocab_size,
+            )
+            if vocab_mask is not None:
+                assert verify_input.grammar is not None
+                vocab_mask = vocab_mask.to(
+                    device=logits_output.next_token_logits.device
+                )
+                # Clear stale extend-stage vocab_mask so it is not re-applied.
+                batch.sampling_info.vocab_mask = None
+
         if sampling_info is not None and logits_output.next_token_logits is not None:
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
                 sampling_info=sampling_info,
                 draft_token_num=eff_block,
+            )
+
+        # Constrain every chain position before accept/bonus sampling picks from it.
+        if vocab_mask is not None:
+            verify_input.grammar.apply_vocab_mask(
+                logits=logits_output.next_token_logits, vocab_mask=vocab_mask
             )
 
         candidates = draft_tokens
