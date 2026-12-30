@@ -1,7 +1,9 @@
 #include "http_server.hpp"
 #include "common.hpp"
+#include "image_preprocess.hpp"
 #include "json.hpp"
 #include "parser.hpp"
+#include "prefix_cache.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -376,10 +378,83 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
   }
 
   std::vector<ChatMessage> msgs;
+  size_t total_images = 0;
   for (const auto& mj : msgs_j->aval) {
     ChatMessage cm;
     if (const Json* r = mj.find("role")) cm.role = r->as_string();
-    cm.content = extract_content_str(mj.find("content"));
+    const Json* content_j = mj.find("content");
+    cm.content = extract_content_str(content_j);
+    if (content_j && content_j->is_array()) {
+      bool has_img = false;
+      for (const auto& item : content_j->aval) {
+        if (item.is_object()) {
+          const Json* t = item.find("type");
+          const std::string tstr = t ? t->as_string() : "";
+          if (tstr == "image_url" || tstr == "image") has_img = true;
+        }
+      }
+      if (has_img) {
+        if (cm.role != "user") {
+          send_error(fd, 400, "Image inputs are only supported in user messages");
+          return;
+        }
+        for (const auto& item : content_j->aval) {
+          std::string url;
+          bool is_img_item = false;
+          if (item.is_object()) {
+            const Json* t = item.find("type");
+            const std::string tstr = t ? t->as_string() : "";
+            if (tstr == "image_url") {
+              if (const Json* iu = item.find("image_url")) {
+                if (iu->is_string()) url = iu->as_string();
+                else if (iu->is_object()) {
+                  if (const Json* u = iu->find("url")) url = u->as_string();
+                }
+              }
+              is_img_item = !url.empty();
+            } else if (tstr == "image") {
+              if (const Json* src = item.find("source"); src && src->is_object()) {
+                if (const Json* dt = src->find("data"); dt && dt->is_string()) {
+                  url = "data:image/png;base64," + dt->as_string();
+                  is_img_item = true;
+                } else if (const Json* u = src->find("url"); u && u->is_string()) {
+                  url = u->as_string();
+                  is_img_item = true;
+                }
+              }
+            } else {
+              const Json* tx = item.find("text");
+              if (tx && tx->is_string()) cm.parts.push_back(ChatMessage::ContentPart{tx->as_string()});
+              continue;
+            }
+          } else if (item.is_string()) {
+            cm.parts.push_back(ChatMessage::ContentPart{item.as_string()});
+            continue;
+          }
+          if (!is_img_item) {
+            const Json* tx = item.find("text");
+            if (item.is_object() && tx && tx->is_string()) cm.parts.push_back(ChatMessage::ContentPart{tx->as_string()});
+            continue;
+          }
+          PreprocessedImage pi;
+          std::string perr;
+          if (!preprocess_image_url(url, pi, perr)) {
+            send_error(fd, 400, std::string("Image input error: ") + perr);
+            return;
+          }
+          if (++total_images > 16) {
+            send_error(fd, 400, "Too many images in one request (max 16)");
+            return;
+          }
+          ChatMessage::ContentPart part;
+          part.is_image = true;
+          part.grid_h = pi.grid_h;
+          part.grid_w = pi.grid_w;
+          part.rgb_chw_f16 = std::move(pi.rgb_chw_f16);
+          cm.parts.push_back(std::move(part));
+        }
+      }
+    }
     if (const Json* rc = mj.find("reasoning_content"); rc && rc->is_string()) cm.reasoning = rc->as_string();
     if (const Json* tid = mj.find("tool_call_id"); tid && tid->is_string()) cm.tool_call_id = tid->as_string();
     if (const Json* nm = mj.find("name"); nm && nm->is_string()) cm.name = nm->as_string();
@@ -421,7 +496,19 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
   }
 
   auto greq = std::make_shared<GenRequest>();
-  greq->prompt_ids = tok_.encode_chat(msgs, (tools_j && tools_j->is_array() && !tools_j->aval.empty()) ? tools_j : nullptr, reasoning_effort);
+  std::vector<EncodedChatImage> chat_images;
+  greq->prompt_ids = tok_.encode_chat(msgs, (tools_j && tools_j->is_array() && !tools_j->aval.empty()) ? tools_j : nullptr, reasoning_effort, &chat_images);
+  greq->images.reserve(chat_images.size());
+  for (auto& ci : chat_images) {
+    VisionImageInput vi;
+    vi.at = ci.at;
+    vi.n = ci.n;
+    vi.grid_h = ci.grid_h;
+    vi.grid_w = ci.grid_w;
+    vi.rgb_chw_f16 = std::move(ci.rgb_chw_f16);
+    vi.img_hash = Blake2b128::hash_bytes(vi.rgb_chw_f16.data(), vi.rgb_chw_f16.size() * sizeof(uint16_t));
+    greq->images.push_back(std::move(vi));
+  }
   const int prompt_tokens = static_cast<int>(greq->prompt_ids.size());
 
   greq->max_tokens = 32768;
