@@ -3,8 +3,8 @@
 # on 4x NVIDIA V100-SXM2-32GB (NVLink NV2, TP4).
 #
 # Pull and run (zero repo checkout needed):
-#   docker pull geesegeesegeese/sglang-v100:v8
-#   docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/nemochonk.sh > nemochonk.sh
+#   docker pull geesegeesegeese/sglang-v100:v8.1
+#   docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8.1 /usr/local/bin/nemochonk.sh > nemochonk.sh
 #   bash nemochonk.sh --port 8082
 #
 # Defaults:
@@ -18,7 +18,7 @@
 set -euo pipefail
 
 nc_script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
-nc_image=${NEMOCHONK_IMAGE:-geesegeesegeese/sglang-v100:v8}
+nc_image=${NEMOCHONK_IMAGE:-geesegeesegeese/sglang-v100:v8.1}
 nc_container=${NEMOCHONK_CONTAINER:-nemochonk-95b}
 nc_hf_home=${HF_HOME:-$HOME/.cache/huggingface}
 nc_jit_volume=${NEMOCHONK_JIT_VOLUME:-nemochonk-v100-jit}

@@ -2,8 +2,8 @@
 # One-command repo-free Docker & host launcher for meta-models/Muse-Glimmer-1.5-30B on 4x Tesla V100.
 #
 # Pull-and-play (no repo clone needed):
-#   docker pull geesegeesegeese/sglang-v100:v8
-#   docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
+#   docker pull geesegeesegeese/sglang-v100:v8.1
+#   docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8.1 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
 #   bash muse_glimmer.sh --port 8082
 #
 # License: MITNC-1.0
@@ -12,7 +12,7 @@ set -euo pipefail
 mg_script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
 mg_script_dir=$(dirname -- "$mg_script_path")
 
-mg_image=${MUSE_IMAGE:-geesegeesegeese/sglang-v100:v8}
+mg_image=${MUSE_IMAGE:-geesegeesegeese/sglang-v100:v8.1}
 mg_container=${MUSE_CONTAINER:-muse-glimmer-v100}
 mg_port=${PORT:-8082}
 mg_cache=${HF_HOME:-$HOME/.cache/huggingface}

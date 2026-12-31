@@ -18,8 +18,8 @@ SGLang serving commands and measured performance for SM70 V100 GPUs.
 Pre-compiled zero-spill SM70 Muse-Glimmer W8A16 + 4-Tier DFlash-2 kernels (`120/120` kernels, `100% STACK:0 LOCAL:0`), NV2 DirectPush P2P, and `.v100w` fast-pack loader are baked inside `:v8`. Auto-downloads `meta-models/Muse-Glimmer-1.5-30B` + `Muse-Glimmer-1.5-30B-assistant` into `$HF_HOME/hub` with `1.07M` pure-HBM2 FP16 KV (`1M` native ctx), Vision, `<|thought|>` reasoning, and ATEM tool calling:
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v8
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
+docker pull geesegeesegeese/sglang-v100:v8.1
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8.1 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
 bash muse_glimmer.sh --port 8082
 ```
 
@@ -28,8 +28,8 @@ bash muse_glimmer.sh --port 8082
 Pre-compiled standalone zero-Python C++20/CUDA SM70 engine (`100% STACK:0 LOCAL:0`) + prebuilt SGLang SM70 kernels are baked inside `:v8`. Auto-downloads weights from HuggingFace into `$HF_HOME/hub` and boots all 4× V100s in **`~24 s`**:
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v8
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/nemochonk.sh > nemochonk.sh
+docker pull geesegeesegeese/sglang-v100:v8.1
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8.1 /usr/local/bin/nemochonk.sh > nemochonk.sh
 bash nemochonk.sh --port 8082
 ```
 
@@ -40,8 +40,8 @@ Pass `--backend sglang` to run SGLang's Python runtime instead (all NemoChonk SM
 Everything is pre-compiled inside the container (all 16 SM70 CUDA/C++ extensions + standalone NemoChonk C++ engine, auto-detects `4×32`, `2×32`, or `4×16` V100s on NVLink or PCIe, auto-enables Active QSA Host-KV on `4×16` or HiCache on `4×32`/`2×32`, and auto-downloads weights from HuggingFace):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v8
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
+docker pull geesegeesegeese/sglang-v100:v8.1
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8.1 /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
 ```
 
@@ -102,7 +102,7 @@ docker pull geesegeesegeese/sglang-v100:latest
 For a reproducible deployment, pin the tested `v8` release (includes Muse-Glimmer-1.5-30B W8A16 + 4-Tier DFlash-2, NemoChonk-Nano-95B pre-compiled C++20/CUDA engine + SGLang kernels, Qwen4-35B-A3B FP8/BF16 + DFlash2, Inkling-2-Mini, and Qwen3.8 Flash Next with all 16 SM70 C++/CUDA extensions pre-compiled):
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v8
+docker pull geesegeesegeese/sglang-v100:v8.1
 ```
 
 Build the Docker image from source (see [Build from source](docs/v100/build-from-source.md#option-b-build-the-docker-image-from-source) for both the clean `v100.Dockerfile` base build and the full `v8` serving image):
@@ -140,8 +140,8 @@ launch examples are below. Run one server at a time on the GPUs and activate
 - **Pull Docker `:v8` and play (no repo needed, ~56 s warm boot):**
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v8
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
+docker pull geesegeesegeese/sglang-v100:v8.1
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8.1 /usr/local/bin/muse_glimmer.sh > muse_glimmer.sh
 bash muse_glimmer.sh --port 8082                            # Unified W8A16 + 4-Tier DFlash-2 (default, C=1..64)
 bash muse_glimmer.sh recreate --port 8082 --spec none       # W8A16 target-only (2.04M KV)
 bash muse_glimmer.sh recreate --port 8082 --mode fp16 --spec none  # Exact FP16 weights
@@ -157,8 +157,8 @@ See the [full Muse-Glimmer-1.5-30B V100 guide](docs/v100/models/muse-glimmer-1.5
 - **Pull Docker `:v8` and play (no repo needed, ~24 s boot):**
 
 ```bash
-docker pull geesegeesegeese/sglang-v100:v8
-docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8 /usr/local/bin/nemochonk.sh > nemochonk.sh
+docker pull geesegeesegeese/sglang-v100:v8.1
+docker run --rm --entrypoint cat geesegeesegeese/sglang-v100:v8.1 /usr/local/bin/nemochonk.sh > nemochonk.sh
 bash nemochonk.sh --port 8082                   # standalone C++20/CUDA (default, fastest)
 bash nemochonk.sh recreate --backend sglang     # or SGLang Python runtime (all kernels prebuilt)
 ```
@@ -195,7 +195,7 @@ vision (`fa2_v100`), `.v100w` fast-pack, and automatic HuggingFace Hub downloads
 **No repository checkout is needed.** Extract `qwen4_35b.sh` from the image and pass your port:
 
 ```bash
-export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v8
+export QWEN4_IMAGE=geesegeesegeese/sglang-v100:v8.1
 docker pull "$QWEN4_IMAGE"
 docker run --rm --entrypoint cat "$QWEN4_IMAGE" /usr/local/bin/qwen4_35b.sh > qwen4_35b.sh
 bash qwen4_35b.sh --port 8082
