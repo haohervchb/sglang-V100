@@ -2163,8 +2163,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             | MistralLarge5Config,
         ):
             if (
-                getattr(config, "linear_layer_ids", None) == []
+                isinstance(config, MistralLarge5Config)
                 and not isinstance(config, MistralLarge5MTPConfig)
+                and getattr(config, "linear_layer_ids", None) == []
             ):
                 return None
             return config
