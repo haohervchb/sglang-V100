@@ -408,7 +408,8 @@ std::string TekkenTokenizer::decode(const std::vector<int32_t>& ids, bool includ
 std::vector<int32_t> TekkenTokenizer::encode_chat(
     const std::vector<ChatMessage>& messages,
     const Json* tools_json,
-    const std::string& reasoning_effort) const {
+    const std::string& reasoning_effort,
+    std::vector<EncodedChatImage>* out_images) const {
   std::vector<int32_t> ids;
   ids.reserve(512);
   auto append_enc = [&](std::string_view sv) {
@@ -453,7 +454,34 @@ std::vector<int32_t> TekkenTokenizer::encode_chat(
     const auto& m = messages[idx];
     if (m.role == "user") {
       ids.push_back(ModelConfig::kTokInst);
-      append_enc(m.content);
+      if (m.parts.empty()) {
+        append_enc(m.content);
+      } else {
+        for (const auto& p : m.parts) {
+          if (p.is_image) {
+            const int w = p.grid_w, h = p.grid_h;
+            std::vector<int32_t> span;
+            span.reserve(static_cast<size_t>(h) * (w + 1));
+            for (int r = 0; r < h; ++r) {
+              for (int c = 0; c < w; ++c) span.push_back(ModelConfig::kTokImg);
+              span.push_back(ModelConfig::kTokImgBreak);
+            }
+            span.back() = ModelConfig::kTokImgEnd;
+            if (out_images) {
+              EncodedChatImage ei;
+              ei.at = static_cast<int32_t>(ids.size());
+              ei.n = static_cast<int32_t>(span.size());
+              ei.grid_h = p.grid_h;
+              ei.grid_w = p.grid_w;
+              ei.rgb_chw_f16 = p.rgb_chw_f16;
+              out_images->push_back(std::move(ei));
+            }
+            ids.insert(ids.end(), span.begin(), span.end());
+          } else {
+            append_enc(p.text);
+          }
+        }
+      }
       ids.push_back(ModelConfig::kTokInstEnd);
     } else if (m.role == "assistant") {
       if (!m.reasoning.empty()) {

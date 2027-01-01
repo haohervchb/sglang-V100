@@ -22,6 +22,21 @@ struct ChatMessage {
     std::string arguments;
   };
   std::vector<ToolCallItem> tool_calls;
+
+  struct ContentPart {
+    std::string text;                // Non-image text chunk (may be empty)
+    bool is_image = false;
+    int grid_h = 0, grid_w = 0;
+    std::vector<uint16_t> rgb_chw_f16;  // CLIP-normalized FP16 CHW pixels
+  };
+  // Populated only for user turns containing images; when non-empty, content order follows parts.
+  std::vector<ContentPart> parts;
+};
+
+struct EncodedChatImage {
+  int32_t at = 0, n = 0;
+  int32_t grid_h = 0, grid_w = 0;
+  std::vector<uint16_t> rgb_chw_f16;
 };
 
 // Pure C++20 Tekken v15 BPE Tokenizer (libpcre2-8 JIT via dlopen, ZERO Python!)
@@ -45,7 +60,8 @@ class TekkenTokenizer {
   std::vector<int32_t> encode_chat(
       const std::vector<ChatMessage>& messages,
       const Json* tools_json = nullptr,
-      const std::string& reasoning_effort = "high") const;
+      const std::string& reasoning_effort = "high",
+      std::vector<EncodedChatImage>* out_images = nullptr) const;
 
   int32_t vocab_size() const { return num_vocab_tokens_; }
   int32_t num_special() const { return num_special_tokens_; }

@@ -20,6 +20,7 @@ add_executable(nemochonk_server
   src/guided_decoder.cpp
   src/engine.cpp
   src/http_server.cpp
+  src/image_preprocess.cpp
   src/unix_socket_server.cpp
   kernels/nv2_p2p.cu
   kernels/w8a16_dense.cu
